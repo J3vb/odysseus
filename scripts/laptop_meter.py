@@ -4,7 +4,8 @@
 Odysseus runs in Docker and only sees the memory of WSL, not that of Windows or
 the GPU. This helper runs on Windows itself and needs nothing but Python and
 nvidia-smi. It also shows an icon next to the Windows clock. Start it with
-scripts/install-laptop-meter.ps1.
+scripts/install-laptop-meter.ps1. While the icon shows, it also looks for updates of
+Odysseus (companion_updates.py).
 """
 
 import argparse
@@ -12,6 +13,7 @@ import ctypes
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -177,12 +179,14 @@ def main():
     parser.add_argument("--no-icon", action="store_true", help="do not show a tray icon")
     parser.add_argument("--once", action="store_true", help="measure once and stop")
     args = parser.parse_args()
+
+    from companion_updates import Updates
+    from laptop_meter_tray import Tray, claim_single_instance, release_single_instance
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.once or args.no_icon:
         measure(args.output, once=args.once)
         return
-
-    from laptop_meter_tray import Tray, claim_single_instance
 
     instance = claim_single_instance()
     if not instance:
@@ -191,7 +195,17 @@ def main():
     threading.Thread(
         target=measure, args=(args.output,), kwargs={"on_stats": tray.update}, daemon=True
     ).start()
+    new_version = threading.Event()
+
+    def make_way():
+        new_version.set()
+        tray.close()
+
+    Updates(Path(__file__).resolve().parent, args.output.parent, make_way).start()
     tray.run()
+    if new_version.is_set():
+        release_single_instance(instance)
+        subprocess.Popen([sys.executable, *sys.argv])
 
 
 if __name__ == "__main__":

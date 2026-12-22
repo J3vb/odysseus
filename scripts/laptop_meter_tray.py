@@ -89,6 +89,12 @@ def claim_single_instance():
     return None if ctypes.get_last_error() == ERROR_ALREADY_EXISTS else handle
 
 
+def release_single_instance(handle):
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle(handle)
+
+
 class Tray:
     """Hidden window that owns the icon. Create and run it on one thread."""
 
@@ -223,8 +229,12 @@ class Tray:
         self._stats = stats
         self._user32.PostMessageW(self._window, WM_REFRESH, 0, 0)
 
+    def close(self):
+        """Remove the icon and end run(). May be called from another thread."""
+        self._user32.PostMessageW(self._window, WM_CLOSE, 0, 0)
+
     def run(self):
-        """Handle clicks until the user picks Stop in the menu."""
+        """Handle clicks until the user picks Stop in the menu or close() is called."""
         message = wintypes.MSG()
         while self._user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             self._user32.TranslateMessage(ctypes.byref(message))

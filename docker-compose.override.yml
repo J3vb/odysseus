@@ -19,6 +19,10 @@ services:
       - ./static/index.html:/app/static/index.html:ro
       - ./static/js/laptopMeter.js:/app/static/js/laptopMeter.js:ro
       - ./static/css/laptop-meter.css:/app/static/css/laptop-meter.css:ro
+      # Updates; scripts/companion_updates.py installs them from Windows.
+      - ./routes/odysseus_update_routes.py:/app/routes/odysseus_update_routes.py:ro
+      - ./static/js/odysseusUpdate.js:/app/static/js/odysseusUpdate.js:ro
+      - ./static/css/odysseus-update.css:/app/static/css/odysseus-update.css:ro
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro
       - ./src/project_threads:/app/src/project_threads:ro
