@@ -332,9 +332,57 @@ body.projects-open .chat-container { display: none; }
 }
 textarea.projects-field-input { resize: vertical; }
 
+.projects-note { padding: 8px 20px; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
+.projects-view a:not(.projects-btn) { color: var(--hl-function); text-underline-offset: 3px; }
+.projects-pull { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; }
+.projects-pull-note { overflow-wrap: anywhere; }
+.projects-pull-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 10px; }
+.projects-checks ul { max-height: 190px; margin: 0; padding: 0 12px 8px; overflow-y: auto; list-style: none; font-size: 13px; }
+.projects-checks li { display: flex; align-items: baseline; gap: 10px; min-height: 24px; margin: 0; padding: 0; line-height: 24px; overflow-wrap: anywhere; }
+.projects-checks li > .projects-muted { margin-left: auto; white-space: nowrap; }
+.projects-check-mark { flex: 0 0 14px; text-align: center; font-weight: 600; opacity: 0.7; }
+.projects-checks .is-green .projects-check-mark { color: var(--color-success); opacity: 1; }
+.projects-checks .is-red .projects-check-mark { color: var(--color-error-light); opacity: 1; }
+.projects-checks .is-wait .projects-check-mark { color: var(--warn); opacity: 1; }
+.projects-view .projects-failure { flex: none; max-height: 180px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.projects-from { align-self: stretch; }
+
+.projects-clone { display: flex; flex-direction: column; gap: 8px; margin-top: -6px; overflow-wrap: anywhere; }
+.projects-github { margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--projects-line); }
+.projects-choice { display: flex; align-items: flex-start; gap: 16px; cursor: pointer; }
+.projects-choice > span { flex: 1; }
+.projects-choice strong { color: inherit; font-weight: 600; }
+.projects-needed { display: flex; flex-direction: column; margin: 0; padding: 0; border: 0; font-size: 13px; }
+.projects-needed legend { padding: 0 0 4px; opacity: 0.75; }
+.projects-needed label { display: flex; align-items: center; gap: 10px; min-height: 32px; cursor: pointer; }
+.projects-needed input { width: 16px; height: 16px; margin: 0; accent-color: var(--red); }
+.projects-view .projects-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  appearance: none;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--fg) 35%, var(--bg));
+  cursor: pointer;
+}
+.projects-switch::before { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--bg); }
+.projects-view .projects-switch:checked { background: var(--red); }
+.projects-switch:checked::before { left: 21px; }
+
+/* The GitHub card in the settings of Odysseus */
+#projects-github-card[hidden] { display: none; }
+#projects-github-card a { color: inherit; text-underline-offset: 3px; }
+.projects-github-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 13px; }
+.projects-github-row > :first-child { flex: 1; }
+.projects-github-row .admin-btn-add { flex-shrink: 0; }
+.projects-github-code { font-size: 18px; font-weight: 600; letter-spacing: 0.08em; user-select: all; }
+.projects-github-error { font-size: 13px; color: var(--color-error-light); }
+
 /* The right side can be made narrow with the divider. */
 .projects-side:not(.is-chat) { container-type: inline-size; }
-@container (max-width: 460px) {
+@container (max-width: 520px) {
   .projects-head { gap: 2px; padding: 10px 8px; }
   .projects-tabs { gap: 0; flex-wrap: nowrap; }
   .projects-tab { padding: 0 7px; }
