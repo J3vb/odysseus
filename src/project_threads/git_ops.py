@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from typing import Optional
 
 _TIMEOUT_S = 300
 _MAX_DIFF_CHARS = 400_000
@@ -26,6 +27,13 @@ _FORCED = (
     "-c", "merge.verifySignatures=false",
     "-c", "gc.auto=0",
 )
+# For the calls that sign in to GitHub: nothing in a repository may send the key elsewhere.
+_NETWORK = (
+    "-c", "http.sslVerify=true",
+    "-c", "http.followRedirects=false",
+    "-c", "credential.helper=",
+)
+_PROXY_NAMES = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "GIT_SSL_CAINFO")
 
 
 class GitError(RuntimeError):
@@ -56,10 +64,11 @@ class Git:
         if os.name == "nt":
             self._env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
 
-    def run(self, cwd: str, *args: str, ok_codes: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+    def run(self, cwd: str, *args: str, ok_codes: tuple[int, ...] = (0,),
+            extra_env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
         try:
             result = subprocess.run(
-                ["git", *_FORCED, *args], cwd=cwd, env=self._env, stdin=subprocess.DEVNULL,
+                ["git", *_FORCED, *args], cwd=cwd, env={**self._env, **(extra_env or {})}, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S)
         except FileNotFoundError as exc:
             raise GitError("Git or the folder was not found") from exc
@@ -116,6 +125,32 @@ class Git:
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
 
+    def branches(self, url: str, config: dict[str, str]) -> tuple[list[str], str]:
+        """The branches of a repository on GitHub and the one it opens with."""
+        names, first = [], ""
+        for line in self._online(self._env["HOME"], url, config, "ls-remote", "--symref", "--", url,
+                                 "HEAD", "refs/heads/*").stdout.splitlines():
+            value, _, ref = line.partition("\t")
+            if value.startswith("ref: refs/heads/") and ref == "HEAD":
+                first = value.removeprefix("ref: refs/heads/")
+            elif ref.startswith("refs/heads/"):
+                names.append(ref.removeprefix("refs/heads/"))
+        return names, first
+
+    def remotes(self, folder: str) -> list[str]:
+        """The addresses that this repository knows."""
+        lines = self.run(folder, "config", "--get-regexp", r"^remote\..*\.url$", ok_codes=(0, 1)).stdout.splitlines()
+        return [line.split(" ", 1)[1] for line in lines if " " in line]
+
+    def clone_from_github(self, url: str, config: dict[str, str], branch: str, target: str) -> None:
+        parent = os.path.dirname(target)
+        temporary = os.path.join(parent, f".clone-{uuid.uuid4().hex}")
+        try:
+            self._online(parent, url, config, "clone", "-q", "--no-recurse-submodules", "--branch", branch, "--", url, temporary)
+            os.rename(temporary, target)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
     def commit_all(self, clone: str, message: str) -> str:
         """Commit everything that changed. Returns the commit, or '' without changes."""
         self.run(clone, "add", "-A")
@@ -151,6 +186,115 @@ class Git:
         return {"head_commit": head, "files": files, "diff": diff[:_MAX_DIFF_CHARS],
                 "truncated": len(diff) > _MAX_DIFF_CHARS}
 
+    def deleted_files(self, clone: str, base_commit: str, head: str) -> list[str]:
+        """Files that are gone. A file that only got another name does not count."""
+        return self.out(clone, "diff", "--no-ext-diff", "-M", "--diff-filter=D", "--name-only",
+                        base_commit, head).splitlines()
+
+    def added_lines(self, clone: str, base_commit: str, head: str) -> dict[str, str]:
+        """The new lines of every changed file."""
+        result: dict[str, list[str]] = {}
+        name, in_text = "", False
+        for line in self.run(clone, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
+                             "--no-renames", "--text", "-U0", base_commit, head).stdout.split("\n"):
+            if line.startswith("diff --git "):
+                in_text = False
+            elif line.startswith("@@"):
+                in_text = True
+            elif not in_text and line.startswith("+++ "):
+                name = line[4:].rstrip("\t").removeprefix("b/")
+            elif in_text and line.startswith("+"):
+                result.setdefault(name, []).append(line[1:])
+        return {key: "\n".join(lines) for key, lines in result.items()}
+
+    # Working with GitHub
+
+    def _online(self, cwd: str, url: str, config: dict[str, str], *args: str,
+                ok_codes: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+        env = {name: os.environ[name] for name in _PROXY_NAMES if name in os.environ}
+        env["GIT_ALLOW_PROTOCOL"] = "https" if url.startswith("https://") else "file"
+        env["GIT_CONFIG_COUNT"] = str(len(config))
+        for index, (key, value) in enumerate(config.items()):
+            env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = key, value
+        command, *rest = args
+        return self.run(cwd, *_NETWORK, command, *rest, ok_codes=ok_codes, extra_env=env)
+
+    def fetch_commit(self, folder: str, url: str, config: dict[str, str], branch: str) -> str:
+        """Get the newest commit of a branch on GitHub into this folder. Moves nothing."""
+        ref = f"refs/odysseus/github/{branch}"
+        self._online(folder, url, config, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                     "--", url, f"+refs/heads/{branch}:{ref}")
+        return self.out(folder, "rev-parse", ref)
+
+    def push_commit(self, clone: str, url: str, config: dict[str, str], commit: str, branch: str) -> None:
+        """Send one commit to a branch on GitHub. Never overwrites what is there."""
+        self._online(clone, url, config, "push", "-q", "--no-recurse-submodules", "--", url, f"{commit}:refs/heads/{branch}")
+
+    def has_commit(self, folder: str, commit: str) -> bool:
+        return self.run(folder, "cat-file", "-e", f"{commit}^{{commit}}", ok_codes=(0, 1, 128)).returncode == 0
+
+    def is_ancestor(self, folder: str, older: str, newer: str) -> bool:
+        return self.run(folder, "merge-base", "--is-ancestor", older, newer, ok_codes=(0, 1)).returncode == 0
+
+    def squash(self, clone: str, branch: str, start: str, sent: str, message: str) -> str:
+        """Turn all steps that GitHub does not have yet into one commit, so nothing half done becomes public.
+
+        start is the commit of the base branch that the work builds on, sent the commit that GitHub has.
+        """
+        head = self.head(clone)
+        tree = self.out(clone, "rev-parse", f"{head}^{{tree}}")
+        if sent and self.is_ancestor(clone, start, sent):
+            parents = [sent]
+            if tree == self.out(clone, "rev-parse", f"{sent}^{{tree}}"):
+                parents = []
+        else:
+            parents = [sent, start] if sent else [start]
+        commit = sent if not parents else self.out(
+            clone, "commit-tree", tree, *(part for parent in parents for part in ("-p", parent)), "-m", message)
+        self.run(clone, "update-ref", f"refs/heads/{branch}", commit, head)
+        self.run(clone, "merge", "--quit", ok_codes=(0, 128))
+        return commit
+
+    def _merged_tree(self, folder: str, ours: str, theirs: str) -> str:
+        attempt = self.run(folder, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                           ours, theirs, ok_codes=(0, 1))
+        tree, *conflicts = attempt.stdout.strip().splitlines()
+        if attempt.returncode:
+            raise MergeConflict(sorted(set(filter(None, conflicts))))
+        return tree
+
+    def add_base(self, clone: str, branch: str, base: str, message: str) -> str:
+        """Bring the newest base branch into the work of a thread."""
+        head = self.head(clone)
+        tree = self._merged_tree(clone, head, base)
+        commit = self.out(clone, "commit-tree", tree, "-p", head, "-p", base, "-m", message)
+        self.run(clone, "checkout", "-q", "--force", "-B", branch, commit)
+        return commit
+
+    def start_conflict(self, clone: str, base: str, message: str) -> tuple[list[str], str]:
+        """Put both versions in the files, for the thread to choose from. Returns the files and the commit."""
+        self.run(clone, "-c", "merge.conflictStyle=merge", "merge", "-q", "--no-commit", "--no-ff", base, ok_codes=(0, 1))
+        files = self.out(clone, "diff", "--name-only", "--diff-filter=U").splitlines()
+        return files, self.commit_all(clone, message) or self.head(clone)
+
+    def update_from_github(self, repo: str, branch: str, url: str, config: dict[str, str]) -> str:
+        """Move the user's own branch forward to what GitHub has, or change nothing."""
+        new, old = self.fetch_commit(repo, url, config, branch), self.head(repo, branch)
+        if new == old:
+            return new
+        if self.is_ancestor(repo, new, old):
+            raise GitError(f"{branch} in your code folder has commits that are not on GitHub yet.")
+        if not self.is_ancestor(repo, old, new):
+            raise GitError(f"{branch} in your code folder and on GitHub each have their own commits.")
+        folders = self._checked_out_in(repo, branch)
+        if not folders:
+            self.run(repo, "update-ref", f"refs/heads/{branch}", new, old)
+        elif [os.path.realpath(folder) for folder in folders] != [os.path.realpath(repo)]:
+            raise GitError(f"Branch {branch} is open in another folder: {folders[0]}")
+        else:
+            self.run(repo, *self._checkout_options(repo), "merge", "-q", "--ff-only", new)
+        return new
+
     def _checked_out_in(self, repo: str, branch: str) -> list[str]:
         folders, current = [], ""
         for line in self.out(repo, "worktree", "list", "--porcelain").splitlines():
@@ -179,13 +323,9 @@ class Git:
             if self.out(repo, "rev-parse", temporary_ref) != expected_head:
                 raise GitError("The thread changed after you looked at it. Check the changes again.")
             base = self.head(repo, base_branch)
-            if self.run(repo, "merge-base", "--is-ancestor", expected_head, base, ok_codes=(0, 1)).returncode == 0:
+            if self.is_ancestor(repo, expected_head, base):
                 return base
-            attempt = self.run(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                               base, expected_head, ok_codes=(0, 1))
-            tree, *conflicts = attempt.stdout.strip().splitlines()
-            if attempt.returncode:
-                raise MergeConflict(sorted(set(filter(None, conflicts))))
+            tree = self._merged_tree(repo, base, expected_head)
 
             folders = self._checked_out_in(repo, base_branch)
             if not folders:
