@@ -24,7 +24,7 @@ Het script doet dan alles zelf:
 1. Het stopt een eventueel al draaiend exemplaar van de meter.
 2. Het meet één keer (`laptop_meter.py --once`) om te controleren of alles
    werkt; lukt dat niet, dan stopt het script met een foutmelding.
-3. Het maakt een snelheidsshortcut "Odysseus Companion.lnk" in je
+3. Het maakt een snelkoppeling "Odysseus Companion.lnk" in je
    Start-menu-map én in de map "Startup", zodat de meter bij elke aanmelding
    bij Windows automatisch again start.
 4. Het start de meter meteen.
@@ -61,6 +61,6 @@ Draai het installatiescript met de `-Remove`-optie:
 .\scripts\install-laptop-meter.ps1 -Remove
 ```
 
-Dat stopt het draaiende exemplaar en verwijdert zowel de snelheidsshortcuts
+Dat stopt het draaiende exemplaar en verwijdert zowel de snelkoppelingen
 (Start-menu en Startup-map) als het meetbestand `data/laptop-meter.json`.
 Daarna is er niets meer van de meter op je PC terug te vinden.
