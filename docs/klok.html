@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Klok</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+  }
+
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #111418;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  #klok {
+    font-size: clamp(3rem, 15vw, 10rem);
+    font-weight: 300;
+    letter-spacing: 0.05em;
+    color: #e8eaed;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 0 24px rgba(120, 180, 255, 0.15);
+    user-select: none;
+  }
+
+  #klok .sec {
+    color: #7fb4ff;
+  }
+</style>
+</head>
+<body>
+  <div id="klok" aria-live="polite">--:--:--</div>
+
+  <script>
+    (function () {
+      var klok = document.getElementById("klok");
+
+      function twee(getal) {
+        return String(getal).padStart(2, "0");
+      }
+
+      function update() {
+        var nu = new Date();
+        klok.innerHTML =
+          twee(nu.getHours()) + ":" +
+          twee(nu.getMinutes()) + ":" +
+          '<span class="sec">' + twee(nu.getSeconds()) + "</span>";
+      }
+
+      update();
+      setInterval(update, 1000);
+    })();
+  </script>
+</body>
+</html>
