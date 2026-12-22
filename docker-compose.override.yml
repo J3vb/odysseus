@@ -13,3 +13,9 @@ services:
       - ./src/chat_processor.py:/app/src/chat_processor.py:ro
       - ./src/model_context.py:/app/src/model_context.py:ro
       - ./routes/chat_routes.py:/app/routes/chat_routes.py:ro
+      # Laptop meter in the sidebar; scripts/laptop_meter.py feeds it from Windows.
+      - ./app.py:/app/app.py:ro
+      - ./routes/laptop_meter_routes.py:/app/routes/laptop_meter_routes.py:ro
+      - ./static/index.html:/app/static/index.html:ro
+      - ./static/js/laptopMeter.js:/app/static/js/laptopMeter.js:ro
+      - ./static/css/laptop-meter.css:/app/static/css/laptop-meter.css:ro
