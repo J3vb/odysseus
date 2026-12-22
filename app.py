@@ -861,6 +861,10 @@ app.include_router(setup_hwfit_routes())
 from routes.laptop_meter_routes import setup_laptop_meter_routes
 app.include_router(setup_laptop_meter_routes())
 
+from routes.odysseus_update_routes import default_updates, setup_odysseus_update_routes
+odysseus_updates = default_updates(research_handler)
+app.include_router(setup_odysseus_update_routes(odysseus_updates))
+
 # Model A/B Comparison
 from routes.compare.compare_routes import setup_compare_routes
 app.include_router(setup_compare_routes(session_manager))
@@ -1391,6 +1395,7 @@ async def _startup_event():
     # removes the feature.
     from src.cookbook_serve_lifecycle import cookbook_serve_lifecycle_loop
     _startup_tasks.append(asyncio.create_task(cookbook_serve_lifecycle_loop()))
+    _startup_tasks.append(asyncio.create_task(odysseus_updates.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
     # containment grants, and stop trusting background-job records whose pid the
