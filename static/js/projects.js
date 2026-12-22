@@ -9,6 +9,8 @@ import markdownModule from './markdown.js';
 
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
+const NAV_FOLDED_KEY = 'odysseus-projects-folded';
+const NAV_LIMIT = 5;
 const MAX_TEXT_FILE = 60_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
@@ -54,6 +56,8 @@ let _threadPane = null;
 let _tab = 'threads';
 let _rows = new Map();
 let _content = new Map();
+let _opening = 0;
+let _navAll = false;
 const _drafts = {};
 
 // ── Helpers ──
@@ -300,8 +304,11 @@ function messageNode(message, calls, chatId) {
 // ── Loading ──
 
 async function loadProjects() {
-  _projects = (await api('/projects')).projects;
+  const { projects } = await api('/projects');
+  if (JSON.stringify(projects) === JSON.stringify(_projects)) return;
+  _projects = projects;
   renderProjectPicker();
+  renderNav();
 }
 
 function takeProject(data) {
@@ -311,12 +318,15 @@ function takeProject(data) {
 }
 
 async function openProject(id) {
-  takeProject(await api(`/projects/${id}`));
+  const turn = ++_opening;
+  localStorage.setItem(LAST_PROJECT_KEY, id);
+  const data = await api(`/projects/${id}`);
+  if (turn !== _opening || !_view) return;
+  takeProject(data);
   forgetFiles();
   _rows = new Map();
   _threadPane = null;
   _tab = 'threads';
-  localStorage.setItem(LAST_PROJECT_KEY, id);
   _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, 'Ask something or give a task');
   part('chat').replaceChildren(_mainPane.node);
   renderAll();
@@ -361,6 +371,7 @@ function show(tab) {
 
 function renderAll() {
   if (!_view) return;
+  renderNav();
   renderProjectPicker();
   renderTabs();
   renderModelLine();
@@ -744,6 +755,73 @@ function renderSettings(body) {
   });
 }
 
+// ── The list in the sidebar ──
+
+function navRow(project) {
+  const open = Boolean(_view) && _tab !== 'new-project' && _project?.id === project.id;
+  const count = (status, amount, label) => amount > 0 && h('span', { class: 'projects-nav-count', title: `${amount} ${label}` },
+    statusDot(status), String(amount));
+  return h('div', {
+    class: `list-item${open ? ' active' : ''}`, role: 'button', tabIndex: 0, title: project.name,
+    'aria-current': open ? 'page' : null, 'data-project': project.id,
+    onclick: () => openProjects(project.id),
+    onkeydown: event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      openProjects(project.id);
+    },
+  }, h('span', { class: 'grow' }, project.name),
+  count('running', project.working, 'working'), count('done', project.ready, 'ready to merge'));
+}
+
+function renderNav() {
+  const list = document.getElementById('projects-nav-list');
+  if (!list) return;
+  const folded = localStorage.getItem(NAV_FOLDED_KEY) === '1';
+  const shown = _projects.filter((project, index) => _navAll || index < NAV_LIMIT || (_view && project.id === _project?.id));
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.project : '';
+  list.replaceChildren(...shown.map(navRow));
+  if (_projects.length > NAV_LIMIT) {
+    list.append(h('button', {
+      type: 'button', class: 'projects-nav-more',
+      onclick: () => {
+        _navAll = !_navAll;
+        renderNav();
+      },
+    }, _navAll ? 'Show less' : `Show all (${_projects.length})`));
+  }
+  list.hidden = folded || !_projects.length;
+  if (focused) list.querySelector(`[data-project="${focused}"]`)?.focus();
+  const fold = document.getElementById('projects-nav-fold');
+  fold.hidden = !_projects.length;
+  fold.classList.toggle('is-folded', folded);
+  fold.setAttribute('aria-expanded', String(!folded));
+  document.getElementById('rail-projects')?.classList.toggle('has-ready', _projects.some(project => project.ready > 0));
+}
+
+function initNav() {
+  document.getElementById('projects-nav-add')?.addEventListener('click', event => {
+    event.stopPropagation();
+    openProjects('', true);
+  });
+  document.getElementById('projects-nav-fold')?.addEventListener('click', event => {
+    event.stopPropagation();
+    localStorage.setItem(NAV_FOLDED_KEY, localStorage.getItem(NAV_FOLDED_KEY) === '1' ? '0' : '1');
+    renderNav();
+  });
+  const load = () => loadProjects().catch(() => {});
+  load();
+  document.addEventListener('visibilitychange', () => !document.hidden && load());
+  setInterval(() => !document.hidden && _projects.some(project => project.active) && load(), 5000);
+}
+
+function hideSidebarOnPhone() {
+  if (window.innerWidth >= 768) return;
+  document.getElementById('sidebar')?.classList.add('hidden');
+  document.getElementById('sidebar-backdrop')?.classList.remove('visible');
+  window.syncRailSide?.();
+}
+
 // ── Opening and closing ──
 
 function buildView() {
@@ -769,18 +847,26 @@ function onSidebarClick(event) {
   if (event.target.closest('#session-list, #sidebar-new-chat-btn, #rail-new-session')) closeProjects();
 }
 
-export async function openProjects() {
-  if (_view) return;
+export async function openProjects(id = '', create = false) {
+  hideSidebarOnPhone();
+  if (id) localStorage.setItem(LAST_PROJECT_KEY, id);
+  if (_view) {
+    if (create) show('new-project');
+    else if (id && id === _project?.id) show('threads');
+    else if (id) await attempt(() => openProject(id));
+    return;
+  }
   _view = buildView();
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('projects-open');
   document.addEventListener('click', onSidebarClick, true);
   await attempt(async () => {
     [_models] = await Promise.all([api('/models').then(data => data.models), loadProjects()]);
-    const wanted = _project?.id || localStorage.getItem(LAST_PROJECT_KEY);
+    if (!_view) return;
+    const wanted = localStorage.getItem(LAST_PROJECT_KEY);
     const known = _projects.find(project => project.id === wanted) || _projects[0];
     if (known) await openProject(known.id);
-    else show('new-project');
+    if (!known || create) show('new-project');
   });
   schedule();
 }
@@ -792,12 +878,14 @@ export function closeProjects() {
   forgetFiles();
   _view?.remove();
   _view = null;
+  renderNav();
 }
 
 export function initProjects() {
   for (const id of ['tool-projects-btn', 'rail-projects']) {
     document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
   }
+  initNav();
 }
 
 export default { initProjects, openProjects, closeProjects };
