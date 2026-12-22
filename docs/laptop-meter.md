@@ -51,7 +51,7 @@ Rechtsklik op het icoontje naast de klok en kies **"Stop Odysseus Companion"**.
 Het icoontje verdwijnt en het meten stopt.
 
 Start je hem weer op? Open dan "Odysseus Companion" via het Start-menu (de
-snelheidsshortcut die het installatiescript heeft gemaakt).
+snelkoppeling die het installatiescript heeft gemaakt).
 
 ## 4) Verwijderen
 
