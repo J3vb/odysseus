@@ -35,6 +35,7 @@ import censorModule from './js/censor.js';
 import galleryModule from './js/gallery.js?v=20260910promptcopy1';
 import { UI_VIS_DEFAULT_OFF, resolveVisibility } from './js/ui_visibility.js?v=20260829chatstyle12';
 import tasksModule from './js/tasks.js?v=20260914taskmodel1';
+import projectsModule from './js/projects.js';
 import calendarModule from './js/calendar.js?v=20260914emailsource11';
 import notesModule from './js/notes.js?v=20260911notesselectioncancel1';
 import adminModule from './js/admin.js?v=20260929csssplit';
@@ -185,6 +186,7 @@ function initRailHoverLabels() {
     'rail-archive': 'Library',
     'rail-memory': 'Memory',
     'rail-notes': 'Notes',
+    'rail-projects': 'Projects',
     'rail-skills': 'Skills',
     'rail-tasks': 'Tasks',
     'rail-theme': 'Theme',
@@ -1075,6 +1077,8 @@ function initializeEventListeners() {
       }
     });
   }
+
+  projectsModule.initProjects();
 
   // Tasks tool button
   const toolTasksBtn = el('tool-tasks-btn');

@@ -1,0 +1,803 @@
+// static/js/projects.js
+//
+// Projects view next to the sidebar: the main chat of a project on the left,
+// its threads, files, log and settings on the right. Talks only to
+// /api/project-threads (routes/project_thread_routes.py).
+
+import uiModule from './ui.js?v=20260916largetoolscroll1';
+import markdownModule from './markdown.js';
+
+const API = `${window.location.origin}/api/project-threads`;
+const LAST_PROJECT_KEY = 'odysseus-last-project';
+const MAX_TEXT_FILE = 60_000;
+const STATUS_LABELS = {
+  idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
+  stopped: 'stopped', error: 'error', merged: 'merged',
+};
+const LOG_LABELS = {
+  message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
+  done: 'Done', idle: 'Answered', stopped: 'Stopped', error: 'Error',
+};
+const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
+const GROUPS = [
+  ['Ready to merge', chat => chat.status === 'done' && chat.has_changes],
+  ['Working', chat => isBusy(chat)],
+  ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
+  ['Done', chat => chat.status === 'done' || chat.status === 'idle'],
+  ['Merged', chat => chat.status === 'merged'],
+];
+const IMAGE_TYPES = {
+  svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+};
+// A page from a thread may not run scripts or load anything from another site.
+const PAGE_RULES = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+const ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  back: '<path d="m15 6-6 6 6 6"/>',
+  send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+  merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
+};
+
+let _view = null;
+let _timer = null;
+let _tick = 0;
+let _models = [];
+let _projects = [];
+let _project = null;
+let _chats = [];
+let _files = [];
+let _mainPane = null;
+let _threadPane = null;
+let _tab = 'threads';
+let _rows = new Map();
+let _content = new Map();
+const _drafts = {};
+
+// ── Helpers ──
+
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key in node && key !== 'role') node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat().filter(child => child !== null && child !== undefined && child !== false && child !== ''));
+  return node;
+}
+
+function icon(name, size = 16) {
+  const holder = document.createElement('template');
+  holder.innerHTML = `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+  return holder.content.firstElementChild;
+}
+
+function button(label, onclick, options = {}) {
+  const { kind = '', symbol = '', ...props } = options;
+  return h('button', { type: 'button', class: `projects-btn ${kind}`, onclick, ...props }, symbol && icon(symbol, 14), label);
+}
+
+function iconButton(label, symbol, onclick, props = {}) {
+  return h('button', { type: 'button', class: 'projects-icon-btn', title: label, 'aria-label': label, onclick, ...props }, icon(symbol, 18));
+}
+
+async function request(path, method = 'GET', body = undefined) {
+  const response = await fetch(API + path, {
+    method,
+    credentials: 'same-origin',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) {
+    const { detail } = await response.json().catch(() => ({}));
+    const text = Array.isArray(detail) ? detail.map(item => item.msg).join('. ') : detail;
+    throw new Error(text || `The server answered with ${response.status}`);
+  }
+  return response;
+}
+
+const api = async (...args) => (await request(...args)).json();
+
+async function attempt(work) {
+  try {
+    return await work();
+  } catch (error) {
+    uiModule.showError(error.message);
+    return null;
+  }
+}
+
+const part = name => _view?.querySelector(`[data-part="${name}"]`);
+const chatById = id => _chats.find(chat => chat.id === id);
+const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
+const threads = () => _chats.filter(chat => chat.kind === 'thread');
+
+function ago(seconds) {
+  const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return `${minutes}m`;
+  return minutes < 1440 ? `${Math.floor(minutes / 60)}h` : `${Math.floor(minutes / 1440)}d`;
+}
+
+function changeText(chat) {
+  if (!chat.change_count) return '';
+  const [files, added, removed] = chat.change_count.split(' ');
+  return `${files} ${files === '1' ? 'file' : 'files'}, +${added} -${removed}`;
+}
+
+function statusDot(status) {
+  return h('span', { class: `projects-dot is-${status}` });
+}
+
+function markdown(text) {
+  const holder = document.createElement('template');
+  holder.innerHTML = markdownModule.mdToHtml(text);
+  // The model writes this text. An image address in it would be loaded without a click.
+  for (const image of holder.content.querySelectorAll('img')) {
+    image.replaceWith(h('a', { href: image.getAttribute('src'), target: '_blank', rel: 'noopener noreferrer' },
+      image.alt || image.getAttribute('src')));
+  }
+  return h('div', { class: 'projects-text' }, holder.content);
+}
+
+// ── A chat: used for the main chat and for an open thread ──
+
+class ChatPane {
+  constructor(chatId, placeholder) {
+    this.chatId = chatId;
+    this.messages = [];
+    this.liveText = '';
+    this.box = h('div', { class: 'projects-messages', 'aria-live': 'polite' });
+    this.activity = h('div', { class: 'projects-activity' });
+    this.input = h('textarea', {
+      class: 'projects-input', rows: 1, value: _drafts[chatId] || '', placeholder, 'aria-label': placeholder,
+      oninput: () => {
+        _drafts[chatId] = this.input.value;
+        this.fitInput();
+      },
+      onkeydown: event => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          this.send();
+        }
+      },
+    });
+    this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addFiles()) });
+    this.sendButton = h('button', { type: 'button', class: 'projects-send', title: 'Send', 'aria-label': 'Send', onclick: () => this.send() }, icon('send'));
+    this.stopButton = button('Stop', () => this.stop(), { symbol: 'stop', hidden: true });
+    this.node = h('div', { class: 'projects-pane' }, h('div', { class: 'projects-scroll' }, this.box),
+      h('div', { class: 'projects-foot' }, this.activity,
+        h('div', { class: 'projects-composer' },
+          iconButton('Add a text file', 'plus', () => this.picker.click()), this.picker,
+          this.input, this.stopButton, this.sendButton)));
+  }
+
+  fitInput() {
+    this.input.style.height = 'auto';
+    this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
+  }
+
+  async addFiles() {
+    const files = [...this.picker.files];
+    this.picker.value = '';
+    for (const file of files) {
+      const text = file.size <= MAX_TEXT_FILE ? await file.text() : '';
+      if (!text || text.includes('\0')) {
+        throw new Error(`${file.name} cannot be added. Only text files up to ${MAX_TEXT_FILE / 1000} KB work here.`);
+      }
+      this.input.value = `${this.input.value.trimEnd()}\n\n${file.name}:\n\`\`\`\n${text.trimEnd()}\n\`\`\`\n`.trimStart();
+    }
+    _drafts[this.chatId] = this.input.value;
+    this.fitInput();
+    this.input.focus();
+  }
+
+  async load(scroll = false) {
+    const after = this.messages.length ? this.messages[this.messages.length - 1].id : 0;
+    const data = await api(`/chats/${this.chatId}/messages?after=${after}`);
+    const fresh = data.messages.filter(message => message.id > (this.messages[this.messages.length - 1]?.id || 0));
+    const changed = fresh.length > 0 || data.text !== this.liveText;
+    this.messages.push(...fresh);
+    this.liveText = data.text;
+    _chats = _chats.map(chat => (chat.id === this.chatId ? data.chat : chat));
+    if (changed || scroll) this.render(scroll);
+    this.renderActivity();
+  }
+
+  render(forceScroll = false) {
+    const scroller = this.box.parentElement;
+    const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+    const opened = new Set([...this.box.querySelectorAll('details[open]')].map(node => node.dataset.id));
+    const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
+    const nodes = this.messages.map(message => {
+      const node = messageNode(message, calls, this.chatId);
+      if (node?.tagName === 'DETAILS') {
+        node.dataset.id = String(message.id);
+        node.open = opened.has(node.dataset.id);
+      }
+      return node;
+    }).filter(Boolean);
+    if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
+    if (!nodes.length) {
+      nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
+    }
+    this.box.replaceChildren(...nodes);
+    if (forceScroll || atEnd) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  renderActivity() {
+    const chat = chatById(this.chatId);
+    if (!chat) return;
+    const busy = isBusy(chat);
+    const seconds = chat.live ? Math.max(0, Math.round(Date.now() / 1000 - chat.live.since)) : 0;
+    const doing = chat.status === 'queued' ? STATUS_LABELS.queued : chat.live?.activity || 'working';
+    this.activity.textContent = busy ? `${doing}, ${seconds}s` : chat.error;
+    this.activity.classList.toggle('is-error', !busy && chat.status === 'error');
+    this.sendButton.hidden = busy;
+    this.stopButton.hidden = !busy;
+  }
+
+  async send() {
+    const text = this.input.value.trim();
+    if (!text || isBusy(chatById(this.chatId))) return;
+    if (!await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text }))) return;
+    _drafts[this.chatId] = '';
+    this.input.value = '';
+    this.fitInput();
+    await attempt(refresh);
+    this.render(true);
+  }
+
+  async stop() {
+    this.stopButton.disabled = true;
+    await attempt(() => api(`/chats/${this.chatId}/stop`, 'POST'));
+    this.stopButton.disabled = false;
+    await attempt(refresh);
+  }
+}
+
+function toolRow(message, calls, chatId) {
+  const call = calls.get(message.meta.call_id);
+  let detail = '';
+  try {
+    const values = JSON.parse(call?.function.arguments || '{}');
+    detail = values.path || values.name || values.title || values.text || '';
+  } catch { /* the model sent broken arguments, the output says so */ }
+  if (message.meta.name === 'show_file' && message.meta.ok) {
+    const file = _files.find(item => item.chat_id === chatId && item.name === detail);
+    if (file) return shownFile(file);
+  }
+  return h('details', { class: message.meta.ok ? '' : 'is-failed' },
+    h('summary', {}, `${message.meta.name} ${detail}`),
+    h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
+}
+
+function shownFile(file) {
+  if (file.kind === 'page') return h('div', {}, button(`Open ${file.name}`, () => openFile(file)));
+  return h('button', { type: 'button', class: 'projects-card is-large', title: file.name, onclick: () => openFile(file) }, filePreview(file, true));
+}
+
+function messageNode(message, calls, chatId) {
+  if (message.role === 'tool') return toolRow(message, calls, chatId);
+  if (message.role === 'report') {
+    const { chat_id: id, title, status } = message.meta;
+    return h('div', { class: 'projects-message is-report' },
+      h('div', { class: 'projects-report-head' }, statusDot(status), h('strong', {}, title),
+        h('span', { class: 'projects-muted' }, STATUS_LABELS[status] || ''),
+        chatById(id) && button('Open thread', () => attempt(() => openThread(id)))),
+      markdown(message.content));
+  }
+  if (!message.content) return null;
+  return h('div', { class: `projects-message is-${message.role}` },
+    message.role === 'user' ? h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
+}
+
+// ── Loading ──
+
+async function loadProjects() {
+  _projects = (await api('/projects')).projects;
+  renderProjectPicker();
+}
+
+function takeProject(data) {
+  _project = data.project;
+  _chats = data.chats;
+  _files = data.files;
+}
+
+async function openProject(id) {
+  takeProject(await api(`/projects/${id}`));
+  forgetFiles();
+  _rows = new Map();
+  _threadPane = null;
+  _tab = 'threads';
+  localStorage.setItem(LAST_PROJECT_KEY, id);
+  _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, 'Ask something or give a task');
+  part('chat').replaceChildren(_mainPane.node);
+  renderAll();
+  await _mainPane.load(true);
+  _mainPane.input.focus();
+}
+
+async function refresh() {
+  if (!_view || !_project) return;
+  const id = _project.id;
+  const seen = () => JSON.stringify([_chats.map(chat => [chat.id, chat.status, chat.has_changes]), _files.map(file => file.id)]);
+  const before = seen();
+  const data = await api(`/projects/${id}`);
+  if (_project?.id !== id) return;
+  takeProject(data);
+  const changed = before !== seen();
+  if (changed) loadProjects().catch(() => {});
+  renderModelLine();
+  if (_tab === 'threads') renderThreads();
+  else if (_tab === 'files' && changed) renderFiles();
+  else if (_tab === 'log') await renderLog(true);
+  else if (_tab === 'thread') renderThreadHead();
+  await Promise.all([_mainPane, _tab === 'thread' ? _threadPane : null].filter(Boolean).map(pane => pane.load()));
+}
+
+function schedule() {
+  clearTimeout(_timer);
+  if (!_view) return;
+  _timer = setTimeout(async () => {
+    _tick += 1;
+    if (!document.hidden && (_chats.some(isBusy) || _tick % 4 === 0)) await refresh().catch(() => {});
+    schedule();
+  }, 1000);
+}
+
+// ── Right side ──
+
+function show(tab) {
+  _tab = tab;
+  renderAll();
+}
+
+function renderAll() {
+  if (!_view) return;
+  renderProjectPicker();
+  renderTabs();
+  renderModelLine();
+  _view.classList.toggle('is-empty', !_project);
+  const body = part('body');
+  body.className = 'projects-body';
+  if (!_project || _tab === 'new-project') renderNewProject(body);
+  else if (_tab === 'new-thread') renderNewThread(body);
+  else if (_tab === 'settings') renderSettings(body);
+  else if (_tab === 'files') renderFiles();
+  else if (_tab === 'log') attempt(() => renderLog());
+  else if (_tab === 'thread') renderThread(body);
+  else {
+    body.replaceChildren();
+    renderThreads();
+  }
+}
+
+function renderProjectPicker() {
+  const picker = part('project');
+  if (!picker) return;
+  picker.replaceChildren(
+    ..._projects.map(project => h('option', { value: project.id }, project.active ? `${project.name}, working` : project.name)),
+    h('option', { value: '' }, 'New project'));
+  picker.value = _tab === 'new-project' || !_project ? '' : _project.id;
+}
+
+function renderTabs() {
+  const active = _tab === 'thread' ? 'threads' : _tab;
+  part('tabs').replaceChildren(...(_project ? TABS : []).map(([tab, label]) => h('button', {
+    type: 'button', role: 'tab', class: `projects-tab${tab === active ? ' active' : ''}`,
+    'aria-selected': String(tab === active), onclick: () => show(tab),
+  }, label)));
+  part('new-thread').hidden = !_project;
+}
+
+function renderModelLine() {
+  const line = part('model');
+  if (!line) return;
+  const model = _project?.main_model;
+  line.replaceChildren(statusDot(model ? 'merged' : 'idle'),
+    h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
+}
+
+function renderThreads() {
+  const body = part('body');
+  const list = threads();
+  const groups = GROUPS.map(([name]) => [name, []]);
+  for (const chat of list) groups[GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
+  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id)]);
+  for (const chat of list) {
+    if (!_rows.has(chat.id)) _rows.set(chat.id, threadRow(chat.id));
+    _rows.get(chat.id).update(chat);
+  }
+  if (body.dataset.layout === layout && body.childElementCount) return;
+  body.dataset.layout = layout;
+  if (!list.length) {
+    body.replaceChildren(h('div', { class: 'projects-empty' }, 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
+    return;
+  }
+  const newest = _files.slice(0, 3);
+  body.replaceChildren(
+    ...(newest.length ? [h('section', {}, h('h3', {}, 'Made by threads'),
+      h('div', { class: 'projects-strip' }, newest.map(file => fileCard(file)),
+        _files.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
+    ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => h('section', {},
+      h('h3', {}, `${name}, ${chats.length}`), chats.map(chat => _rows.get(chat.id).node))));
+}
+
+function threadRow(id) {
+  const dot = statusDot('idle');
+  const when = h('span', { class: 'projects-muted' });
+  const now = h('div', { class: 'projects-row-now' });
+  const model = h('span');
+  const changes = h('span', { class: 'projects-row-changes' });
+  const cards = h('div', { class: 'projects-strip' });
+  const title = h('span', { class: 'projects-row-title' });
+  const node = h('div', { class: 'projects-row' }, dot, h('div', { class: 'projects-row-main' },
+    h('button', { type: 'button', class: 'projects-row-open', onclick: () => attempt(() => openThread(id)) }, title, when),
+    now, h('div', { class: 'projects-row-meta projects-muted' }, model, changes), cards));
+  return {
+    node,
+    update(chat) {
+      dot.className = `projects-dot is-${chat.status}`;
+      title.textContent = chat.title;
+      when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
+      now.textContent = isBusy(chat)
+        ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
+        : chat.summary || chat.error || STATUS_LABELS[chat.status];
+      now.classList.toggle('is-error', chat.status === 'error');
+      model.textContent = `Local, ${chat.model || _project.thread_model || 'no model'}`;
+      const count = changeText(chat);
+      if (changes.dataset.count !== count) {
+        changes.dataset.count = count;
+        changes.replaceChildren(...(count ? [icon('merge', 13), count] : []));
+      }
+      const files = _files.filter(file => file.chat_id === id).slice(0, 3);
+      const key = files.map(file => file.id).join();
+      if (cards.dataset.key !== key) {
+        cards.dataset.key = key;
+        cards.replaceChildren(...files.map(file => fileCard(file)));
+      }
+    },
+  };
+}
+
+// ── One thread ──
+
+async function openThread(id, view = 'chat') {
+  if (!chatById(id)) await refresh();
+  if (_threadPane?.chatId !== id) _threadPane = new ChatPane(id, 'Give this thread a new instruction');
+  _threadPane.view = view;
+  show('thread');
+  await _threadPane.load(true);
+}
+
+function modelSelect(endpointId, model, emptyLabel, props = {}) {
+  const value = endpointId ? JSON.stringify([endpointId, model]) : '';
+  const options = _models.map(item => [JSON.stringify([item.endpoint_id, item.model]), `${item.model} (${item.endpoint})`]);
+  if (value && !options.some(([key]) => key === value)) options.unshift([value, `${model} (not available now)`]);
+  return h('select', { class: 'projects-field-input', ...props },
+    [['', emptyLabel], ...options].map(([key, label]) => h('option', { value: key, selected: key === value }, label)));
+}
+
+const readModel = select => (select.value ? JSON.parse(select.value) : ['', '']);
+
+function renderThread(body) {
+  body.className = 'projects-body is-thread';
+  body.replaceChildren(h('div', { 'data-part': 'thread-head' }), h('div', { class: 'projects-thread-body', 'data-part': 'thread-body' }));
+  renderThreadHead();
+  if (_threadPane.view === 'changes') attempt(() => renderChanges(part('thread-body')));
+  else part('thread-body').replaceChildren(_threadPane.node);
+}
+
+function renderThreadHead() {
+  const head = part('thread-head');
+  const chat = chatById(_threadPane.chatId);
+  if (!head || !chat) return;
+  const state = JSON.stringify([chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, _threadPane.view]);
+  if (head.dataset.state === state) return;
+  head.dataset.state = state;
+  const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
+    disabled: isBusy(chat), 'aria-label': 'Model of this thread',
+    onchange: () => attempt(async () => {
+      const [endpoint_id, model] = readModel(select);
+      await api(`/chats/${chat.id}`, 'PATCH', { endpoint_id, model });
+      await refresh();
+    }),
+  });
+  const onChanges = _threadPane.view === 'changes';
+  head.replaceChildren(
+    h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
+      h('h2', {}, chat.title),
+      h('span', { class: 'projects-actions' },
+        (chat.has_changes || onChanges) && button(onChanges ? 'Chat' : 'Changes', () => {
+          _threadPane.view = onChanges ? 'chat' : 'changes';
+          renderAll();
+        }),
+        chat.has_changes && !isBusy(chat) && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
+    h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(chat.status),
+      h('span', {}, chat.status === 'done' && chat.has_changes ? 'ready to merge' : STATUS_LABELS[chat.status]),
+      chat.has_changes && h('span', {}, changeText(chat)), select));
+}
+
+function diffNode(diff) {
+  return h('pre', { class: 'projects-diff' }, diff.split('\n').map(line => {
+    let kind = '';
+    if (line.startsWith('diff --git')) kind = 'is-file';
+    else if (line.startsWith('@@')) kind = 'is-hunk';
+    else if (line.startsWith('+') && !line.startsWith('+++ ')) kind = 'is-added';
+    else if (line.startsWith('-') && !line.startsWith('--- ')) kind = 'is-removed';
+    return h('span', { class: kind }, `${line}\n`);
+  }));
+}
+
+async function renderChanges(body) {
+  const id = _threadPane.chatId;
+  const changes = await api(`/chats/${id}/changes`);
+  if (id !== _threadPane?.chatId || _threadPane.view !== 'changes' || !body.isConnected) return;
+  // Merging approves exactly the version that is on the screen.
+  _threadPane.shownCommit = changes.head_commit;
+  if (!changes.files.length) {
+    body.replaceChildren(h('div', { class: 'projects-empty' }, 'There are no changes to merge.'));
+    return;
+  }
+  body.replaceChildren(h('div', { class: 'projects-changes' },
+    h('ul', { class: 'projects-changed' }, changes.files.map(file => h('li', {}, file.path,
+      h('span', { class: 'projects-muted' }, ` +${file.added} -${file.removed}`)))),
+    changes.truncated && h('div', { class: 'is-error' }, 'This change is too large to show completely.'),
+    diffNode(changes.diff)));
+}
+
+async function mergeThread(id) {
+  if (_threadPane.view !== 'changes') {
+    _threadPane.view = 'changes';
+    renderAll();
+    uiModule.showToast('Look at the changes first, then press Merge again');
+    return;
+  }
+  const commit = _threadPane.shownCommit;
+  if (!commit) return;
+  const chat = chatById(id);
+  const yes = await uiModule.styledConfirm(
+    `Merge "${chat.title}" (${changeText(chat)}) into ${_project.base_branch}?`, { title: 'Merge thread', confirmText: 'Merge' });
+  if (!yes) return;
+  try {
+    await api(`/chats/${id}/merge`, 'POST', { head_commit: commit });
+    uiModule.showToast(`Merged into ${_project.base_branch}`);
+    if (_threadPane?.chatId === id) _threadPane.view = 'chat';
+  } finally {
+    await refresh();
+    if (_tab === 'thread') renderAll();
+  }
+}
+
+// ── Pictures and pages ──
+
+function forgetFiles() {
+  for (const item of _content.values()) item.then(value => value.url && URL.revokeObjectURL(value.url), () => {});
+  _content = new Map();
+}
+
+function fileContent(file) {
+  if (!_content.has(file.id)) {
+    const loading = request(`/files/${file.id}`).then(async response => {
+      if (file.kind === 'page') return { text: await response.text() };
+      const type = IMAGE_TYPES[file.name.split('.').pop().toLowerCase()];
+      return { url: URL.createObjectURL(new Blob([await response.arrayBuffer()], { type })) };
+    });
+    loading.catch(() => _content.delete(file.id));
+    _content.set(file.id, loading);
+  }
+  return _content.get(file.id);
+}
+
+function filePreview(file, small) {
+  const holder = h('span', { class: `projects-preview is-${file.kind}${small ? ' is-small' : ''}` });
+  fileContent(file).then(({ url, text }) => {
+    if (url) holder.append(h('img', { src: url, alt: file.name }));
+    else {
+      const frame = h('iframe', { title: file.name, tabIndex: small ? -1 : 0, referrerPolicy: 'no-referrer' });
+      frame.setAttribute('sandbox', '');
+      frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${PAGE_RULES}">${text}`;
+      holder.append(frame);
+    }
+  }, () => holder.append('Could not load this file'));
+  return holder;
+}
+
+function fileCard(file) {
+  return h('button', { type: 'button', class: 'projects-card', title: file.name, onclick: () => openFile(file) },
+    filePreview(file, true),
+    h('span', { class: 'projects-card-name' }, h('span', {}, file.name), h('span', { class: 'projects-muted' }, ago(file.created_at))));
+}
+
+function renderFiles() {
+  const body = part('body');
+  body.replaceChildren(_files.length
+    ? h('div', { class: 'projects-strip is-wrapped' }, _files.map(file => fileCard(file)))
+    : h('div', { class: 'projects-empty' }, 'Pictures and pages that a thread makes appear here.'));
+}
+
+function openFile(file) {
+  const from = _tab;
+  _tab = 'file';
+  renderTabs();
+  const chat = chatById(file.chat_id);
+  part('body').className = 'projects-body is-thread';
+  part('body').replaceChildren(
+    h('div', { class: 'projects-thread-title' }, iconButton('Back', 'back', () => show(from)), h('h2', {}, file.name),
+      h('span', { class: 'projects-actions' },
+        chat?.kind === 'thread' && button('Open thread', () => attempt(() => openThread(chat.id))),
+        h('a', { class: 'projects-btn', href: `${API}/files/${file.id}`, download: file.name }, 'Download'))),
+    filePreview(file, false));
+}
+
+// ── Log ──
+
+function logText(event) {
+  const data = event.data;
+  if (event.kind === 'model') return `step ${data.step}, ${data.seconds}s, ${data.tokens_in ?? '?'} in, ${data.tokens_out ?? '?'} out ${data.error || ''}`;
+  if (event.kind === 'tool') return `${data.name} ${data.arguments}`;
+  return data.error || data.text || data.reason || [data.note, (data.commit || '').slice(0, 10)].filter(Boolean).join(' ');
+}
+
+async function renderLog(onlyWhenNew = false) {
+  const body = part('body');
+  const { events } = await api(`/projects/${_project.id}/log`);
+  if (_tab !== 'log') return;
+  const first = String(events[0]?.id || '');
+  if (onlyWhenNew && body.dataset.log === first) return;
+  body.dataset.log = first;
+  const opened = new Set([...body.querySelectorAll('details[open]')].map(node => node.dataset.id));
+  const titles = new Map(_chats.map(item => [item.id, item.title]));
+  body.replaceChildren(events.length ? h('div', { class: 'projects-log' }, events.map(event => {
+    const row = h('details', { class: event.ok ? '' : 'is-failed' },
+      h('summary', {},
+        h('time', {}, new Date(event.created_at * 1000).toLocaleTimeString()),
+        h('strong', {}, LOG_LABELS[event.kind] || event.kind),
+        h('span', { class: 'projects-log-text' }, logText(event)),
+        h('span', { class: 'projects-muted' }, titles.get(event.chat_id) || '')),
+      h('pre', {}, JSON.stringify(event.data, null, 2)));
+    row.dataset.id = String(event.id);
+    row.open = opened.has(row.dataset.id);
+    return row;
+  })) : h('div', { class: 'projects-empty' }, 'Nothing in the log yet.'));
+}
+
+// ── Forms ──
+
+const field = (label, input) => h('label', { class: 'projects-field' }, h('span', {}, label), input);
+const textInput = (value, options = {}) => h('input', { type: 'text', class: 'projects-field-input', value, ...options });
+const textArea = (value, rows, options = {}) => h('textarea', { class: 'projects-field-input', rows, value, ...options });
+
+function form(body, title, fields, buttonText, onsubmit) {
+  const submit = h('button', { type: 'submit', class: 'projects-btn is-main' }, buttonText);
+  body.replaceChildren(h('form', {
+    class: 'projects-form',
+    onsubmit: async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      await attempt(onsubmit);
+      submit.disabled = false;
+    },
+  }, h('h2', {}, title), fields, h('div', {}, submit)));
+}
+
+function noModels() {
+  return _models.length ? null : h('div', { class: 'is-error' }, 'No local model found. Add your local model server in the settings of Odysseus first. Projects do not use cloud models yet.');
+}
+
+function renderNewProject(body) {
+  const name = textInput('', { required: true, maxLength: 80 });
+  const repo = textInput('', { placeholder: 'Empty: Odysseus makes a new folder', spellcheck: false });
+  const model = modelSelect('', '', 'Choose later');
+  if (_models.length === 1) model.selectedIndex = 1;
+  form(body, 'New project', [noModels(), field('Name', name), field('Code folder (git repository)', repo), field('Local model', model)],
+    'Create project', async () => {
+      const [endpoint_id, modelName] = readModel(model);
+      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, endpoint_id, model: modelName });
+      await loadProjects();
+      await openProject(project.id);
+    });
+  name.focus();
+}
+
+function renderNewThread(body) {
+  const title = textInput('', { required: true, maxLength: 80 });
+  const task = textArea('', 8, { required: true });
+  const model = modelSelect('', '', `${_project.thread_model || 'none chosen'}, from the project`);
+  form(body, 'New thread', [field('Title', title), field('Task', task), field('Model', model)], 'Start thread', async () => {
+    const [endpoint_id, modelName] = readModel(model);
+    const chat = await api(`/projects/${_project.id}/threads`, 'POST',
+      { title: title.value, task: task.value, endpoint_id, model: modelName });
+    _chats.push(chat);
+    await openThread(chat.id);
+  });
+  title.focus();
+}
+
+function renderSettings(body) {
+  const name = textInput(_project.name, { required: true, maxLength: 80 });
+  const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None');
+  const thread = modelSelect(_project.thread_endpoint_id, _project.thread_model, 'None');
+  const instructions = textArea(_project.instructions, 4, { maxLength: 12000 });
+  const overview = textArea(_project.overview, 8, { maxLength: 12000 });
+  form(body, 'Settings', [
+    noModels(), field('Name', name), field('Model of the main chat', main), field('Model of the threads', thread),
+    field('Instructions for every chat', instructions), field('Goal, decisions and current state', overview),
+    h('div', { class: 'projects-muted' }, `Code: ${_project.repo_path}, branch ${_project.base_branch}`),
+  ], 'Save', async () => {
+    const [main_endpoint_id, main_model] = readModel(main);
+    const [thread_endpoint_id, thread_model] = readModel(thread);
+    _project = await api(`/projects/${_project.id}`, 'PATCH', {
+      name: name.value, main_endpoint_id, main_model, thread_endpoint_id, thread_model,
+      instructions: instructions.value, overview: overview.value,
+    });
+    uiModule.showToast('Project saved');
+    renderModelLine();
+    await loadProjects();
+  });
+}
+
+// ── Opening and closing ──
+
+function buildView() {
+  const picker = h('select', {
+    class: 'projects-picker', 'data-part': 'project', 'aria-label': 'Choose a project',
+    onchange: () => (picker.value ? attempt(() => openProject(picker.value)) : show('new-project')),
+  });
+  return h('main', { class: 'projects-view', id: 'projects-view', 'aria-label': 'Projects' },
+    h('section', { class: 'projects-side is-chat', 'aria-label': 'Project chat' },
+      h('header', { class: 'projects-head' }, picker, iconButton('Project settings', 'gear', () => _project && show('settings'))),
+      h('div', { class: 'projects-chat', 'data-part': 'chat' }),
+      h('div', { class: 'projects-model projects-muted', 'data-part': 'model' })),
+    h('section', { class: 'projects-side', 'aria-label': 'Threads and files' },
+      h('header', { class: 'projects-head' },
+        h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
+        button('New thread', () => show('new-thread'), { symbol: 'plus', 'data-part': 'new-thread' }),
+        iconButton('Close projects', 'close', closeProjects)),
+      h('div', { class: 'projects-body', 'data-part': 'body' })));
+}
+
+// Choosing or starting a normal chat in the sidebar leaves the Projects view.
+function onSidebarClick(event) {
+  if (event.target.closest('#session-list, #sidebar-new-chat-btn, #rail-new-session')) closeProjects();
+}
+
+export async function openProjects() {
+  if (_view) return;
+  _view = buildView();
+  document.getElementById('chat-container').after(_view);
+  document.body.classList.add('projects-open');
+  document.addEventListener('click', onSidebarClick, true);
+  await attempt(async () => {
+    [_models] = await Promise.all([api('/models').then(data => data.models), loadProjects()]);
+    const wanted = _project?.id || localStorage.getItem(LAST_PROJECT_KEY);
+    const known = _projects.find(project => project.id === wanted) || _projects[0];
+    if (known) await openProject(known.id);
+    else show('new-project');
+  });
+  schedule();
+}
+
+export function closeProjects() {
+  clearTimeout(_timer);
+  document.removeEventListener('click', onSidebarClick, true);
+  document.body.classList.remove('projects-open');
+  forgetFiles();
+  _view?.remove();
+  _view = null;
+}
+
+export function initProjects() {
+  for (const id of ['tool-projects-btn', 'rail-projects']) {
+    document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
+  }
+}
+
+export default { initProjects, openProjects, closeProjects };
