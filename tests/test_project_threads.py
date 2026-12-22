@@ -165,6 +165,20 @@ def test_owner_separation_and_log_redaction(tmp_path):
     assert redact("MY_API_KEY_OLD=abcdef123") == "MY_API_KEY_OLD=***"
 
 
+def test_project_list_is_last_used_first_with_counts(tmp_path):
+    store = Store(str(tmp_path / "data"))
+    old, new, empty = (store.create_project("me", name, "/code", "main") for name in ("Old", "New", "Empty"))
+    finished, untouched, busy = (store.create_thread(old["id"], title) for title in ("a", "b", "c"))
+    store.update_chat(finished["id"], status="done", base_commit="1", head_commit="2")
+    store.update_chat(untouched["id"], status="done", base_commit="1", head_commit="1")
+    store.update_chat(busy["id"], status="running")
+    main = next(chat for chat in store.list_chats(new["id"]) if chat["kind"] == "main")
+    store.update_chat(main["id"], status="running")
+    rows = store.list_projects("me")
+    assert [(row["name"], row["active"], row["working"], row["ready"]) for row in rows] == [
+        ("New", 1, 0, 0), ("Old", 1, 1, 1), ("Empty", 0, 0, 0)]
+
+
 def test_redaction_stays_fast_on_long_text_without_spaces():
     started = time.perf_counter()
     redact("x" * 200_000)

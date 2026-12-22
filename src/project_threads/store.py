@@ -198,11 +198,15 @@ class Store:
         return self.get_project(project_id, owner)
 
     def list_projects(self, owner: str) -> list[dict]:
+        """Projects of one user, last used first, with the number of busy and finished chats."""
         with self._db() as db:
             rows = db.execute(
-                "SELECT p.*, (SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id "
-                "AND c.status IN ('queued', 'running')) AS active "
-                "FROM projects p WHERE owner = ? ORDER BY name COLLATE NOCASE", (owner,)).fetchall()
+                "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
+                "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
+                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit), 0) AS ready "
+                "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
+                "ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
+                (owner,)).fetchall()
         return [dict(row) for row in rows]
 
     def get_project(self, project_id: str, owner: Optional[str] = None) -> Optional[dict]:

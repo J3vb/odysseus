@@ -292,12 +292,54 @@ textarea.projects-field-input { resize: vertical; }
   .projects-side.is-chat .projects-head { padding-left: 48px; padding-right: 48px; }
 }
 
-/* Sidebar entry, lined up with New Chat and Search */
+/* Sidebar entry, lined up with New Chat and Search, with the projects below it */
+#projects-nav { flex: 0 0 auto; }
+#projects-nav [hidden] { display: none !important; }
 #tool-projects-btn {
   margin: 0;
   padding: 8px 8px;
 }
+#projects-nav-add { opacity: 0.45 !important; }
+#tool-projects-btn:hover #projects-nav-add, #projects-nav-add:focus-visible { opacity: 0.9 !important; }
+#projects-nav-fold { width: auto; height: 14px; min-width: 0; min-height: 0; margin-left: 4px; padding: 0 2px; }
+#projects-nav-fold.is-folded .section-collapse-chevron { transform: rotate(-90deg); }
+#projects-nav-fold:focus-visible { outline: 1px solid var(--red); }
+#projects-nav-list { max-height: min(42vh, 420px); padding-bottom: 4px; overflow: hidden auto; scrollbar-width: thin; }
+#projects-nav-list .list-item { min-height: 24px; box-sizing: border-box; }
+#projects-nav-list .list-item.active { box-shadow: inset 2px 0 0 var(--red); }
+#projects-nav-list .grow { text-overflow: ellipsis; }
+.projects-nav-count { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.projects-nav-count .projects-dot { width: 8px; height: 8px; }
+.projects-nav-more {
+  width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 9.75px;
+  text-align: left;
+  opacity: 0.6;
+  cursor: pointer;
+}
+.projects-nav-more:hover { background: transparent; opacity: 1; }
+#rail-projects.has-ready { opacity: 0.8; }
+#rail-projects.has-ready::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hl-function);
+}
+/* An open project is the current place, not the chat behind it. */
+body.projects-open #session-list .active-session { background: transparent; }
 @media (max-width: 768px) {
+  #projects-nav-fold { width: 32px; height: 32px; justify-content: center; }
+  .projects-nav-more { height: 44px; padding: 0 10px; font-size: 13px; }
+  .projects-nav-count { font-size: 13px; }
   #tool-projects-btn {
     padding: 12px 10px !important;
     min-height: 48px !important;

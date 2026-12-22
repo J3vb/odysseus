@@ -116,7 +116,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.get("/projects")
     def list_projects(request: Request):
-        return {"projects": [{"id": item["id"], "name": item["name"], "active": item["active"]}
+        return {"projects": [{key: item[key] for key in ("id", "name", "active", "working", "ready")}
                              for item in service().store.list_projects(user(request))]}
 
     @router.post("/projects")
