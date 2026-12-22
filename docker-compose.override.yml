@@ -1,0 +1,15 @@
+# Local fix: Qwen4 tool use, context size and web search query (branch local/qwen4-web-search).
+# Undo: delete this file and run "docker compose up -d".
+# The image is pinned because these files must match its version.
+services:
+  odysseus:
+    image: ghcr.io/odysseus-dev/odysseus@sha256:5117c5e07e5976095ce213e601277ff372e0387a67de34c5fd59a3de723e6113
+    environment:
+      # Bing added: the other three often refuse automated searches.
+      - SEARXNG_GENERAL_ENGINES=bing,google,brave,duckduckgo
+    volumes:
+      - ./src/agent_loop.py:/app/src/agent_loop.py:ro
+      - ./src/llm_core.py:/app/src/llm_core.py:ro
+      - ./src/chat_processor.py:/app/src/chat_processor.py:ro
+      - ./src/model_context.py:/app/src/model_context.py:ro
+      - ./routes/chat_routes.py:/app/routes/chat_routes.py:ro
