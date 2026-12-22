@@ -69,7 +69,8 @@ class FakeModel:
 
 
 @pytest.fixture
-def setup(tmp_path, repo):
+def setup(tmp_path, repo, monkeypatch):
+    monkeypatch.setattr(models, "known_secrets", lambda: ("key-from-the-settings",))
     store, fake = Store(str(tmp_path / "data")), FakeModel()
     runner = Runner(store, Git(store.folder), stream=fake, context_window=lambda target: 32_000,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
