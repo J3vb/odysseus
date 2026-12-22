@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
@@ -558,3 +559,24 @@ async def test_linked_work_is_never_merged_only_on_the_laptop(world):
     with pytest.raises(GitError):
         await runner.merge(project, chat["id"], runner.store.get_chat(chat["id"])["head_commit"])
     assert git(repo, "rev-parse", "custom") == before
+
+
+def test_a_field_with_suggestions_can_be_made():
+    """`list` and `form` only have a getter in a browser, so setting them as a property stops the whole screen."""
+    source = (Path(__file__).resolve().parents[1] / "static/js/projects.js").read_text()
+    helper = source[source.index("const ATTRIBUTES"):source.index("function icon(")]
+    script = helper + """
+    class Input {
+      attributes = {};
+      get list() { return null; }
+      get form() { return null; }
+      set value(text) { this.text = text; }
+      setAttribute(name, value) { this.attributes[name] = value; }
+      append() {}
+    }
+    globalThis.document = { createElement: () => new Input() };
+    const node = h('input', { list: 'names', form: 'f', value: 'x' });
+    console.log(JSON.stringify([node.attributes, node.text]));
+    """
+    result = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == [{"list": "names", "form": "f"}, "x"]
