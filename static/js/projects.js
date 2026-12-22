@@ -10,7 +10,12 @@ import markdownModule from './markdown.js';
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
 const NAV_FOLDED_KEY = 'odysseus-projects-folded';
+const GROUPS_FOLDED_KEY = 'odysseus-projects-groups-folded';
+const SPLIT_KEY = 'odysseus-projects-split';
+const READ_KEY = 'odysseus-projects-read';
 const NAV_LIMIT = 5;
+const SPLIT_DEFAULT = 0.55;
+const MIN_SIDE = 280;
 const MAX_TEXT_FILE = 60_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
@@ -22,16 +27,16 @@ const LOG_LABELS = {
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
 const GROUPS = [
-  ['Ready to merge', chat => chat.status === 'done' && chat.has_changes],
+  ['Ready to merge', chat => isReady(chat)],
   ['Working', chat => isBusy(chat)],
   ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
-  ['Done', chat => chat.status === 'done' || chat.status === 'idle'],
+  ['Done', chat => isDone(chat)],
   ['Merged', chat => chat.status === 'merged'],
 ];
 const IMAGE_TYPES = {
   svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
 };
-// A page from a thread may not run scripts or load anything from another site.
+// A small preview of a page stands still. An opened page comes from its own address, see show_page in the routes.
 const PAGE_RULES = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 const ICONS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -39,6 +44,8 @@ const ICONS = {
   back: '<path d="m15 6-6 6 6 6"/>',
   send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  right: '<path d="m9 6 6 6-6 6"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
   merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
 };
@@ -58,6 +65,7 @@ let _rows = new Map();
 let _content = new Map();
 let _opening = 0;
 let _navAll = false;
+let _read = { seen: {}, cleared: {} };
 const _drafts = {};
 
 // ── Helpers ──
@@ -120,6 +128,50 @@ const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
+const isReady = chat => chat.status === 'done' && chat.has_changes;
+const isDone = chat => !isReady(chat) && (chat.status === 'done' || chat.status === 'idle');
+
+function stored(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// ── What still needs the user ──
+// Kept in this browser: the time stamp of the last result of a thread that was opened or cleared.
+
+function loadRead() {
+  const known = stored(READ_KEY, {})[_project.id];
+  _read = { seen: {}, cleared: {}, ...known };
+  if (!known) markSeen(...threads().filter(chat => !isBusy(chat)));
+}
+
+function saveRead() {
+  const all = stored(READ_KEY, {});
+  const keep = marks => Object.fromEntries(Object.entries(marks).filter(([id]) => chatById(id)));
+  const existing = Object.entries(all).filter(([id]) => _projects.some(project => project.id === id));
+  localStorage.setItem(READ_KEY, JSON.stringify({
+    ...Object.fromEntries(existing), [_project.id]: { seen: keep(_read.seen), cleared: keep(_read.cleared) },
+  }));
+}
+
+function markSeen(...chats) {
+  for (const chat of chats) _read.seen[chat.id] = chat.updated_at;
+  saveRead();
+}
+
+const isSeen = chat => _read.seen[chat.id] === chat.updated_at;
+const isCleared = chat => isDone(chat) && _read.cleared[chat.id] === chat.updated_at;
+
+function needsUser(chat) {
+  if (!chat || isBusy(chat)) return '';
+  if (isReady(chat)) return 'ready to merge';
+  if (isSeen(chat) || chat.status === 'merged') return '';
+  if (chat.status === 'error') return 'it stopped with an error';
+  return chat.status === 'stopped' ? 'it has stopped' : 'read its answer';
+}
 
 function ago(seconds) {
   const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
@@ -138,6 +190,9 @@ function statusDot(status) {
   return h('span', { class: `projects-dot is-${status}` });
 }
 
+// Blue is only for work that can be merged.
+const dotKind = chat => (isDone(chat) ? 'stopped' : chat.status);
+
 function markdown(text) {
   const holder = document.createElement('template');
   holder.innerHTML = markdownModule.mdToHtml(text);
@@ -155,6 +210,7 @@ class ChatPane {
   constructor(chatId, placeholder) {
     this.chatId = chatId;
     this.messages = [];
+    this.nodes = new Map();
     this.liveText = '';
     this.box = h('div', { class: 'projects-messages', 'aria-live': 'polite' });
     this.activity = h('div', { class: 'projects-activity' });
@@ -209,28 +265,45 @@ class ChatPane {
     this.messages.push(...fresh);
     this.liveText = data.text;
     _chats = _chats.map(chat => (chat.id === this.chatId ? data.chat : chat));
-    if (changed || scroll) this.render(scroll);
+    if (changed || scroll || this.needs !== this.needsKey()) this.render(scroll);
     this.renderActivity();
   }
 
+  needsKey() {
+    return JSON.stringify([threads().map(needsUser), _files.length]);
+  }
+
   render(forceScroll = false) {
+    this.needs = this.needsKey();
     const scroller = this.box.parentElement;
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
-    const opened = new Set([...this.box.querySelectorAll('details[open]')].map(node => node.dataset.id));
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
+    const reports = new Map(this.messages.filter(message => message.role === 'report')
+      .map(message => [message.meta.chat_id, message.id]));
+    // Messages do not change, so a node is only made again when the files or threads it shows did.
     const nodes = this.messages.map(message => {
-      const node = messageNode(message, calls, this.chatId);
-      if (node?.tagName === 'DETAILS') {
-        node.dataset.id = String(message.id);
-        node.open = opened.has(node.dataset.id);
-      }
+      const thread = message.role === 'report' && reports.get(message.meta.chat_id) === message.id
+        ? chatById(message.meta.chat_id) : null;
+      const why = needsUser(thread);
+      const shows = message.role === 'report'
+        ? [why, why && thread.title, why && _files.filter(file => file.chat_id === thread.id).map(file => file.id)]
+        : [message.meta.name === 'show_file' && _files.map(file => file.id)];
+      const key = JSON.stringify(shows);
+      const known = this.nodes.get(message.id);
+      if (known?.key === key) return known.node;
+      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, calls, this.chatId);
+      this.nodes.set(message.id, { key, node });
       return node;
     }).filter(Boolean);
     if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
     if (!nodes.length) {
       nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
     }
-    this.box.replaceChildren(...nodes);
+    // Moving a frame loads it again, so nodes that are already in place stay there.
+    nodes.forEach((node, index) => {
+      if (this.box.children[index] !== node) this.box.insertBefore(node, this.box.children[index] || null);
+    });
+    while (this.box.children.length > nodes.length) this.box.lastElementChild.remove();
     if (forceScroll || atEnd) scroller.scrollTop = scroller.scrollHeight;
   }
 
@@ -265,6 +338,16 @@ class ChatPane {
   }
 }
 
+function shownBy(message, call, chatId) {
+  if (message.meta.name !== 'show_file' || !message.meta.ok) return null;
+  try {
+    const name = JSON.parse(call.function.arguments).name.split(/[\\/]/).pop().trim().slice(0, 80);
+    return _files.find(item => item.chat_id === chatId && item.name === name);
+  } catch {
+    return null;
+  }
+}
+
 function toolRow(message, calls, chatId) {
   const call = calls.get(message.meta.call_id);
   let detail = '';
@@ -272,30 +355,28 @@ function toolRow(message, calls, chatId) {
     const values = JSON.parse(call?.function.arguments || '{}');
     detail = values.path || values.name || values.title || values.text || '';
   } catch { /* the model sent broken arguments, the output says so */ }
-  if (message.meta.name === 'show_file' && message.meta.ok) {
-    const file = _files.find(item => item.chat_id === chatId && item.name === detail);
-    if (file) return shownFile(file);
-  }
+  const file = shownBy(message, call, chatId);
+  if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
   return h('details', { class: message.meta.ok ? '' : 'is-failed' },
     h('summary', {}, `${message.meta.name} ${detail}`),
     h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
 }
 
 function shownFile(file) {
-  if (file.kind === 'page') return h('div', {}, button(`Open ${file.name}`, () => openFile(file)));
   return h('button', { type: 'button', class: 'projects-card is-large', title: file.name, onclick: () => openFile(file) }, filePreview(file, true));
+}
+
+function needsLine(chat, why) {
+  if (!why) return null;
+  const files = _files.filter(file => file.chat_id === chat.id).slice(0, 4);
+  return h('div', { class: 'projects-needs' },
+    h('button', { type: 'button', class: 'projects-needs-open', onclick: () => attempt(() => openThread(chat.id)) },
+      statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title), ` needs you: ${why}`), icon('right', 14)),
+    h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
 }
 
 function messageNode(message, calls, chatId) {
   if (message.role === 'tool') return toolRow(message, calls, chatId);
-  if (message.role === 'report') {
-    const { chat_id: id, title, status } = message.meta;
-    return h('div', { class: 'projects-message is-report' },
-      h('div', { class: 'projects-report-head' }, statusDot(status), h('strong', {}, title),
-        h('span', { class: 'projects-muted' }, STATUS_LABELS[status] || ''),
-        chatById(id) && button('Open thread', () => attempt(() => openThread(id)))),
-      markdown(message.content));
-  }
   if (!message.content) return null;
   return h('div', { class: `projects-message is-${message.role}` },
     message.role === 'user' ? h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
@@ -323,6 +404,7 @@ async function openProject(id) {
   const data = await api(`/projects/${id}`);
   if (turn !== _opening || !_view) return;
   takeProject(data);
+  loadRead();
   forgetFiles();
   _rows = new Map();
   _threadPane = null;
@@ -342,6 +424,7 @@ async function refresh() {
   const data = await api(`/projects/${id}`);
   if (_project?.id !== id) return;
   takeProject(data);
+  seeOpenThread();
   const changed = before !== seen();
   if (changed) loadProjects().catch(() => {});
   renderModelLine();
@@ -350,6 +433,11 @@ async function refresh() {
   else if (_tab === 'log') await renderLog(true);
   else if (_tab === 'thread') renderThreadHead();
   await Promise.all([_mainPane, _tab === 'thread' ? _threadPane : null].filter(Boolean).map(pane => pane.load()));
+}
+
+function seeOpenThread() {
+  const chat = _tab === 'thread' && chatById(_threadPane?.chatId);
+  if (chat && !isBusy(chat) && !isSeen(chat)) markSeen(chat);
 }
 
 function schedule() {
@@ -416,29 +504,63 @@ function renderModelLine() {
     h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
 }
 
+function toggleGroup(name) {
+  const folded = stored(GROUPS_FOLDED_KEY, ['Merged']);
+  localStorage.setItem(GROUPS_FOLDED_KEY, JSON.stringify(
+    folded.includes(name) ? folded.filter(item => item !== name) : [...folded, name]));
+  renderThreads();
+  part('body').querySelector(`[data-group="${name}"]`)?.focus();
+}
+
+function groupSection(name, count, shown, content, extra = null) {
+  return h('section', {},
+    h('div', { class: 'projects-group' },
+      h('h3', {}, h('button', {
+        type: 'button', class: `projects-group-fold${shown ? '' : ' is-folded'}`, 'aria-expanded': String(shown), 'data-group': name,
+        onclick: () => toggleGroup(name),
+      }, icon('down', 14), `${name}, ${count}`)), extra),
+    shown && content);
+}
+
+function clearDone() {
+  for (const chat of threads()) {
+    if (isDone(chat) && isSeen(chat)) _read.cleared[chat.id] = chat.updated_at;
+  }
+  saveRead();
+  renderThreads();
+}
+
 function renderThreads() {
   const body = part('body');
-  const list = threads();
+  const list = threads().filter(chat => !isCleared(chat));
+  const folded = stored(GROUPS_FOLDED_KEY, ['Merged']);
   const groups = GROUPS.map(([name]) => [name, []]);
   for (const chat of list) groups[GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
-  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id)]);
+  const canClear = groups.some(([name, chats]) => name === 'Done' && chats.some(isSeen));
+  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id), folded, canClear]);
   for (const chat of list) {
     if (!_rows.has(chat.id)) _rows.set(chat.id, threadRow(chat.id));
     _rows.get(chat.id).update(chat);
   }
   if (body.dataset.layout === layout && body.childElementCount) return;
   body.dataset.layout = layout;
-  if (!list.length) {
-    body.replaceChildren(h('div', { class: 'projects-empty' }, 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
+  if (!list.length && !_files.length) {
+    body.replaceChildren(h('div', { class: 'projects-empty' }, threads().length
+      ? 'No open threads. The log keeps what you cleared.'
+      : 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
     return;
   }
   const newest = _files.slice(0, 3);
+  const isShown = name => !folded.includes(name);
   body.replaceChildren(
-    ...(newest.length ? [h('section', {}, h('h3', {}, 'Made by threads'),
+    ...(newest.length ? [groupSection('Made by threads', _files.length, isShown('Made by threads'),
       h('div', { class: 'projects-strip' }, newest.map(file => fileCard(file)),
         _files.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
-    ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => h('section', {},
-      h('h3', {}, `${name}, ${chats.length}`), chats.map(chat => _rows.get(chat.id).node))));
+    ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => groupSection(name, chats.length, isShown(name),
+      chats.map(chat => _rows.get(chat.id).node),
+      name === 'Done' && canClear && h('button', {
+        type: 'button', class: 'projects-group-clear', title: 'Hide the threads you have read. The log keeps them.', onclick: clearDone,
+      }, 'Clear'))));
 }
 
 function threadRow(id) {
@@ -449,13 +571,16 @@ function threadRow(id) {
   const changes = h('span', { class: 'projects-row-changes' });
   const cards = h('div', { class: 'projects-strip' });
   const title = h('span', { class: 'projects-row-title' });
-  const node = h('div', { class: 'projects-row' }, dot, h('div', { class: 'projects-row-main' },
-    h('button', { type: 'button', class: 'projects-row-open', onclick: () => attempt(() => openThread(id)) }, title, when),
+  const node = h('div', {
+    class: 'projects-row',
+    onclick: event => !event.target.closest('.projects-card') && attempt(() => openThread(id)),
+  }, dot, h('div', { class: 'projects-row-main' },
+    h('button', { type: 'button', class: 'projects-row-open' }, title, when),
     now, h('div', { class: 'projects-row-meta projects-muted' }, model, changes), cards));
   return {
     node,
     update(chat) {
-      dot.className = `projects-dot is-${chat.status}`;
+      dot.className = `projects-dot is-${dotKind(chat)}`;
       title.textContent = chat.title;
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
       now.textContent = isBusy(chat)
@@ -485,6 +610,8 @@ async function openThread(id, view = 'chat') {
   if (_threadPane?.chatId !== id) _threadPane = new ChatPane(id, 'Give this thread a new instruction');
   _threadPane.view = view;
   show('thread');
+  seeOpenThread();
+  _mainPane.render();
   await _threadPane.load(true);
 }
 
@@ -531,7 +658,7 @@ function renderThreadHead() {
           renderAll();
         }),
         chat.has_changes && !isBusy(chat) && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
-    h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(chat.status),
+    h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
       h('span', {}, chat.status === 'done' && chat.has_changes ? 'ready to merge' : STATUS_LABELS[chat.status]),
       chat.has_changes && h('span', {}, changeText(chat)), select));
 }
@@ -609,10 +736,17 @@ function fileContent(file) {
 
 function filePreview(file, small) {
   const holder = h('span', { class: `projects-preview is-${file.kind}${small ? ' is-small' : ''}` });
+  if (file.kind === 'page' && !small) {
+    const frame = h('iframe', { title: file.name, referrerPolicy: 'no-referrer' });
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.src = `${window.location.origin}/api/tools/project-pages/${file.id}/render`;
+    holder.append(frame);
+    return holder;
+  }
   fileContent(file).then(({ url, text }) => {
     if (url) holder.append(h('img', { src: url, alt: file.name }));
     else {
-      const frame = h('iframe', { title: file.name, tabIndex: small ? -1 : 0, referrerPolicy: 'no-referrer' });
+      const frame = h('iframe', { title: file.name, tabIndex: -1, referrerPolicy: 'no-referrer' });
       frame.setAttribute('sandbox', '');
       frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${PAGE_RULES}">${text}`;
       holder.append(frame);
@@ -824,6 +958,54 @@ function hideSidebarOnPhone() {
 
 // ── Opening and closing ──
 
+function setSplit(value, keep = true) {
+  const width = _view.clientWidth || 1;
+  const least = Math.min(0.5, Math.max(0.25, MIN_SIDE / width));
+  const split = Math.min(1 - least, Math.max(least, value));
+  _view.style.setProperty('--projects-split', split.toFixed(4));
+  _view.querySelector('.projects-divider').setAttribute('aria-valuenow', String(Math.round(split * 100)));
+  if (keep) localStorage.setItem(SPLIT_KEY, split.toFixed(4));
+  return split;
+}
+
+function dividerNode() {
+  let held = false;
+  let split = SPLIT_DEFAULT;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    divider.classList.remove('is-held');
+    setSplit(split);
+  };
+  const divider = h('div', {
+    class: 'projects-divider', role: 'separator', tabIndex: 0, title: 'Drag to make a side wider. Double-click to reset.',
+    'aria-label': 'Width of the chat', 'aria-orientation': 'vertical', 'aria-valuemin': '25', 'aria-valuemax': '75',
+    onpointerdown: event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      divider.setPointerCapture(event.pointerId);
+      divider.classList.add('is-held');
+      held = true;
+      split = stored(SPLIT_KEY, SPLIT_DEFAULT);
+    },
+    onpointermove: event => {
+      if (!held) return;
+      const box = _view.getBoundingClientRect();
+      split = setSplit((event.clientX - box.left) / box.width, false);
+    },
+    onpointerup: release,
+    onpointercancel: release,
+    ondblclick: () => setSplit(SPLIT_DEFAULT),
+    onkeydown: event => {
+      const step = { ArrowLeft: -0.02, ArrowRight: 0.02 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      setSplit(stored(SPLIT_KEY, SPLIT_DEFAULT) + step);
+    },
+  });
+  return divider;
+}
+
 function buildView() {
   const picker = h('select', {
     class: 'projects-picker', 'data-part': 'project', 'aria-label': 'Choose a project',
@@ -834,6 +1016,7 @@ function buildView() {
       h('header', { class: 'projects-head' }, picker, iconButton('Project settings', 'gear', () => _project && show('settings'))),
       h('div', { class: 'projects-chat', 'data-part': 'chat' }),
       h('div', { class: 'projects-model projects-muted', 'data-part': 'model' })),
+    dividerNode(),
     h('section', { class: 'projects-side', 'aria-label': 'Threads and files' },
       h('header', { class: 'projects-head' },
         h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
@@ -859,6 +1042,7 @@ export async function openProjects(id = '', create = false) {
   _view = buildView();
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('projects-open');
+  setSplit(stored(SPLIT_KEY, SPLIT_DEFAULT), false);
   document.addEventListener('click', onSidebarClick, true);
   await attempt(async () => {
     [_models] = await Promise.all([api('/models').then(data => data.models), loadProjects()]);
