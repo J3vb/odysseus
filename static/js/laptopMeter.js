@@ -145,52 +145,52 @@ function closePanel() {
   releaseEscape = null;
 }
 
-function setStale(stale) {
+function setStale(reason) {
   for (const element of [button, railButton]) {
-    element.classList.toggle('stale', stale);
-    element.title = stale ? NOT_RUNNING : '';
+    element.classList.toggle('stale', Boolean(reason));
+    element.title = reason || '';
+    element.setAttribute('aria-label', reason || `Laptop use: ${element === railButton ? '' : ''}`);
   }
-  refs.heading.textContent = stale ? 'Laptop (not updating)' : 'Laptop';
+  panel.querySelector('h2').textContent = reason ? 'Laptop (not updating)' : 'Laptop';
 }
 
 function render(stats) {
   const parts = describe(stats);
   for (const [key] of ROWS) {
-    const { rowValue, stackValue, rowWarning, stackWarning, polyline, polygon } = refs.rows[key];
+    const row = button.querySelector(`[data-key="${key}"]`);
+    const stack = railButton.querySelector(`[data-key="${key}"]`);
     const part = parts[key];
     const points = linePoints(stats.history[key]);
-    polyline.setAttribute('points', points.join(' '));
+    row.querySelector('polyline').setAttribute('points', points.join(' '));
     const area = points.length
       ? [`${points[0].split(',')[0]},${LINE_HEIGHT}`, ...points, `${points.at(-1).split(',')[0]},${LINE_HEIGHT}`]
       : [];
-    polygon.setAttribute('points', area.join(' '));
+    row.querySelector('polygon').setAttribute('points', area.join(' '));
     const memory = key === 'gpu' ? parts.gpu_memory : part;
-    for (const value of [rowValue, stackValue]) {
-      value.textContent = part ? `${part.percent}%` : '--';
-    }
-    for (const warning of [rowWarning, stackWarning]) {
-      warning.toggleAttribute('hidden', !memory?.full);
+    for (const element of [row, stack]) {
+      element.querySelector('[data-value]').textContent = part ? `${part.percent}%` : '--';
+      element.querySelector('.laptop-meter-warning').toggleAttribute('hidden', !memory?.full);
     }
   }
   for (const [key] of DETAILS) {
-    const { detail, value, track, note } = refs.details[key];
+    const detail = panel.querySelector(`[data-key="${key}"]`);
     const part = parts[key];
     detail.hidden = !part;
     if (!part) continue;
     detail.classList.toggle('full', part.full);
-    value.textContent = part.value;
-    track.style.width = `${part.percent}%`;
-    note.textContent = part.note;
+    detail.querySelector('[data-value]').textContent = part.value;
+    detail.querySelector('.laptop-meter-track > div').style.width = `${part.percent}%`;
+    detail.querySelector('.laptop-meter-note').textContent = part.note;
   }
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
-  const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
-  setStale(stats.stale);
-  if (!stats.stale) railButton.title = spoken.join('\n');
-  for (const element of [button, railButton]) {
-    element.setAttribute('aria-label', label);
-    element.hidden = false;
+  setStale(stats.stale ? NOT_RUNNING : '');
+  if (!stats.stale) {
+    const label = `Laptop use: ${spoken.join(', ')}`;
+    for (const element of [button, railButton]) element.setAttribute('aria-label', label);
+    railButton.title = spoken.join('\n');
   }
+  for (const element of [button, railButton]) element.hidden = false;
 }
 
 async function poll() {
