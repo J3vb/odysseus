@@ -849,6 +849,11 @@ app.include_router(setup_cookbook_routes())
 from routes.workspace_routes import setup_workspace_routes
 app.include_router(setup_workspace_routes())
 
+# Projects: a main chat with local worker threads
+from routes.project_thread_routes import setup_project_thread_routes
+project_thread_router = setup_project_thread_routes()
+app.include_router(project_thread_router)
+
 # Hardware model fitting (cookbook "What Fits?" tab)
 from routes.hwfit_routes import setup_hwfit_routes
 app.include_router(setup_hwfit_routes())
@@ -1399,6 +1404,10 @@ async def _startup_event():
 
 async def _shutdown_event():
     logger.info("Application shutting down...")
+    try:
+        await project_thread_router.stop_running_work()
+    except Exception as e:
+        logger.warning(f"Project threads shutdown error: {e}")
     background_delivery = getattr(app.state, 'background_tool_delivery_task', None)
     if background_delivery:
         background_delivery.cancel()

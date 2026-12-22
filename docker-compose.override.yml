@@ -19,3 +19,12 @@ services:
       - ./static/index.html:/app/static/index.html:ro
       - ./static/js/laptopMeter.js:/app/static/js/laptopMeter.js:ro
       - ./static/css/laptop-meter.css:/app/static/css/laptop-meter.css:ro
+      # Projects screen.
+      - ./src/constants.py:/app/src/constants.py:ro
+      - ./src/project_threads:/app/src/project_threads:ro
+      - ./routes/project_thread_routes.py:/app/routes/project_thread_routes.py:ro
+      - ./static/app.js:/app/static/app.js:ro
+      - ./static/sw.js:/app/static/sw.js:ro
+      - ./static/js/projects.js:/app/static/js/projects.js:ro
+      - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
+      - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro

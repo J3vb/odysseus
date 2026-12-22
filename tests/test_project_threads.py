@@ -1,0 +1,505 @@
+"""Projects: storage, confined file tools, git copies, merging and the run loop."""
+import asyncio
+import json
+import os
+import subprocess
+import time
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.project_threads import context, models
+from src.project_threads.git_ops import Git, GitError, MergeConflict
+from src.project_threads.runner import Busy, Runner
+from src.project_threads.store import Store, redact
+from src.project_threads.tools import FileTools, ToolError
+
+
+def git(cwd, *args):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": os.devnull}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    folder = tmp_path / "code"
+    folder.mkdir()
+    git(folder, "init", "-q", "-b", "custom")
+    (folder / "app.py").write_text("one\ntwo\nthree\n")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "start")
+    return folder
+
+
+def call(name, /, **arguments):
+    return {"type": "tool_calls", "calls": [{"id": f"c{time.monotonic_ns()}", "name": name,
+                                             "arguments": json.dumps(arguments)}]}
+
+
+class FakeModel:
+    """Answers per chat with a list of events per model call. A callable step gets the messages."""
+
+    def __init__(self):
+        self.script = {"main": [], "thread": []}
+        self.requests = []
+        self.busy = 0
+        self.max_busy = 0
+        self.gate = None
+
+    async def __call__(self, url, model, messages, **kwargs):
+        names = {tool["function"]["name"] for tool in kwargs["tools"]}
+        kind = "main" if "start_thread" in names else "thread"
+        self.requests.append((kind, messages, names))
+        self.busy += 1
+        self.max_busy = max(self.max_busy, self.busy)
+        try:
+            if self.gate and kind == "thread":
+                await self.gate.wait()
+            step = self.script[kind].pop(0)
+            for event in step(messages) if callable(step) else step:
+                if "error" in event:
+                    yield f"event: error\ndata: {json.dumps(event)}\n\n"
+                else:
+                    yield f"data: {json.dumps(event)}\n\n"
+            yield "data: [DONE]\n\n"
+        finally:
+            self.busy -= 1
+
+
+@pytest.fixture
+def setup(tmp_path, repo, monkeypatch):
+    monkeypatch.setattr(models, "known_secrets", lambda: ("key-from-the-settings",))
+    store, fake = Store(str(tmp_path / "data")), FakeModel()
+    runner = Runner(store, Git(store.folder), stream=fake, context_window=lambda target: 32_000,
+                    resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    project = store.create_project("me", "Test", str(repo), "custom")
+    return runner, project, fake
+
+
+async def settle(runner):
+    while runner._tasks:
+        await asyncio.wait(list(runner._tasks.values()))
+        await asyncio.sleep(0)
+
+
+# Tools
+
+@pytest.fixture
+def tools(repo, tmp_path):
+    return FileTools(str(repo), Git(str(tmp_path / "g")), writable=True)
+
+
+@pytest.mark.parametrize("path", [
+    "../outside.txt", "/etc/passwd", ".git/config", ".GIT/config", "sub/.git/hooks/x", "git~1/config",
+    ".env", ".env.local", "sub/.env", ".ssh/id_rsa", "", ".", "a\0b"])
+def test_tools_refuse_paths(tools, path):
+    for name, extra in (("read_file", {}), ("write_file", {"content": "x"}), ("delete_file", {})):
+        with pytest.raises(ToolError):
+            tools.call(name, {"path": path, **extra})
+
+
+def test_tools_do_not_follow_links_outside(tools, repo, tmp_path):
+    (tmp_path / "secret.txt").write_text("secret")
+    (repo / "link.txt").symlink_to(tmp_path / "secret.txt")
+    (repo / "gitlink").symlink_to(repo / ".git")
+    for path in ("link.txt", "gitlink/config"):
+        with pytest.raises(ToolError):
+            tools.call("read_file", {"path": path})
+
+
+def test_env_files_stay_out_of_listing_and_search(tools, repo):
+    (repo / ".env").write_text("KEY=findme\n")
+    (repo / "b.py").write_text("FindMe\n")
+    assert ".env" not in tools.call("list_files", {})
+    assert ".env" not in tools.call("list_files", {"recursive": True})
+    assert tools.call("search_files", {"text": "findme"}) == "b.py:1:FindMe"
+
+
+def test_edit_needs_one_match_and_keeps_line_endings(tools, repo):
+    (repo / "w.txt").write_bytes(b"a\r\nb\r\na\r\n")
+    with pytest.raises(ToolError, match="2 times"):
+        tools.call("edit_file", {"path": "w.txt", "old_text": "a", "new_text": "x"})
+    tools.call("edit_file", {"path": "w.txt", "old_text": "a\nb", "new_text": "x\nb"})
+    assert (repo / "w.txt").read_bytes() == b"x\r\nb\r\na\r\n"
+
+
+def test_read_only_tools_have_no_write(repo, tmp_path):
+    reader = FileTools(str(repo), Git(str(tmp_path / "g")), writable=False)
+    with pytest.raises(ToolError, match="does not exist"):
+        reader.call("write_file", {"path": "a", "content": "b"})
+
+
+def test_shown_files_are_checked(tools, repo):
+    (repo / "logo.png").write_bytes(b"\x89PNG")
+    (repo / ".env").write_text("KEY=1")
+    assert tools.load_shown("a/b/sketch.SVG", content="<svg/>") == ("sketch.SVG", "image", b"<svg/>")
+    assert tools.load_shown("logo.png", path="logo.png") == ("logo.png", "image", b"\x89PNG")
+    for arguments in ({"name": "x.js", "content": "1"}, {"name": "x.png", "content": "1"}, {"name": "x.svg"},
+                      {"name": "x.svg", "content": "1", "path": "logo.png"}, {"name": "x.svg", "path": "logo.png"},
+                      {"name": "x.html", "path": ".env"}, {"name": "x.png", "path": "../x.png"}):
+        with pytest.raises(ValueError):
+            tools.load_shown(**arguments)
+
+
+def test_ignored_file_is_mentioned(tools, repo):
+    (repo / ".gitignore").write_text("build/\n")
+    assert "gitignore" in tools.call("write_file", {"path": "build/x.txt", "content": "x"})
+
+
+# Store
+
+def test_owner_separation_and_log_redaction(tmp_path):
+    store = Store(str(tmp_path / "s"))
+    project = store.create_project("me", "A", "/x", "main")
+    assert store.get_project(project["id"], "other") is None
+    assert store.list_projects("other") == []
+    store.known_secrets = ("my-own-key-value",)
+    store.log(project["id"], "c", "tool", arguments='{"password": "hunter22"} my-own-key-value',
+              output="sk-abcdefghijklmnopqrstuv https://u:pw123456@host/x")
+    saved = json.dumps(store.list_log(project["id"]))
+    for secret in ("hunter22", "my-own-key-value", "sk-abc", "pw123456"):
+        assert secret not in saved
+    assert redact("tokens used: many") == "tokens used: many"
+    assert redact("MY_API_KEY_OLD=abcdef123") == "MY_API_KEY_OLD=***"
+
+
+def test_redaction_stays_fast_on_long_text_without_spaces():
+    started = time.perf_counter()
+    redact("x" * 200_000)
+    assert time.perf_counter() - started < 5
+
+
+def test_log_cleanup_by_age_and_size(tmp_path):
+    store = Store(str(tmp_path / "s"))
+    for index in range(300):
+        store.log("p", "c", "tool", output="x" * 2000, index=index)
+    store.prune_log(max_bytes=200_000)
+    rows = store.list_log("p", limit=1000)
+    assert 0 < len(rows) < 150 and rows[0]["data"]["index"] == 299
+    assert os.path.getsize(tmp_path / "s" / "log.db") < 400_000
+    store.prune_log(keep_days=-1)
+    assert store.list_log("p") == []
+
+
+# Context
+
+def test_every_tool_call_gets_an_answer_and_reports_wait():
+    calls = [{"id": "a", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+             {"id": "b", "type": "function", "function": {"name": "x", "arguments": "{}"}}]
+    stored = [
+        {"role": "user", "content": "hi", "meta": {}},
+        {"role": "assistant", "content": "", "meta": {"tool_calls": calls}},
+        {"role": "report", "content": "done", "meta": {"title": "T", "status": "done"}},
+        {"role": "tool", "content": "1", "meta": {"call_id": "a"}},
+        {"role": "user", "content": "next", "meta": {}}]
+    result = context.to_model_messages(stored)
+    assert [m["role"] for m in result] == ["user", "assistant", "tool", "tool", "user", "user"]
+    assert "stopped before" in result[3]["content"] and "not a message from the user" in result[4]["content"]
+
+
+def test_fit_keeps_task_and_recent_steps():
+    messages = [{"role": "user", "content": "the task"}]
+    for index in range(60):
+        messages.append({"role": "assistant", "content": None, "tool_calls": [
+            {"id": str(index), "type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "a", "content": "y" * 3000})}}]})
+        messages.append({"role": "tool", "tool_call_id": str(index), "content": f"r{index} " + "x" * 3000})
+    fitted = context.fit(messages, 5000)
+    assert context.estimate_tokens(fitted) <= 5000
+    assert fitted[0]["content"] == "the task" and fitted[-1]["content"].startswith("r59")
+    assert fitted[2]["role"] == "assistant"
+    for message in fitted:
+        for item in message.get("tool_calls") or []:
+            json.loads(item["function"]["arguments"])
+
+
+# Model choice
+
+@pytest.mark.parametrize("url,kind,expected", [
+    ("http://host.docker.internal:18434/v1", "auto", True), ("http://localhost:8080/v1", None, True),
+    ("http://192.168.1.5/v1", "auto", True), ("http://192.168.1.5/v1", "proxy", False),
+    ("https://api.anthropic.com", "auto", False), ("http://localhost.evil.com/v1", "auto", False)])
+def test_only_local_servers(url, kind, expected):
+    assert models.is_local(url, kind) is expected
+
+
+# Runs
+
+async def test_main_chat_starts_thread_and_user_merges(setup, repo):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    fake.script["main"] = [[call("start_thread", title="Change two", task="Make two TWO in app.py")],
+                           [{"delta": "Started."}],
+                           lambda messages: [{"delta": "seen" if "Report from thread" in str(messages) else "missing"}]]
+    fake.script["thread"] = [[{"delta": "hm", "thinking": True}, call("read_file", path="app.py")],
+                             [call("edit_file", path="app.py", old_text="two", new_text="TWO")],
+                             [{"delta": "Changed app.py."}]]
+    runner.send(main["id"], "please change two")
+    await settle(runner)
+    thread = runner.store.list_chats(project["id"])[1]
+    assert (thread["status"], thread["error"]) == ("done", "")
+    assert (repo / "app.py").read_text() == "one\ntwo\nthree\n"
+    changes = await runner.changes(thread)
+    assert [item["path"] for item in changes["files"]] == ["app.py"] and "+TWO" in changes["diff"]
+
+    await runner.merge(project, thread["id"], changes["head_commit"])
+    assert (repo / "app.py").read_text() == "one\nTWO\nthree\n"
+    assert git(repo, "status", "--porcelain") == ""
+    assert runner.display_status(runner.store.get_chat(thread["id"])) == "merged"
+    assert "refs/odysseus" not in git(repo, "for-each-ref")
+    with pytest.raises(GitError, match="nothing to merge"):
+        await runner.merge(project, thread["id"], changes["head_commit"])
+
+    runner.send(main["id"], "how did it go?")
+    await settle(runner)
+    assert runner.store.list_messages(main["id"])[-1]["content"] == "seen"
+    kinds = {event["kind"] for event in runner.store.list_log(project["id"])}
+    assert {"message", "model", "tool", "copy", "commit", "done", "merge"} <= kinds
+
+
+async def test_tool_sets_are_separate(setup):
+    runner, project, fake = setup
+    fake.script["main"] = [[call("write_file", path="a", content="b")], [{"delta": "no"}]]
+    fake.script["thread"] = [[call("start_thread", title="a", task="b")], [{"delta": "no"}]]
+    runner.send(runner.store.main_chat(project["id"])["id"], "x")
+    runner.start_thread(project, "T", "x")
+    await settle(runner)
+    for chat in runner.store.list_chats(project["id"]):
+        tool = next(m for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool")
+        assert "does not exist here" in tool["content"]
+    assert len(runner.store.list_chats(project["id"])) == 2
+
+
+async def test_copies_do_not_fill_the_disk(setup, repo, monkeypatch):
+    import src.project_threads.runner as module
+    runner, project, fake = setup
+    fake.script["thread"] = [[call("write_file", path="a.txt", content="1\n")], [{"delta": "ok"}],
+                             [call("read_file", path="a.txt")], [call("write_file", path="b.txt", content="2\n")],
+                             [{"delta": "ok"}]]
+    thread = runner.start_thread(project, "T", "do it")
+    await settle(runner)
+    copy = runner.clone_path(thread)
+    assert os.path.isdir(copy)
+    await runner.merge(project, thread["id"], runner.store.get_chat(thread["id"])["head_commit"])
+    assert not os.path.exists(copy)
+    assert (await runner.changes(runner.store.get_chat(thread["id"])))["files"] == []
+
+    runner.send(thread["id"], "now b")
+    await settle(runner)
+    thread = runner.store.get_chat(thread["id"])
+    assert runner.display_status(thread) == "done" and thread["change_count"] == "1 1 0"
+    assert os.path.exists(os.path.join(copy, "a.txt"))
+
+    monkeypatch.setattr(module, "MIN_FREE_BYTES", 2**62)
+    with pytest.raises(module.ToolError, match="almost full"):
+        runner.start_thread(project, "U", "do it")
+    assert len(runner.store.list_chats(project["id"])) == 2
+
+
+async def test_usage_summary_and_shown_files(setup):
+    runner, project, fake = setup
+    usage = {"type": "usage", "data": {"input_tokens": 100, "output_tokens": 7}}
+    fake.script["thread"] = [[usage, call("write_file", path="new.txt", content="a\nb\n")],
+                             [usage, call("show_file", name="p.html", content="<p>old</p>")],
+                             [usage, call("show_file", name="p.html", content="<p>new</p>")],
+                             [usage, {"delta": "Made\n\nnew.txt"}]]
+    thread = runner.start_thread(project, "T", "do it")
+    await settle(runner)
+    thread = runner.store.get_chat(thread["id"])
+    assert (thread["status"], thread["summary"], thread["change_count"]) == ("done", "Made new.txt", "1 2 0")
+    [file] = runner.store.list_shown_files(project["id"])
+    with open(runner.store.shown_path(file["id"]), "rb") as handle:
+        assert handle.read() == b"<p>new</p>"
+    assert len(os.listdir(os.path.join(runner.store.folder, "shown"))) == 1
+    assert runner.store.usage(project["id"]) == [{"chat_id": thread["id"], "model": "m", "is_local": True,
+                                                  "calls": 4, "tokens_in": 400, "tokens_out": 28}]
+    runner.store.prune_log(keep_days=0)
+    assert runner.store.usage(project["id"])
+
+
+async def test_two_threads_at_once_and_stop_keeps_work(setup):
+    runner, project, fake = setup
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "ok"}]] * 3
+    threads = [runner.start_thread(project, f"T{index}", "x") for index in range(3)]
+    while fake.busy < 2:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    assert [runner.store.get_chat(t["id"])["status"] for t in threads] == ["running", "running", "queued"]
+    with pytest.raises(Busy):
+        runner.send(threads[0]["id"], "more")
+    with open(os.path.join(runner.clone_path(threads[0]), "half.txt"), "w") as handle:
+        handle.write("half")
+    await runner.stop(threads[0]["id"])
+    stopped = runner.store.get_chat(threads[0]["id"])
+    assert stopped["status"] == "stopped"
+    assert [item["path"] for item in (await runner.changes(stopped))["files"]] == ["half.txt"]
+    fake.gate.set()
+    await settle(runner)
+    assert fake.max_busy == 2
+    assert [runner.store.get_chat(t["id"])["status"] for t in threads[1:]] == ["done", "done"]
+
+
+async def test_errors_and_loops_end_the_run(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[{"error": "Cannot reach the server", "status": 503}]]
+    broken = runner.start_thread(project, "Broken", "x")
+    await settle(runner)
+    assert runner.store.get_chat(broken["id"])["error"] == "Cannot reach the server"
+    fake.script["thread"] = [[call("list_files")] for _ in range(10)]
+    runner.send(broken["id"], "again")
+    await settle(runner)
+    assert "repeating" in runner.store.get_chat(broken["id"])["error"]
+
+
+async def test_restart_marks_busy_chats(setup):
+    runner, project, _ = setup
+    thread = runner.store.create_thread(project["id"], "T")
+    runner.store.update_chat(thread["id"], status="running")
+    runner.recover()
+    assert runner.store.get_chat(thread["id"])["status"] == "stopped"
+    assert runner.store.list_messages(runner.store.main_chat(project["id"])["id"])[-1]["role"] == "report"
+
+
+# Merging
+
+@pytest.fixture
+def merge_setup(repo, tmp_path):
+    tool = Git(str(tmp_path / "g"))
+    clone = str(tmp_path / "threads" / "repo")
+    start = tool.clone_for_thread(str(repo), "custom", clone, "odysseus/t")
+    with open(os.path.join(clone, "app.py"), "w") as handle:
+        handle.write("one\nTWO\nthree\n")
+    head = tool.commit_all(clone, "change")
+    return tool, clone, start, head
+
+
+def test_merge_conflict_changes_nothing(merge_setup, repo):
+    tool, clone, _, head = merge_setup
+    (repo / "app.py").write_text("one\nzwei\nthree\n")
+    git(repo, "commit", "-qam", "other")
+    before = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(MergeConflict) as caught:
+        tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+    assert caught.value.files == ["app.py"]
+    assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""
+
+
+def test_merge_only_the_version_the_user_saw(merge_setup, repo):
+    tool, clone, _, head = merge_setup
+    with open(os.path.join(clone, "new.txt"), "w") as handle:
+        handle.write("later")
+    tool.commit_all(clone, "later")
+    with pytest.raises(GitError, match="changed after"):
+        tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+
+
+def test_merge_refuses_uncommitted_work_but_accepts_windows_line_ends(merge_setup, repo):
+    tool, clone, _, head = merge_setup
+    (repo / "app.py").write_text("mine\n")
+    with pytest.raises(GitError, match="not committed"):
+        tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+    assert (repo / "app.py").read_text() == "mine\n"
+    (repo / "app.py").unlink()
+    git(repo, "-c", "core.autocrlf=true", "checkout", "--", "app.py")
+    assert (repo / "app.py").read_bytes() == b"one\r\ntwo\r\nthree\r\n"
+    os.utime(repo / "app.py", (1, 1))
+    assert git(repo, "status", "--porcelain") != ""
+    os.utime(repo / "app.py", (2, 2))
+    tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+    assert (repo / "app.py").read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+
+def test_merge_into_branch_that_is_not_open(merge_setup, repo):
+    tool, clone, _, head = merge_setup
+    git(repo, "checkout", "-qb", "elsewhere")
+    commit = tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+    assert git(repo, "rev-parse", "custom") == commit
+    assert git(repo, "show", "custom:app.py") == "one\nTWO\nthree"
+    assert (repo / "app.py").read_text() == "one\ntwo\nthree\n"
+
+
+def test_repository_hooks_do_not_run(merge_setup, repo, tmp_path):
+    tool, clone, _, head = merge_setup
+    marker = tmp_path / "ran"
+    for name in ("post-merge", "pre-merge-commit", "commit-msg", "reference-transaction"):
+        hook = repo / ".git" / "hooks" / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        hook.chmod(0o755)
+    tool.merge(str(repo), "custom", clone, "odysseus/t", head, "m")
+    assert not marker.exists()
+
+
+# API
+
+@pytest.fixture
+def client(setup, monkeypatch):
+    import routes.project_thread_routes as routes
+    runner, _, fake = setup
+    who = {"name": "me", "admin": True}
+    monkeypatch.setattr(routes, "require_user", lambda request: who["name"])
+    monkeypatch.setattr(routes, "owner_is_admin_or_single_user", lambda owner: who["admin"])
+    monkeypatch.setattr(models, "list_models", lambda owner: [{"endpoint_id": "e", "endpoint": "L", "model": "m"}])
+    app = FastAPI()
+    app.include_router(routes.setup_project_thread_routes(runner=runner))
+    with TestClient(app) as test_client:
+        yield test_client, who, fake
+
+
+def test_api_is_closed_for_others(client, setup):
+    api, who, _ = client
+    project = setup[1]
+    chat = setup[0].store.main_chat(project["id"])
+    who["name"] = "other"
+    base = "/api/project-threads"
+    for method, path, body in (
+            ("get", f"/projects/{project['id']}", None), ("get", f"/projects/{project['id']}/log", None),
+            ("patch", f"/projects/{project['id']}", {"name": "x"}), ("get", f"/chats/{chat['id']}/messages", None),
+            ("post", f"/chats/{chat['id']}/messages", {"text": "x"}), ("post", f"/chats/{chat['id']}/stop", None),
+            ("post", f"/projects/{project['id']}/threads", {"title": "x", "task": "x"}),
+            ("post", f"/chats/{chat['id']}/merge", {"head_commit": "a" * 40})):
+        assert api.request(method, base + path, json=body).status_code == 404
+    who["admin"] = False
+    assert api.get(base + "/projects").status_code == 403
+
+
+def test_api_shown_file_is_a_download_for_its_owner(client, setup):
+    api, who, _ = client
+    runner, project, _ = setup
+    chat = runner.store.main_chat(project["id"])
+    runner.store.show_file(project["id"], chat["id"], "p.html", "page", b"<script>1</script>")
+    base = "/api/project-threads"
+    [file] = api.get(f"{base}/projects/{project['id']}").json()["files"]
+    answer = api.get(f"{base}/files/{file['id']}")
+    assert answer.content == b"<script>1</script>"
+    assert answer.headers["content-type"] == "application/octet-stream"
+    assert answer.headers["content-disposition"].startswith("attachment")
+    assert answer.headers["x-content-type-options"] == "nosniff"
+    assert api.get(f"{base}/projects/{project['id']}/usage").json() == {"usage": []}
+    who["name"] = "other"
+    assert api.get(f"{base}/files/{file['id']}").status_code == 404
+    assert api.get(f"{base}/projects/{project['id']}/usage").status_code == 404
+
+
+def test_api_create_project_thread_and_merge(client, repo):
+    api, _, fake = client
+    base = "/api/project-threads"
+    assert api.post(base + "/projects", json={"name": "X", "endpoint_id": "e", "model": "cloud"}).status_code == 400
+    assert api.post(base + "/projects", json={"name": "X", "repo_path": "/"}).status_code == 400
+    project = api.post(base + "/projects", json={"name": "X", "endpoint_id": "e", "model": "m"}).json()
+    fake.script["thread"] = [[call("write_file", path="a.txt", content="hello\n")], [{"delta": "Made a.txt"}]]
+    thread = api.post(f"{base}/projects/{project['id']}/threads", json={"title": "A", "task": "make a.txt"}).json()
+    for _ in range(200):
+        state = api.get(f"{base}/chats/{thread['id']}/messages").json()
+        if state["chat"]["status"] == "done":
+            break
+        time.sleep(0.02)
+    assert state["chat"]["has_changes"] and state["messages"][-1]["content"] == "Made a.txt"
+    head = api.get(f"{base}/chats/{thread['id']}/changes").json()["head_commit"]
+    assert api.post(f"{base}/chats/{thread['id']}/merge", json={"head_commit": "0" * 40}).status_code == 409
+    assert api.post(f"{base}/chats/{thread['id']}/merge", json={"head_commit": head}).status_code == 200
+    with open(os.path.join(project["repo_path"], "a.txt")) as handle:
+        assert handle.read() == "hello\n"

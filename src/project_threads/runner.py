@@ -1,0 +1,409 @@
+"""Runs the main chat and the threads of a project in the background."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import time
+from typing import AsyncIterator, Callable, Optional
+
+from . import context, models
+from .git_ops import Git, GitError
+from .store import ACTIVE_STATUSES, Store
+from .tools import MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS, FileTools, ToolError, parse_arguments
+
+logger = logging.getLogger(__name__)
+
+THREADS_AT_ONCE = 2
+MAX_WAITING_THREADS = 10
+MIN_FREE_BYTES = 5 * 1024**3
+MAX_ROUNDS = {"main": 20, "thread": 80}
+MAX_OVERVIEW_CHARS = 12_000
+_SAME_CALL_LIMIT = 4
+_LOG_CHARS = 2_000
+_SUMMARY_CHARS = 240
+_UNKNOWN_CONTEXT = 16_000
+
+
+class Busy(RuntimeError):
+    pass
+
+
+class RunFailed(RuntimeError):
+    pass
+
+
+def _slug(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "thread"
+
+
+def _short(value: str) -> str:
+    return value if len(value) <= _LOG_CHARS else value[:_LOG_CHARS] + " [cut off]"
+
+
+async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
+    """Read the event text of llm_core. An error event raises RunFailed."""
+    async for chunk in stream:
+        is_error = "event: error" in chunk
+        for line in chunk.splitlines():
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if not body or body == "[DONE]":
+                continue
+            try:
+                data = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if is_error or "error" in data:
+                raise RunFailed(str(data.get("error") or data.get("text") or "The model server gave an error"))
+            yield data
+
+
+class Runner:
+    def __init__(self, store: Store, git: Git, resolve_model: Callable = models.resolve,
+                 stream: Optional[Callable] = None, context_window: Optional[Callable] = None) -> None:
+        self.store = store
+        self.git = git
+        self._resolve_model = resolve_model
+        self._stream = stream
+        self._context_window = context_window
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._slots: dict[str, asyncio.Semaphore] = {}
+        self._merge_locks: dict[str, asyncio.Lock] = {}
+        self.live: dict[str, dict] = {}
+
+    def recover(self) -> None:
+        for chat in self.store.stop_interrupted_chats():
+            self.store.log(chat["project_id"], chat["id"], "stopped", ok=False, reason="server restart")
+            if chat["kind"] == "thread":
+                self._report(chat, "stopped", "Odysseus restarted while this thread was busy.")
+
+    def clone_path(self, chat: dict) -> str:
+        return os.path.join(self.store.folder, "threads", chat["project_id"], chat["id"], "repo")
+
+    def _check_space(self) -> None:
+        free = shutil.disk_usage(self.store.folder).free
+        if free < MIN_FREE_BYTES:
+            raise ToolError(f"The disk is almost full: {free / 1024**3:.1f} GB free. "
+                            f"A new copy of the code needs at least {MIN_FREE_BYTES // 1024**3} GB free.")
+
+    # Starting and stopping
+
+    def send(self, chat_id: str, text: str) -> dict:
+        chat = self.store.get_chat(chat_id)
+        if chat["status"] in ACTIVE_STATUSES or chat_id in self._tasks:
+            raise Busy("This chat is still working. Wait until it is done, or stop it first.")
+        message = self.store.add_message(chat_id, "user", text)
+        self.store.log(chat["project_id"], chat_id, "message", text=_short(text))
+        self._launch(chat)
+        return message
+
+    def start_thread(self, project: dict, title: str, task: str,
+                     endpoint_id: str = "", model: str = "") -> dict:
+        title, task = " ".join(title.split())[:80], task.strip()
+        if not title or not task:
+            raise ToolError("A thread needs a title and a task")
+        waiting = [chat for chat in self.store.list_chats(project["id"])
+                   if chat["kind"] == "thread" and chat["status"] in ACTIVE_STATUSES]
+        if len(waiting) >= MAX_WAITING_THREADS:
+            raise ToolError(f"There are already {len(waiting)} threads working or waiting")
+        self._check_space()
+        chat = self.store.create_thread(project["id"], title, endpoint_id, model)
+        self.store.update_chat(chat["id"], branch=f"odysseus/{_slug(title)}-{chat['id'][:6]}")
+        self.send(chat["id"], task)
+        return self.store.get_chat(chat["id"])
+
+    def _launch(self, chat: dict) -> None:
+        self.store.update_chat(chat["id"], status="queued" if chat["kind"] == "thread" else "running", error="")
+        self.live[chat["id"]] = {"activity": "waiting", "text": "", "since": time.time()}
+        task = asyncio.create_task(self._run(chat["id"]))
+        self._tasks[chat["id"]] = task
+
+        def finished(_: asyncio.Task) -> None:
+            self._tasks.pop(chat["id"], None)
+            self.live.pop(chat["id"], None)
+            current = self.store.get_chat(chat["id"])
+            if current and current["status"] in ACTIVE_STATUSES:
+                self.store.update_chat(chat["id"], status="stopped")
+
+        task.add_done_callback(finished)
+
+    async def stop(self, chat_id: str) -> None:
+        task = self._tasks.get(chat_id)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=30)
+
+    async def shutdown(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=10)
+
+    # One run
+
+    async def _run(self, chat_id: str) -> None:
+        chat = self.store.get_chat(chat_id)
+        project = self.store.get_project(chat["project_id"])
+        try:
+            if chat["kind"] == "main":
+                await self._work(project, chat)
+                self._finish(chat, "idle")
+            else:
+                slot = self._slots.setdefault(project["id"], asyncio.Semaphore(THREADS_AT_ONCE))
+                async with slot:
+                    self.store.update_chat(chat_id, status="running")
+                    answer = await self._work(project, chat)
+                    self._finish(chat, "done", answer)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._commit_leftovers(chat, "stopped"))
+            self._finish(chat, "stopped", "Stopped. The work so far is kept.")
+        except Exception as exc:
+            if not isinstance(exc, (RunFailed, GitError, models.ModelUnavailable)):
+                logger.exception("Project chat %s failed", chat_id)
+            await self._commit_leftovers(chat, "stopped after an error")
+            self._finish(chat, "error", str(exc) or exc.__class__.__name__)
+
+    def _finish(self, chat: dict, status: str, text: str = "") -> None:
+        failed = status in ("error", "stopped")
+        self.store.update_chat(chat["id"], status=status, error=text if failed else "",
+                               summary=" ".join(re.sub(r"[`*#]", "", text).split())[:_SUMMARY_CHARS])
+        self.store.log(chat["project_id"], chat["id"], status, ok=status != "error", text=_short(text))
+        if chat["kind"] == "thread":
+            self._report(chat, status, text)
+
+    def _report(self, chat: dict, status: str, text: str) -> None:
+        self.store.add_message(self.store.main_chat(chat["project_id"])["id"], "report", text,
+                               {"chat_id": chat["id"], "title": chat["title"], "status": status})
+
+    async def _commit(self, chat: dict, note: str) -> bool:
+        clone = self.clone_path(chat)
+        if chat["kind"] != "thread" or not os.path.isdir(clone):
+            return False
+        commit = await asyncio.to_thread(self.git.commit_all, clone, f"{chat['title']}: {note}")
+        if commit:
+            base = self.store.get_chat(chat["id"])["base_commit"]
+            count = await asyncio.to_thread(self.git.count_changes, clone, base, commit)
+            self.store.update_chat(chat["id"], head_commit=commit, change_count=count)
+            self.store.log(chat["project_id"], chat["id"], "commit", commit=commit, note=note)
+        return bool(commit)
+
+    async def _commit_leftovers(self, chat: dict, note: str) -> None:
+        try:
+            await self._commit(chat, note)
+        except GitError as exc:
+            self.store.log(chat["project_id"], chat["id"], "commit", ok=False, error=str(exc))
+
+    async def _prepare_clone(self, project: dict, chat: dict) -> str:
+        clone = self.clone_path(chat)
+        if not os.path.isdir(clone):
+            try:
+                self._check_space()
+            except ToolError as exc:
+                raise RunFailed(str(exc)) from exc
+            self.live[chat["id"]]["activity"] = "copying the code"
+            start = await asyncio.to_thread(
+                self.git.clone_for_thread, project["repo_path"], project["base_branch"], clone, chat["branch"])
+            self.store.update_chat(chat["id"], base_commit=start, head_commit=start)
+            self.store.log(project["id"], chat["id"], "copy", branch=chat["branch"], commit=start)
+        return clone
+
+    async def _window(self, target: models.ModelTarget) -> int:
+        if self._context_window:
+            return self._context_window(target)
+        from src.model_context import get_context_length_known
+        length, known = await asyncio.to_thread(get_context_length_known, target.url, target.model)
+        return length if known else _UNKNOWN_CONTEXT
+
+    async def _work(self, project: dict, chat: dict) -> str:
+        kind, chat_id = chat["kind"], chat["id"]
+        target = await asyncio.to_thread(
+            self._resolve_model, project["owner"],
+            chat["endpoint_id"] or project[f"{kind}_endpoint_id"], chat["model"] or project[f"{kind}_model"])
+        self.store.known_secrets = await asyncio.to_thread(self._secrets)
+        root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
+        files = FileTools(root, self.git, writable=kind == "thread")
+        schemas = READ_TOOLS + SHOW_TOOLS + (WRITE_TOOLS if kind == "thread" else MAIN_TOOLS)
+        window = await self._window(target)
+        answer_tokens = min(8192, window // 4)
+        budget = window - answer_tokens - 2500
+        seen: dict[str, int] = {}
+
+        for step in range(1, MAX_ROUNDS[kind] + 1):
+            project = self.store.get_project(project["id"])
+            system = {"role": "system", "content": context.system_prompt(project, kind)}
+            history = context.to_model_messages(self.store.list_messages(chat_id))
+            history = context.fit(history, budget - context.estimate_tokens([system]))
+            text, calls = await self._ask(project, chat, target, [system, *history], schemas, answer_tokens, step)
+            if not calls:
+                if not text.strip():
+                    raise RunFailed("The model gave an empty answer. Send a message to try again.")
+                self.store.add_message(chat_id, "assistant", text)
+                return text
+            self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
+            for call in calls:
+                function = call["function"]
+                signature = function["name"] + function["arguments"]
+                seen[signature] = seen.get(signature, 0) + 1
+                if seen[signature] > _SAME_CALL_LIMIT:
+                    raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
+                result, ok = await self._call_tool(project, chat, files, function)
+                self.store.add_message(chat_id, "tool", result, {
+                    "call_id": call["id"], "name": function["name"], "ok": ok})
+            if await self._commit(chat, f"step {step}"):
+                seen.clear()
+        raise RunFailed(f"Stopped after {MAX_ROUNDS[kind]} steps. Send a message to continue.")
+
+    def _secrets(self) -> tuple[str, ...]:
+        try:
+            return models.known_secrets()
+        except Exception:
+            logger.warning("Could not read the model keys for the log filter", exc_info=True)
+            return self.store.known_secrets
+
+    async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
+                   schemas: list[dict], answer_tokens: int, step: int) -> tuple[str, list[dict]]:
+        stream = self._stream
+        if stream is None:
+            from src.llm_core import stream_llm as stream
+        live = self.live[chat["id"]]
+        live.update(activity="waiting for the model", text="", since=time.time())
+        started, text, calls, usage = time.monotonic(), "", [], {}
+        error = ""
+        try:
+            async for event in _events(stream(
+                    target.url, target.model, messages, temperature=0.2, max_tokens=answer_tokens,
+                    headers=target.headers, tools=schemas, session_id=f"project-{chat['id']}")):
+                if isinstance(event.get("delta"), str):
+                    if event.get("thinking"):
+                        live["activity"] = "thinking"
+                    else:
+                        text += event["delta"]
+                        live.update(activity="writing", text=text)
+                elif event.get("type") == "tool_calls":
+                    calls = event.get("calls") or []
+                elif event.get("type") == "usage":
+                    usage = event.get("data") or {}
+        except RunFailed as exc:
+            error = str(exc)
+            raise
+        except asyncio.CancelledError:
+            error = "stopped"
+            if text.strip():
+                self.store.add_message(chat["id"], "assistant", text)
+            raise
+        finally:
+            self.store.log(project["id"], chat["id"], "model", ok=not error, model=target.model, step=step,
+                           seconds=round(time.monotonic() - started, 1), error=error,
+                           tokens_in=usage.get("input_tokens"), tokens_out=usage.get("output_tokens"))
+            if usage:
+                self.store.add_usage(project["id"], chat["id"], target.model, True, step,
+                                     usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
+        return text, [{
+            "id": call.get("id") or f"call_{step}_{index}", "type": "function",
+            "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
+        } for index, call in enumerate(calls)]
+
+    async def _call_tool(self, project: dict, chat: dict, files: FileTools, function: dict) -> tuple[str, bool]:
+        name = function["name"]
+        self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
+        started = time.monotonic()
+        try:
+            arguments = parse_arguments(function["arguments"])
+            if name in files.names:
+                result = await asyncio.to_thread(files.call, name, arguments)
+            elif name == "show_file":
+                result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
+            elif chat["kind"] == "main":
+                result = await self._main_tool(project, name, arguments)
+            else:
+                raise ToolError(f"Tool {name} does not exist here")
+            ok = True
+        except (ToolError, GitError) as exc:
+            result, ok = f"Error: {exc}", False
+        self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
+                       arguments=_short(function["arguments"]), output=_short(result),
+                       seconds=round(time.monotonic() - started, 1))
+        return result, ok
+
+    def _show_file(self, project: dict, chat: dict, files: FileTools, arguments: dict) -> str:
+        try:
+            name, kind, content = files.load_shown(**arguments)
+        except (TypeError, ValueError, OSError) as exc:
+            raise ToolError(str(exc)) from exc
+        self.store.show_file(project["id"], chat["id"], name, kind, content)
+        return f"The user can now see {name}."
+
+    async def _main_tool(self, project: dict, name: str, arguments: dict) -> str:
+        def text(key: str) -> str:
+            value = arguments.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ToolError(f"{key} is required")
+            return value
+
+        if name == "start_thread":
+            chat = self.start_thread(project, text("title"), text("task"))
+            return f"Thread started with id {chat['id']}. It reports back when it stops."
+        if name == "list_threads":
+            threads = [chat for chat in self.store.list_chats(project["id"]) if chat["kind"] == "thread"]
+            return "\n".join(f"{chat['id']} | {self.display_status(chat)} | {chat['title']}"
+                             for chat in threads) or "[no threads yet]"
+        if name == "read_thread":
+            chat = self.store.get_chat(text("thread_id"))
+            if chat is None or chat["project_id"] != project["id"] or chat["kind"] != "thread":
+                raise ToolError("This thread does not exist in this project")
+            messages = self.store.list_messages(chat["id"])
+            task = next((message["content"] for message in messages if message["role"] == "user"), "")
+            answer = next((message["content"] for message in reversed(messages)
+                           if message["role"] == "assistant" and message["content"]), "[no answer yet]")
+            files = (await self.changes(chat))["files"]
+            return (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\nTask: {task[:4000]}\n"
+                    f"Last answer: {answer[:6000]}\nChanged files: "
+                    + (", ".join(item["path"] for item in files) or "none"))
+        if name == "update_overview":
+            overview = text("overview")
+            if len(overview) > MAX_OVERVIEW_CHARS:
+                raise ToolError(f"The overview can have {MAX_OVERVIEW_CHARS} characters at most")
+            self.store.update_project(project["id"], overview=overview)
+            return "The overview is saved."
+        raise ToolError(f"Tool {name} does not exist here")
+
+    # Looking at the result and merging
+
+    @staticmethod
+    def display_status(chat: dict) -> str:
+        merged = chat["merged_commit"] and chat["head_commit"] == chat["base_commit"]
+        return "merged" if merged and chat["status"] not in ACTIVE_STATUSES else chat["status"]
+
+    async def changes(self, chat: dict) -> dict:
+        if not chat["base_commit"] or not os.path.isdir(self.clone_path(chat)):
+            return {"head_commit": "", "files": [], "diff": "", "truncated": False}
+        return await asyncio.to_thread(self.git.changes, self.clone_path(chat), chat["base_commit"])
+
+    async def merge(self, project: dict, chat_id: str, expected_head: str) -> str:
+        async with self._merge_locks.setdefault(project["repo_path"], asyncio.Lock()):
+            chat = self.store.get_chat(chat_id)
+            if chat["status"] in ACTIVE_STATUSES:
+                raise Busy("This thread is still working")
+            if not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
+                raise GitError("There is nothing to merge")
+            try:
+                commit = await asyncio.to_thread(
+                    self.git.merge, project["repo_path"], project["base_branch"], self.clone_path(chat),
+                    chat["branch"], expected_head, f"Merge thread: {chat['title']}")
+            except GitError as exc:
+                self.store.log(project["id"], chat_id, "merge", ok=False, error=str(exc), commit=expected_head)
+                raise
+            self.store.update_chat(chat_id, merged_commit=commit, base_commit=expected_head)
+            self.store.log(project["id"], chat_id, "merge", commit=commit, approved=expected_head)
+            # The project holds the work now. A new message to this thread makes a fresh copy.
+            await asyncio.to_thread(shutil.rmtree, self.clone_path(chat), ignore_errors=True)
+            self._report(chat, "merged", f"The user approved this thread. It is merged into {project['base_branch']}.")
+            return commit

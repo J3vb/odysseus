@@ -1,0 +1,257 @@
+"""Projects API: projects, their main chat and their threads."""
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from src.auth_helpers import require_user
+from src.project_threads import models
+from src.project_threads.git_ops import Git, GitError, MergeConflict
+from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
+from src.project_threads.store import Store
+from src.project_threads.tools import ToolError
+from src.tool_security import owner_is_admin_or_single_user
+
+_MAX_TEXT = 100_000
+
+
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    repo_path: str = Field(default="", max_length=1000)
+    endpoint_id: str = Field(default="", max_length=100)
+    model: str = Field(default="", max_length=300)
+
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    main_endpoint_id: Optional[str] = Field(default=None, max_length=100)
+    main_model: Optional[str] = Field(default=None, max_length=300)
+    thread_endpoint_id: Optional[str] = Field(default=None, max_length=100)
+    thread_model: Optional[str] = Field(default=None, max_length=300)
+    instructions: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
+    overview: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
+
+
+class ThreadCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    task: str = Field(min_length=1, max_length=_MAX_TEXT)
+    endpoint_id: str = Field(default="", max_length=100)
+    model: str = Field(default="", max_length=300)
+
+
+class ChatUpdate(BaseModel):
+    endpoint_id: str = Field(max_length=100)
+    model: str = Field(max_length=300)
+
+
+class Message(BaseModel):
+    text: str = Field(min_length=1, max_length=_MAX_TEXT)
+
+
+class Merge(BaseModel):
+    head_commit: str = Field(min_length=40, max_length=64)
+
+
+def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[Runner] = None) -> APIRouter:
+    router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
+    created: dict[str, Runner] = {"runner": runner} if runner else {}
+
+    def service() -> Runner:
+        if "runner" not in created:
+            from src.constants import PROJECT_THREADS_DIR
+            target = folder or PROJECT_THREADS_DIR
+            created["runner"] = Runner(Store(target), Git(target))
+            created["runner"].store.prune_log()
+            created["runner"].recover()
+        return created["runner"]
+
+    def user(request: Request) -> str:
+        owner = require_user(request)
+        if not owner_is_admin_or_single_user(owner):
+            raise HTTPException(403, "Projects are only for admins")
+        return owner
+
+    def project_for(request: Request, project_id: str) -> dict:
+        project = service().store.get_project(project_id, user(request))
+        if project is None:
+            raise HTTPException(404, "Project not found")
+        return project
+
+    def chat_for(request: Request, chat_id: str) -> tuple[dict, dict]:
+        owner = user(request)
+        chat = service().store.get_chat(chat_id)
+        project = service().store.get_project(chat["project_id"], owner) if chat else None
+        if project is None:
+            raise HTTPException(404, "Chat not found")
+        return project, chat
+
+    def check_model(owner: str, endpoint_id: str, model: str) -> None:
+        if endpoint_id or model:
+            known = {(item["endpoint_id"], item["model"]) for item in models.list_models(owner)}
+            if (endpoint_id, model) not in known:
+                raise HTTPException(400, "This model is not available on a local model server")
+
+    def show_chat(chat: dict) -> dict:
+        shown = {key: chat[key] for key in (
+            "id", "kind", "title", "error", "endpoint_id", "model", "branch", "summary", "change_count",
+            "created_at", "updated_at")}
+        shown["status"] = service().display_status(chat)
+        shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
+        live = service().live.get(chat["id"])
+        shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
+        return shown
+
+    @router.get("/models")
+    def list_models(request: Request):
+        return {"models": models.list_models(user(request))}
+
+    def show_file(item: dict) -> dict:
+        return {key: item[key] for key in ("id", "chat_id", "name", "kind", "size", "created_at")}
+
+    @router.get("/projects")
+    def list_projects(request: Request):
+        return {"projects": [{"id": item["id"], "name": item["name"], "active": item["active"]}
+                             for item in service().store.list_projects(user(request))]}
+
+    @router.post("/projects")
+    async def create_project(request: Request, body: ProjectCreate):
+        owner = user(request)
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(400, "Give the project a name")
+        await asyncio.to_thread(check_model, owner, body.endpoint_id, body.model)
+        project_id, git = uuid.uuid4().hex, service().git
+        try:
+            if body.repo_path.strip():
+                from src.tool_execution import vet_workspace
+                from src.workspace_paths import backend_workspace_path
+                repo = vet_workspace(backend_workspace_path(body.repo_path))
+                if repo is None:
+                    raise HTTPException(400, "Odysseus cannot use this folder. In Docker the folder must be "
+                                             "visible in the container, see docker/host-workspace.yml.")
+                branch = await asyncio.to_thread(git.inspect, repo)
+            else:
+                repo = os.path.join(service().store.folder, "repos", project_id)
+                branch = await asyncio.to_thread(git.create_repo, repo)
+        except GitError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return service().store.create_project(
+            owner, name, repo, branch, project_id,
+            main_endpoint_id=body.endpoint_id, main_model=body.model,
+            thread_endpoint_id=body.endpoint_id, thread_model=body.model)
+
+    @router.get("/projects/{project_id}")
+    async def get_project(request: Request, project_id: str):
+        project = project_for(request, project_id)
+        store = service().store
+        return {"project": project, "chats": [show_chat(chat) for chat in store.list_chats(project_id)],
+                "files": [show_file(item) for item in store.list_shown_files(project_id)]}
+
+    @router.get("/projects/{project_id}/usage")
+    def get_usage(request: Request, project_id: str):
+        project_for(request, project_id)
+        return {"usage": service().store.usage(project_id)}
+
+    @router.get("/files/{file_id}")
+    def get_file(request: Request, file_id: str):
+        owner = user(request)
+        item = service().store.get_shown_file(file_id)
+        if item is None or service().store.get_project(item["project_id"], owner) is None:
+            raise HTTPException(404, "File not found")
+        path = service().store.shown_path(item["id"])
+        if not os.path.isfile(path):
+            raise HTTPException(404, "File not found")
+        # Always a download. The browser window decides how to show it, so a page never runs on this address.
+        return FileResponse(path, media_type="application/octet-stream", filename=item["name"],
+                            headers={"X-Content-Type-Options": "nosniff"})
+
+    @router.patch("/projects/{project_id}")
+    async def update_project(request: Request, project_id: str, body: ProjectUpdate):
+        project = project_for(request, project_id)
+        fields = {key: value.strip() for key, value in body.model_dump(exclude_none=True).items()}
+        if fields.get("name") == "":
+            raise HTTPException(400, "Give the project a name")
+        for kind in ("main", "thread"):
+            keys = (f"{kind}_endpoint_id", f"{kind}_model")
+            if any(key in fields for key in keys):
+                await asyncio.to_thread(
+                    check_model, project["owner"], *(fields.get(key, project[key]) for key in keys))
+        service().store.update_project(project_id, **fields)
+        return service().store.get_project(project_id)
+
+    @router.post("/projects/{project_id}/threads")
+    async def create_thread(request: Request, project_id: str, body: ThreadCreate):
+        project = project_for(request, project_id)
+        await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+        try:
+            return show_chat(service().start_thread(project, body.title, body.task, body.endpoint_id, body.model))
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/projects/{project_id}/log")
+    def get_log(request: Request, project_id: str, chat_id: str = "", limit: int = 200):
+        project_for(request, project_id)
+        return {"events": service().store.list_log(project_id, chat_id, max(1, min(limit, 1000)))}
+
+    @router.patch("/chats/{chat_id}")
+    async def update_chat(request: Request, chat_id: str, body: ChatUpdate):
+        project, _ = chat_for(request, chat_id)
+        await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+        service().store.update_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/chats/{chat_id}/messages")
+    async def get_messages(request: Request, chat_id: str, after: int = 0):
+        _, chat = chat_for(request, chat_id)
+        live = service().live.get(chat_id)
+        return {"messages": service().store.list_messages(chat_id, after), "chat": show_chat(chat),
+                "text": live["text"] if live else ""}
+
+    @router.post("/chats/{chat_id}/messages")
+    async def send_message(request: Request, chat_id: str, body: Message):
+        chat_for(request, chat_id)
+        if not body.text.strip():
+            raise HTTPException(400, "The message is empty")
+        try:
+            return service().send(chat_id, body.text.strip())
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/stop")
+    async def stop_chat(request: Request, chat_id: str):
+        chat_for(request, chat_id)
+        await service().stop(chat_id)
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/chats/{chat_id}/changes")
+    async def get_changes(request: Request, chat_id: str):
+        _, chat = chat_for(request, chat_id)
+        try:
+            return await service().changes(chat)
+        except GitError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/merge")
+    async def merge_chat(request: Request, chat_id: str, body: Merge):
+        project, chat = chat_for(request, chat_id)
+        if chat["kind"] != "thread":
+            raise HTTPException(400, "Only a thread can be merged")
+        try:
+            return {"commit": await service().merge(project, chat_id, body.head_commit)}
+        except MergeConflict as exc:
+            raise HTTPException(409, f"Nothing was merged. The same lines changed in {', '.join(exc.files)}.") from exc
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    async def stop_running_work() -> None:
+        if "runner" in created:
+            await created["runner"].shutdown()
+
+    router.stop_running_work = stop_running_work
+    return router

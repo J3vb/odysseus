@@ -1,0 +1,267 @@
+"""The only tools a project chat has. There is no shell, network, mail or settings tool here."""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Callable
+
+from src.agent_runtime.path_policy import _is_sensitive_path
+from src.path_confinement import confine
+
+from .git_ops import Git
+
+_MAX_READ_BYTES = 2_000_000
+_MAX_WRITE_CHARS = 1_000_000
+_MAX_OUTPUT_CHARS = 16_000
+_MAX_LINES = 400
+_MAX_ENTRIES = 500
+_MAX_HITS = 100
+SHOWN_KINDS = {".svg": "image", ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
+               ".webp": "image", ".html": "page"}
+_MAX_SHOWN_BYTES = 10_000_000
+_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+class ToolError(ValueError):
+    pass
+
+
+def _schema(name: str, description: str, properties: dict, required: tuple[str, ...]) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": list(required)}}}
+
+
+def _text(description: str) -> dict:
+    return {"type": "string", "description": description}
+
+
+READ_TOOLS = [
+    _schema("list_files", "List files and folders inside the project.", {
+        "path": _text("Folder relative to the project, empty for the top folder"),
+        "recursive": {"type": "boolean", "description": "Also list files in subfolders"}}, ()),
+    _schema("read_file", "Read a text file.", {
+        "path": _text("File relative to the project"),
+        "start_line": {"type": "integer", "description": "First line, starting at 1"},
+        "line_count": {"type": "integer", "description": f"At most {_MAX_LINES}"}}, ("path",)),
+    _schema("search_files", "Find lines that contain a literal text. Upper and lower case are the same.", {
+        "text": _text("Text to find"),
+        "path": _text("Only search in this file or folder")}, ("text",)),
+]
+
+WRITE_TOOLS = [
+    _schema("write_file", "Create a file or replace its full content.", {
+        "path": _text("File relative to the project"),
+        "content": _text("The full new content")}, ("path", "content")),
+    _schema("edit_file", "Replace one piece of text in a file. old_text must occur exactly once.", {
+        "path": _text("File relative to the project"),
+        "old_text": _text("Exact text that is in the file now"),
+        "new_text": _text("Text to put in its place")}, ("path", "old_text", "new_text")),
+    _schema("delete_file", "Delete one file.", {
+        "path": _text("File relative to the project")}, ("path",)),
+]
+
+SHOW_TOOLS = [
+    _schema("show_file", "Show a picture or a page to the user next to the chat. This is not part of the code. "
+            "Give the content of a new .svg or .html file, or the path of an existing picture or page in the project. "
+            "A page must be one file with its styles inside. Scripts and links to other sites do not work.", {
+        "name": _text("File name with extension, such as sketch.svg"),
+        "content": _text("The full content of a new .svg or .html file"),
+        "path": _text("Or a file in the project to show")}, ("name",)),
+]
+
+MAIN_TOOLS = [
+    _schema("start_thread", "Start a worker thread that changes files in its own copy of the code. "
+            "The thread sees only the task text, so write everything it needs in there.", {
+        "title": _text("Short title"),
+        "task": _text("Complete task, with the files, the wanted result and any limits")}, ("title", "task")),
+    _schema("list_threads", "Show all threads of this project with their status.", {}, ()),
+    _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
+        "thread_id": _text("Id from list_threads")}, ("thread_id",)),
+    _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
+        "overview": _text("One page with the goal, the decisions and the current state")}, ("overview",)),
+]
+
+
+def parse_arguments(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError) as exc:
+        raise ToolError("The arguments are not valid JSON. Send the call again, in smaller parts if it was long.") from exc
+    if not isinstance(value, dict):
+        raise ToolError("The arguments must be a JSON object")
+    return value
+
+
+def _cut(text: str) -> str:
+    if len(text) <= _MAX_OUTPUT_CHARS:
+        return text
+    return text[:_MAX_OUTPUT_CHARS] + f"\n[cut off, {len(text) - _MAX_OUTPUT_CHARS} more characters]"
+
+
+def _is_blocked_name(relative: str) -> bool:
+    parts = [part.casefold().rstrip(". ") for part in relative.replace("\\", "/").split("/")]
+    if any(part == ".git" or part.startswith("git~") for part in parts):
+        return True
+    if any(part.startswith(".env") and part not in _ENV_EXAMPLES for part in parts):
+        return True
+    return _is_sensitive_path(os.sep + relative)
+
+
+class FileTools:
+    """File tools locked to one folder."""
+
+    def __init__(self, root: str, git: Git, writable: bool) -> None:
+        self.root = os.path.realpath(root)
+        self._git = git
+        self._handlers: dict[str, Callable[..., str]] = {
+            "list_files": self.list_files, "read_file": self.read_file, "search_files": self.search_files}
+        if writable:
+            self._handlers.update({
+                "write_file": self.write_file, "edit_file": self.edit_file, "delete_file": self.delete_file})
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self._handlers)
+
+    def call(self, name: str, arguments: dict) -> str:
+        handler = self._handlers.get(name)
+        if handler is None:
+            raise ToolError(f"Tool {name} does not exist here")
+        try:
+            return _cut(handler(**arguments))
+        except TypeError as exc:
+            raise ToolError(f"Wrong arguments for {name}: {exc}") from exc
+        except (ValueError, OSError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    def _resolve(self, path: str, allow_root: bool = False) -> tuple[str, str]:
+        if not isinstance(path, str):
+            raise ToolError("path must be text")
+        full = confine(self.root, path.strip() or ".", allow_root=allow_root)
+        relative = os.path.relpath(full, self.root)
+        if relative != "." and _is_blocked_name(relative):
+            raise ToolError(f"{relative} is protected")
+        return full, relative.replace(os.sep, "/")
+
+    def list_files(self, path: str = "", recursive: bool = False) -> str:
+        full, relative = self._resolve(path, allow_root=True)
+        if not os.path.isdir(full):
+            raise ToolError(f"{relative} is not a folder")
+        if recursive:
+            listing = self._git.out(
+                self.root, "-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard", "--", relative)
+            entries = sorted(name for name in listing.splitlines() if not _is_blocked_name(name))
+        else:
+            with os.scandir(full) as found:
+                entries = sorted(
+                    entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "")
+                    for entry in found if not _is_blocked_name(entry.name))
+        extra = len(entries) - _MAX_ENTRIES
+        lines = entries[:_MAX_ENTRIES] + ([f"[{extra} more]"] if extra > 0 else [])
+        return "\n".join(lines) or "[empty]"
+
+    def _read(self, full: str, relative: str) -> str:
+        if not os.path.isfile(full):
+            raise ToolError(f"{relative} does not exist")
+        if os.path.getsize(full) > _MAX_READ_BYTES:
+            raise ToolError(f"{relative} is too large to read")
+        with open(full, "rb") as handle:
+            raw = handle.read()
+        if b"\0" in raw:
+            raise ToolError(f"{relative} is not a text file")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(f"{relative} is not UTF-8 text") from exc
+
+    def read_file(self, path: str, start_line: int = 1, line_count: int = _MAX_LINES) -> str:
+        full, relative = self._resolve(path)
+        lines = self._read(full, relative).splitlines()
+        first = max(1, int(start_line))
+        count = max(1, min(int(line_count), _MAX_LINES))
+        part = lines[first - 1:first - 1 + count]
+        last = first + len(part) - 1
+        header = f"[{relative}, lines {first}-{last} of {len(lines)}]" if part else f"[{relative} has {len(lines)} lines]"
+        return header + "\n" + "\n".join(part)
+
+    def search_files(self, text: str, path: str = "") -> str:
+        if not isinstance(text, str) or not text.strip() or "\n" in text:
+            raise ToolError("text must be one line")
+        _, relative = self._resolve(path, allow_root=True)
+        result = self._git.run(
+            self.root, "-c", "core.quotepath=false", "grep", "-nIiF", "--untracked", "--no-color", "-e", text,
+            "--", relative, ok_codes=(0, 1))
+        hits = [line[:300] for line in result.stdout.splitlines() if not _is_blocked_name(line.split(":", 1)[0])]
+        extra = len(hits) - _MAX_HITS
+        return "\n".join(hits[:_MAX_HITS] + ([f"[{extra} more]"] if extra > 0 else [])) or "[nothing found]"
+
+    def _write(self, full: str, content: str) -> None:
+        if len(content) > _MAX_WRITE_CHARS:
+            raise ToolError("The content is too long")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+
+    def _note(self, relative: str) -> str:
+        return " Note: .gitignore excludes this file, so it will not be part of the result." \
+            if self._git.is_ignored(self.root, relative) else ""
+
+    def write_file(self, path: str, content: str) -> str:
+        full, relative = self._resolve(path)
+        if os.path.isdir(full):
+            raise ToolError(f"{relative} is a folder")
+        if not isinstance(content, str):
+            raise ToolError("content must be text")
+        self._write(full, content)
+        return f"Wrote {relative}, {len(content.splitlines())} lines.{self._note(relative)}"
+
+    def edit_file(self, path: str, old_text: str, new_text: str) -> str:
+        full, relative = self._resolve(path)
+        if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
+            raise ToolError("old_text and new_text must be text, and old_text cannot be empty")
+        content = self._read(full, relative)
+        if "\r\n" in content and "\r\n" not in old_text:
+            old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\n", "\r\n")
+        found = content.count(old_text)
+        if found != 1:
+            raise ToolError(f"old_text occurs {found} times in {relative}, it must be exactly once")
+        self._write(full, content.replace(old_text, new_text))
+        return f"Changed {relative}.{self._note(relative)}"
+
+    def load_shown(self, name: str, content: str = "", path: str = "") -> tuple[str, str, bytes]:
+        """Name, kind and bytes of a picture or page to show."""
+        if not isinstance(name, str) or not isinstance(content, str) or not isinstance(path, str):
+            raise ToolError("name, content and path must be text")
+        name = os.path.basename(name.replace("\\", "/")).strip()[:80]
+        extension = os.path.splitext(name)[1].lower()
+        kind = SHOWN_KINDS.get(extension)
+        if kind is None:
+            raise ToolError(f"name must end in {', '.join(SHOWN_KINDS)}")
+        if bool(content.strip()) == bool(path.strip()):
+            raise ToolError("Give content or path, not both")
+        if path.strip():
+            full, relative = self._resolve(path)
+            if os.path.splitext(relative)[1].lower() != extension:
+                raise ToolError("name and path must have the same extension")
+            if not os.path.isfile(full):
+                raise ToolError(f"{relative} does not exist")
+            if os.path.getsize(full) > _MAX_SHOWN_BYTES:
+                raise ToolError(f"{relative} is too large to show")
+            with open(full, "rb") as handle:
+                return name, kind, handle.read()
+        if extension not in (".svg", ".html"):
+            raise ToolError("Only .svg and .html can be made from text")
+        data = content.encode("utf-8")
+        if len(data) > _MAX_SHOWN_BYTES:
+            raise ToolError("The content is too long")
+        return name, kind, data
+
+    def delete_file(self, path: str) -> str:
+        full, relative = self._resolve(path)
+        if not os.path.isfile(full):
+            raise ToolError(f"{relative} is not a file")
+        os.remove(full)
+        return f"Deleted {relative}."
