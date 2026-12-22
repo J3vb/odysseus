@@ -16,6 +16,8 @@ _MAX_OUTPUT_CHARS = 16_000
 _MAX_LINES = 400
 _MAX_ENTRIES = 500
 _MAX_HITS = 100
+_MAX_HITS_PER_FILE = 5
+_MAX_NAMES = 30
 SHOWN_KINDS = {".svg": "image", ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
                ".webp": "image", ".html": "page"}
 _MAX_SHOWN_BYTES = 10_000_000
@@ -44,7 +46,8 @@ READ_TOOLS = [
         "path": _text("File relative to the project"),
         "start_line": {"type": "integer", "description": "First line, starting at 1"},
         "line_count": {"type": "integer", "description": f"At most {_MAX_LINES}"}}, ("path",)),
-    _schema("search_files", "Find lines that contain a literal text. Upper and lower case are the same.", {
+    _schema("search_files", "Find files with a text in their name and lines that contain that text. "
+            "The text is literal. Upper and lower case are the same.", {
         "text": _text("Text to find"),
         "path": _text("Only search in this file or folder")}, ("text",)),
 ]
@@ -64,7 +67,8 @@ WRITE_TOOLS = [
 SHOW_TOOLS = [
     _schema("show_file", "Show a picture or a page to the user next to the chat. This is not part of the code. "
             "Give the content of a new .svg or .html file, or the path of an existing picture or page in the project. "
-            "A page must be one file with its styles inside. Scripts and links to other sites do not work.", {
+            "A page must be one file with its styles and scripts inside. The small preview stands still, the scripts run "
+            "when the user opens the page. It has no internet.", {
         "name": _text("File name with extension, such as sketch.svg"),
         "content": _text("The full content of a new .svg or .html file"),
         "path": _text("Or a file in the project to show")}, ("name",)),
@@ -195,8 +199,27 @@ class FileTools:
             self.root, "-c", "core.quotepath=false", "grep", "-nIiF", "--untracked", "--no-color", "-e", text,
             "--", relative, ok_codes=(0, 1))
         hits = [line[:300] for line in result.stdout.splitlines() if not _is_blocked_name(line.split(":", 1)[0])]
-        extra = len(hits) - _MAX_HITS
-        return "\n".join(hits[:_MAX_HITS] + ([f"[{extra} more]"] if extra > 0 else [])) or "[nothing found]"
+        found = len(hits)
+        if found > _MAX_HITS:
+            per_file: dict[str, int] = {}
+            kept = []
+            for line in hits:
+                name = line.split(":", 1)[0]
+                per_file[name] = per_file.get(name, 0) + 1
+                if per_file[name] <= _MAX_HITS_PER_FILE:
+                    kept.append(line)
+            hits = kept[:_MAX_HITS]
+        listing = self._git.out(
+            self.root, "-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard", "--", relative)
+        names = sorted(name for name in listing.splitlines()
+                       if text.strip().casefold() in name.casefold() and not _is_blocked_name(name))
+        lines = [f"[file name] {name}" for name in names[:_MAX_NAMES]]
+        if len(names) > _MAX_NAMES:
+            lines.append(f"[{len(names) - _MAX_NAMES} more file names]")
+        lines += hits
+        if found > len(hits):
+            lines.append(f"[{found - len(hits)} more lines, search in one folder to see them]")
+        return "\n".join(lines) or "[nothing found]"
 
     def _write(self, full: str, content: str) -> None:
         if len(content) > _MAX_WRITE_CHARS:

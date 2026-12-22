@@ -117,6 +117,16 @@ def test_env_files_stay_out_of_listing_and_search(tools, repo):
     assert tools.call("search_files", {"text": "findme"}) == "b.py:1:FindMe"
 
 
+def test_search_shows_file_names_first_and_spreads_the_hits(tools, repo):
+    (repo / "a.txt").write_text("meter\n" * 300)
+    (repo / "z").mkdir()
+    (repo / "z" / "Laptop_Meter.py").write_text("print('meter')\n")
+    result = tools.call("search_files", {"text": "meter"}).splitlines()
+    assert result[0] == "[file name] z/Laptop_Meter.py"
+    assert "z/Laptop_Meter.py:1:print('meter')" in result
+    assert result[-1].startswith("[295 more lines")
+
+
 def test_edit_needs_one_match_and_keeps_line_endings(tools, repo):
     (repo / "w.txt").write_bytes(b"a\r\nb\r\na\r\n")
     with pytest.raises(ToolError, match="2 times"):
@@ -496,6 +506,23 @@ def test_api_shown_file_is_a_download_for_its_owner(client, setup):
     who["name"] = "other"
     assert api.get(f"{base}/files/{file['id']}").status_code == 404
     assert api.get(f"{base}/projects/{project['id']}/usage").status_code == 404
+
+
+def test_api_page_runs_without_address_or_network(client, setup):
+    api, who, _ = client
+    runner, project, _ = setup
+    chat = runner.store.main_chat(project["id"])
+    runner.store.show_file(project["id"], chat["id"], "p.html", "page", b"<script>1</script>")
+    runner.store.show_file(project["id"], chat["id"], "p.svg", "image", b"<svg/>")
+    files = api.get(f"/api/project-threads/projects/{project['id']}").json()["files"]
+    page, image = (f"/api/tools/project-pages/{file['id']}/render" for file in sorted(files, key=lambda item: item["name"]))
+    answer = api.get(page)
+    rules = answer.headers["content-security-policy"].split("; ")
+    assert answer.headers["content-type"].startswith("text/html")
+    assert "sandbox allow-scripts" in rules and "default-src 'none'" in rules
+    assert api.get(image).status_code == 404
+    who["name"] = "other"
+    assert api.get(page).status_code == 404
 
 
 def test_api_create_project_thread_and_merge(client, repo):

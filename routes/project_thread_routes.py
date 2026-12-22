@@ -60,6 +60,7 @@ class Merge(BaseModel):
 
 def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[Runner] = None) -> APIRouter:
     router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
+    pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
 
     def service() -> Runner:
@@ -158,8 +159,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project_for(request, project_id)
         return {"usage": service().store.usage(project_id)}
 
-    @router.get("/files/{file_id}")
-    def get_file(request: Request, file_id: str):
+    def shown_file_for(request: Request, file_id: str) -> tuple[dict, str]:
         owner = user(request)
         item = service().store.get_shown_file(file_id)
         if item is None or service().store.get_project(item["project_id"], owner) is None:
@@ -167,9 +167,28 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         path = service().store.shown_path(item["id"])
         if not os.path.isfile(path):
             raise HTTPException(404, "File not found")
+        return item, path
+
+    @router.get("/files/{file_id}")
+    def get_file(request: Request, file_id: str):
+        item, path = shown_file_for(request, file_id)
         # Always a download. The browser window decides how to show it, so a page never runs on this address.
         return FileResponse(path, media_type="application/octet-stream", filename=item["name"],
                             headers={"X-Content-Type-Options": "nosniff"})
+
+    # The security middleware sets no rules on /api/tools/.../render, so this page brings its own: it may run its own
+    # scripts, but it has no address of its own, no cookies and no network.
+    @pages.get("/api/tools/project-pages/{file_id}/render")
+    def show_page(request: Request, file_id: str):
+        item, path = shown_file_for(request, file_id)
+        if item["kind"] != "page":
+            raise HTTPException(404, "File not found")
+        return FileResponse(path, media_type="text/html; charset=utf-8", headers={
+            "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+                                       "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+                                       "media-src data: blob:; form-action 'none'; base-uri 'none'; "
+                                       "frame-ancestors 'self'",
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
 
     @router.patch("/projects/{project_id}")
     async def update_project(request: Request, project_id: str, body: ProjectUpdate):
@@ -253,5 +272,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if "runner" in created:
             await created["runner"].shutdown()
 
-    router.stop_running_work = stop_running_work
-    return router
+    both = APIRouter()
+    both.include_router(router)
+    both.include_router(pages)
+    both.stop_running_work = stop_running_work
+    return both

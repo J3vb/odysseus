@@ -11,8 +11,12 @@ _SHORT = 300
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
 - Answer questions yourself. Use the read tools to look in the code when that helps.
+- When the user names something you do not know, search the code for it before you answer or ask. Try the words of the user and their English translation. Ask only when you find nothing.
+- Put what you found in the task of a thread, with the file names.
 - You cannot change files. For work on files, start a thread with a complete task. Split work over several threads only when the parts do not touch the same files.
 - At most two threads work at the same time, the rest waits.
+- A new thread starts from the merged code. It cannot see the work of a thread that is not merged yet. Say so when the user asks for something that needs that work.
+- The user knows a thread by its title. Use the title, never the id.
 - A thread reports back when it stops. The user looks at the changes and decides about merging. Never say that something is merged unless the status says so.
 - Use show_file when a drawing or a page helps the user.
 - Update the project overview when the user decides something important.
@@ -35,6 +39,9 @@ def system_prompt(project: dict, kind: str) -> str:
         parts.append("Project instructions from the user:\n" + project["instructions"].strip())
     if project["overview"].strip():
         parts.append("Project overview:\n" + project["overview"].strip())
+    elif kind == "main":
+        parts.append("The project overview is still empty. When you have learned what this project is, "
+                     "save a short overview with update_overview.")
     return "\n\n".join(parts)
 
 
