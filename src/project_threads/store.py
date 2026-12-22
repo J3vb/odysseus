@@ -1,0 +1,374 @@
+"""Storage for projects, their chats and the activity log."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Iterable, Optional
+
+LOG_KEEP_DAYS = 30
+LOG_MAX_BYTES = 2 * 1024**3
+_PRUNE_EVERY = 500
+
+ACTIVE_STATUSES = ("queued", "running")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    main_endpoint_id TEXT NOT NULL DEFAULT '',
+    main_model TEXT NOT NULL DEFAULT '',
+    thread_endpoint_id TEXT NOT NULL DEFAULT '',
+    thread_model TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    overview TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'idle',
+    error TEXT NOT NULL DEFAULT '',
+    endpoint_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    base_commit TEXT NOT NULL DEFAULT '',
+    head_commit TEXT NOT NULL DEFAULT '',
+    merged_commit TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    change_count TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chats_project ON chats(project_id, created_at);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL REFERENCES chats(id),
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    meta TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, id);
+CREATE TABLE IF NOT EXISTS usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    chat_id TEXT NOT NULL REFERENCES chats(id),
+    model TEXT NOT NULL,
+    is_local INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    tokens_in INTEGER NOT NULL,
+    tokens_out INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_project ON usage(project_id, created_at);
+CREATE TABLE IF NOT EXISTS shown_files (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    chat_id TEXT NOT NULL REFERENCES chats(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE (chat_id, name)
+);
+"""
+
+_LOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 1,
+    data TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_project ON events(project_id, id);
+CREATE INDEX IF NOT EXISTS events_time ON events(created_at);
+"""
+
+_PROJECT_FIELDS = frozenset({
+    "name", "main_endpoint_id", "main_model", "thread_endpoint_id",
+    "thread_model", "instructions", "overview",
+})
+_CHAT_FIELDS = frozenset({
+    "title", "status", "error", "endpoint_id", "model", "branch",
+    "base_commit", "head_commit", "merged_commit", "summary", "change_count",
+})
+
+_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
+    re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bglpat-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\btvly-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?<=://)[^/\s:@\"']+:[^/\s@\"']+(?=@)"),
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)([\w-]*(?:password|passwd|wachtwoord|secret|api[_-]?key|access[_-]?key|token)[\w-]*"
+    r"[\"']?\s*[:=]\s*[\"']?|bearer\s+)([^\s\"',;]{6,})"
+)
+
+
+def redact(text: str, known: Iterable[str] = ()) -> str:
+    for value in known:
+        if value and len(value) >= 6:
+            text = text.replace(value, "***")
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("***", text)
+    return _SECRET_ASSIGNMENT.sub(lambda match: match.group(1) + "***", text)
+
+
+def _redact_tree(value: Any, known: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return redact(value, known)
+    if isinstance(value, dict):
+        return {key: _redact_tree(item, known) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_tree(item, known) for item in value]
+    return value
+
+
+class Store:
+    def __init__(self, folder: str) -> None:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.folder = folder
+        self._db_path = os.path.join(folder, "projects.db")
+        self._log_path = os.path.join(folder, "log.db")
+        self._lock = threading.RLock()
+        self._log_writes = 0
+        self.known_secrets: tuple[str, ...] = ()
+        with self._db() as db:
+            db.executescript(_SCHEMA)
+        with self._log_db() as db:
+            if not db.execute("PRAGMA page_count").fetchone()[0]:
+                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.executescript(_LOG_SCHEMA)
+        for path in (self._db_path, self._log_path):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+    @contextmanager
+    def _connect(self, path: str):
+        with self._lock:
+            db = sqlite3.connect(path, timeout=30)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys=ON")
+                with db:
+                    yield db
+            finally:
+                db.close()
+
+    def _db(self):
+        return self._connect(self._db_path)
+
+    def _log_db(self):
+        return self._connect(self._log_path)
+
+    # Projects
+
+    def create_project(self, owner: str, name: str, repo_path: str, base_branch: str,
+                       project_id: Optional[str] = None, **fields: str) -> dict:
+        project_id = project_id or uuid.uuid4().hex
+        now = time.time()
+        extra = {key: str(value) for key, value in fields.items() if key in _PROJECT_FIELDS}
+        columns = ["id", "owner", "name", "repo_path", "base_branch", "created_at", "updated_at", *extra]
+        values = [project_id, owner, name, repo_path, base_branch, now, now, *extra.values()]
+        with self._db() as db:
+            db.execute(
+                f"INSERT INTO projects ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})", values)
+            db.execute(
+                "INSERT INTO chats (id, project_id, kind, title, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                (uuid.uuid4().hex, project_id, "main", "Main chat", now, now))
+        return self.get_project(project_id, owner)
+
+    def list_projects(self, owner: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT p.*, (SELECT COUNT(*) FROM chats c WHERE c.project_id = p.id "
+                "AND c.status IN ('queued', 'running')) AS active "
+                "FROM projects p WHERE owner = ? ORDER BY name COLLATE NOCASE", (owner,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_project(self, project_id: str, owner: Optional[str] = None) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if row is None or (owner is not None and row["owner"] != owner):
+            return None
+        return dict(row)
+
+    def update_project(self, project_id: str, **fields: str) -> None:
+        self._update("projects", _PROJECT_FIELDS, project_id, fields)
+
+    # Chats
+
+    def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "") -> dict:
+        chat_id = uuid.uuid4().hex
+        now = time.time()
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (chat_id, project_id, "thread", title, endpoint_id, model, now, now))
+        return self.get_chat(chat_id)
+
+    def list_chats(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM chats WHERE project_id = ? ORDER BY kind = 'thread', created_at",
+                (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_chat(self, chat_id: str) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        return dict(row) if row else None
+
+    def main_chat(self, project_id: str) -> dict:
+        return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
+
+    def update_chat(self, chat_id: str, **fields: str) -> None:
+        self._update("chats", _CHAT_FIELDS, chat_id, fields)
+
+    def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict) -> None:
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"unknown fields: {sorted(unknown)}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._db() as db:
+            db.execute(f"UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ?",
+                       [*fields.values(), time.time(), row_id])
+
+    def stop_interrupted_chats(self) -> list[dict]:
+        """Mark work that was busy when the server went down."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM chats WHERE status IN ('queued', 'running')").fetchall()
+            db.execute(
+                "UPDATE chats SET status = 'stopped', error = ? WHERE status IN ('queued', 'running')",
+                ("Odysseus restarted. Send a message to continue.",))
+        return [dict(row) for row in rows]
+
+    # Messages
+
+    def add_message(self, chat_id: str, role: str, content: str, meta: Optional[dict] = None) -> dict:
+        now = time.time()
+        with self._db() as db:
+            cursor = db.execute(
+                "INSERT INTO messages (chat_id, role, content, meta, created_at) VALUES (?,?,?,?,?)",
+                (chat_id, role, content, json.dumps(meta or {}), now))
+        return {"id": cursor.lastrowid, "chat_id": chat_id, "role": role, "content": content,
+                "meta": meta or {}, "created_at": now}
+
+    def list_messages(self, chat_id: str, after: int = 0) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND id > ? ORDER BY id", (chat_id, after)).fetchall()
+        return [{**dict(row), "meta": json.loads(row["meta"])} for row in rows]
+
+    # Usage, kept when the log is cleaned up
+
+    def add_usage(self, project_id: str, chat_id: str, model: str, is_local: bool, step: int,
+                  tokens_in: int, tokens_out: int) -> None:
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO usage (project_id, chat_id, model, is_local, step, tokens_in, tokens_out, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (project_id, chat_id, model, int(is_local), step, tokens_in, tokens_out, time.time()))
+
+    def usage(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT chat_id, model, is_local, COUNT(*) AS calls, SUM(tokens_in) AS tokens_in, "
+                "SUM(tokens_out) AS tokens_out FROM usage WHERE project_id = ? "
+                "GROUP BY chat_id, model, is_local", (project_id,)).fetchall()
+        return [{**dict(row), "is_local": bool(row["is_local"])} for row in rows]
+
+    # Pictures and pages that a chat shows to the user
+
+    def shown_path(self, file_id: str) -> str:
+        return os.path.join(self.folder, "shown", file_id)
+
+    def show_file(self, project_id: str, chat_id: str, name: str, kind: str, content: bytes) -> None:
+        with self._lock:
+            with self._db() as db:
+                old = db.execute(
+                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+            file_id = uuid.uuid4().hex
+            os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
+            with open(self.shown_path(file_id), "wb") as handle:
+                handle.write(content)
+            with self._db() as db:
+                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name))
+                db.execute(
+                    "INSERT INTO shown_files (id, project_id, chat_id, name, kind, size, created_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (file_id, project_id, chat_id, name, kind, len(content), time.time()))
+            if old:
+                try:
+                    os.remove(self.shown_path(old["id"]))
+                except OSError:
+                    pass
+
+    def list_shown_files(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM shown_files WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_shown_file(self, file_id: str) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM shown_files WHERE id = ?", (file_id,)).fetchone()
+        return dict(row) if row else None
+
+    # Log
+
+    def log(self, project_id: str, chat_id: str, kind: str, ok: bool = True, **data: Any) -> None:
+        safe = _redact_tree(data, self.known_secrets)
+        with self._log_db() as db:
+            db.execute(
+                "INSERT INTO events (project_id, chat_id, kind, ok, data, created_at) VALUES (?,?,?,?,?,?)",
+                (project_id, chat_id, kind, int(ok), json.dumps(safe, ensure_ascii=False), time.time()))
+        self._log_writes += 1
+        if self._log_writes % _PRUNE_EVERY == 0:
+            self.prune_log()
+
+    def list_log(self, project_id: str, chat_id: str = "", limit: int = 200) -> list[dict]:
+        query, params = "SELECT * FROM events WHERE project_id = ?", [project_id]
+        if chat_id:
+            query += " AND chat_id = ?"
+            params.append(chat_id)
+        with self._log_db() as db:
+            rows = db.execute(query + " ORDER BY id DESC LIMIT ?", [*params, limit]).fetchall()
+        return [{**dict(row), "ok": bool(row["ok"]), "data": json.loads(row["data"])} for row in rows]
+
+    def prune_log(self, keep_days: float = LOG_KEEP_DAYS, max_bytes: int = LOG_MAX_BYTES) -> None:
+        with self._log_db() as db:
+            db.execute("DELETE FROM events WHERE created_at < ?", (time.time() - keep_days * 86400,))
+        for _ in range(20):
+            with self._log_db() as db:
+                pages, free, size = (db.execute(f"PRAGMA {name}").fetchone()[0]
+                                     for name in ("page_count", "freelist_count", "page_size"))
+                count = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                if not count or (pages - free) * size <= max_bytes:
+                    break
+                db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?)",
+                           (max(1, count // 5),))
+        with self._log_db() as db:
+            db.execute("PRAGMA incremental_vacuum").fetchall()
