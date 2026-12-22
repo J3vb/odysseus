@@ -3,7 +3,7 @@
 import json
 
 from routes.laptop_meter_routes import LaptopMeter, setup_laptop_meter_routes
-from scripts import laptop_meter
+from scripts import laptop_meter, laptop_meter_tray
 
 RTX_SPARK = (
     "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU), 5, 1925, 64000, 52.06\n"
@@ -87,3 +87,36 @@ def test_ui_hooks_are_in_place():
     root = Path(__file__).resolve().parents[1]
     assert "/static/js/laptopMeter.js" in (root / "static/index.html").read_text(encoding="utf-8")
     assert (root / "static/css/laptop-meter.css").is_file()
+
+
+def tray_stats(ram_percent=39, gpu=True):
+    return {
+        "cpu": {"percent": 0},
+        "ram": {"percent": ram_percent},
+        "gpu": {"percent": 100, "memory_percent": 55} if gpu else None,
+    }
+
+
+def test_tray_tooltip_fits_and_copes_without_a_gpu():
+    text = laptop_meter_tray.tooltip(tray_stats())
+    assert text.splitlines() == ["Odysseus Companion", "CPU 0%", "GPU 100%", "RAM 39%", "GPU memory 55%"]
+    assert len(text) < 128
+    assert "GPU" not in laptop_meter_tray.tooltip(tray_stats(gpu=False))
+    assert laptop_meter_tray.bars(tray_stats(gpu=False))[1] == (0, False)
+
+
+def test_tray_icon_draws_bar_heights_and_the_warning_color():
+    image = laptop_meter_tray.icon_image(laptop_meter_tray.bars(tray_stats(ram_percent=95)))
+    size = laptop_meter_tray.ICON_SIZE
+    assert len(image) == 40 + size * size * 4 + size * size // 8
+
+    def pixel(x, y):
+        start = 40 + ((size - 1 - y) * size + x) * 4
+        blue, green, red, alpha = image[start:start + 4]
+        return (red, green, blue), alpha
+
+    assert pixel(4, 5) == (laptop_meter_tray.TRACK_COLOR, 90)
+    assert pixel(4, size - 2) == (laptop_meter_tray.BAR_COLOR, 255)
+    assert pixel(15, 1) == (laptop_meter_tray.BAR_COLOR, 255)
+    assert pixel(26, 10) == (laptop_meter_tray.WARNING_COLOR, 255)
+    assert pixel(10, 10)[1] == 0

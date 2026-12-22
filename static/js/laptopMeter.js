@@ -157,7 +157,7 @@ function render(stats) {
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
   const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
   button.setAttribute('aria-label', label);
-  button.title = stats.stale ? 'Not updating: the laptop meter is not running' : '';
+  button.title = stats.stale ? 'Not updating: Odysseus Companion is not running' : '';
   button.classList.toggle('stale', stats.stale);
   panel.querySelector('h2').textContent = stats.stale ? 'Laptop (not updating)' : 'Laptop';
   button.hidden = false;

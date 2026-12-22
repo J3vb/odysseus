@@ -3,7 +3,8 @@
 
 Odysseus runs in Docker and only sees the memory of WSL, not that of Windows or
 the GPU. This helper runs on Windows itself and needs nothing but Python and
-nvidia-smi. Start it with scripts/install-laptop-meter.ps1.
+nvidia-smi. It also shows an icon next to the Windows clock. Start it with
+scripts/install-laptop-meter.ps1.
 """
 
 import argparse
@@ -11,6 +12,7 @@ import ctypes
 import json
 import os
 import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -153,12 +155,7 @@ def write_stats(path, stats):
         pass
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--once", action="store_true", help="measure once and stop")
-    args = parser.parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+def measure(output, once=False, on_stats=None):
     history = new_history()
     before = read_cpu_times()
     while True:
@@ -166,9 +163,35 @@ def main():
         after = read_cpu_times()
         stats = build_stats(cpu_percent(before, after), read_ram(), read_gpu(), history)
         before = after
-        write_stats(args.output, stats)
-        if args.once:
+        write_stats(output, stats)
+        if on_stats:
+            on_stats(stats)
+        if once:
             return
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--url", default="http://localhost:7011", help="page the icon opens")
+    parser.add_argument("--no-icon", action="store_true", help="do not show a tray icon")
+    parser.add_argument("--once", action="store_true", help="measure once and stop")
+    args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.once or args.no_icon:
+        measure(args.output, once=args.once)
+        return
+
+    from laptop_meter_tray import Tray, claim_single_instance
+
+    instance = claim_single_instance()
+    if not instance:
+        return
+    tray = Tray(args.url)
+    threading.Thread(
+        target=measure, args=(args.output,), kwargs={"on_stats": tray.update}, daemon=True
+    ).start()
+    tray.run()
 
 
 if __name__ == "__main__":
