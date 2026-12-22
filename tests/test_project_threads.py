@@ -161,6 +161,13 @@ def test_owner_separation_and_log_redaction(tmp_path):
     for secret in ("hunter22", "my-own-key-value", "sk-abc", "pw123456"):
         assert secret not in saved
     assert redact("tokens used: many") == "tokens used: many"
+    assert redact("MY_API_KEY_OLD=abcdef123") == "MY_API_KEY_OLD=***"
+
+
+def test_redaction_stays_fast_on_long_text_without_spaces():
+    started = time.perf_counter()
+    redact("x" * 200_000)
+    assert time.perf_counter() - started < 5
 
 
 def test_log_cleanup_by_age_and_size(tmp_path):

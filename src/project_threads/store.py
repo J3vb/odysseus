@@ -117,7 +117,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(?<=://)[^/\s:@\"']+:[^/\s@\"']+(?=@)"),
 )
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)([\w-]*(?:password|passwd|wachtwoord|secret|api[_-]?key|access[_-]?key|token)[\w-]*"
+    r"(?i)((?:password|passwd|wachtwoord|secret|api[_-]?key|access[_-]?key|token)[\w-]{0,64}"
     r"[\"']?\s*[:=]\s*[\"']?|bearer\s+)([^\s\"',;]{6,})"
 )
 
@@ -371,4 +371,4 @@ class Store:
                 db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?)",
                            (max(1, count // 5),))
         with self._log_db() as db:
-            db.execute("PRAGMA incremental_vacuum").fetchall()
+            db.executescript("PRAGMA incremental_vacuum;")
