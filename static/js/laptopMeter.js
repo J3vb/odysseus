@@ -189,6 +189,11 @@ function render(stats) {
     const label = `Laptop use: ${spoken.join(', ')}`;
     for (const element of [button, railButton]) element.setAttribute('aria-label', label);
     railButton.title = spoken.join('\n');
+  } else {
+    for (const [key] of ROWS) {
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+    }
   }
   for (const element of [button, railButton]) element.hidden = false;
 }
