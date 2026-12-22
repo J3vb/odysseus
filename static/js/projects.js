@@ -16,6 +16,7 @@ const READ_KEY = 'odysseus-projects-read';
 const NAV_LIMIT = 5;
 const SPLIT_DEFAULT = 0.55;
 const MIN_SIDE = 280;
+const AT_END = 60;
 const MAX_TEXT_FILE = 60_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
@@ -212,7 +213,14 @@ class ChatPane {
     this.messages = [];
     this.nodes = new Map();
     this.liveText = '';
+    this.following = true;
+    this.position = 0;
+    this.gone = true;
     this.box = h('div', { class: 'projects-messages', 'aria-live': 'polite' });
+    this.scroller = h('div', { class: 'projects-scroll', onscroll: () => this.scrolled() }, this.box);
+    this.toNewest = button('Newest', () => this.follow(), {
+      symbol: 'down', kind: 'projects-newest', title: 'Go to the newest message', hidden: true,
+    });
     this.activity = h('div', { class: 'projects-activity' });
     this.input = h('textarea', {
       class: 'projects-input', rows: 1, value: _drafts[chatId] || '', placeholder, 'aria-label': placeholder,
@@ -230,11 +238,39 @@ class ChatPane {
     this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addFiles()) });
     this.sendButton = h('button', { type: 'button', class: 'projects-send', title: 'Send', 'aria-label': 'Send', onclick: () => this.send() }, icon('send'));
     this.stopButton = button('Stop', () => this.stop(), { symbol: 'stop', hidden: true });
-    this.node = h('div', { class: 'projects-pane' }, h('div', { class: 'projects-scroll' }, this.box),
-      h('div', { class: 'projects-foot' }, this.activity,
+    this.node = h('div', { class: 'projects-pane' }, this.scroller,
+      h('div', { class: 'projects-foot' }, this.toNewest, this.activity,
         h('div', { class: 'projects-composer' },
           iconButton('Add a text file', 'plus', () => this.picker.click()), this.picker,
           this.input, this.stopButton, this.sendButton)));
+    // Text that is still growing, a picture that loads late and a chat that comes back on the screen all change a size.
+    const sizes = new ResizeObserver(() => this.keepPlace());
+    sizes.observe(this.box);
+    sizes.observe(this.scroller);
+  }
+
+  // Only the user scrolls up, so that is what stops the following.
+  scrolled() {
+    const { scrollTop, scrollHeight, clientHeight } = this.scroller;
+    if (!clientHeight) return;
+    if (scrollHeight - scrollTop - clientHeight < AT_END) this.following = true;
+    else if (scrollTop < this.position) this.following = false;
+    this.position = scrollTop;
+    this.toNewest.hidden = this.following;
+  }
+
+  keepPlace() {
+    const wasGone = this.gone;
+    this.gone = !this.scroller.clientHeight;
+    if (this.gone) return;
+    if (this.following) this.scroller.scrollTop = this.scroller.scrollHeight;
+    else if (wasGone) this.scroller.scrollTop = this.position;
+    this.toNewest.hidden = this.following;
+  }
+
+  follow() {
+    this.following = true;
+    this.keepPlace();
   }
 
   fitInput() {
@@ -275,8 +311,6 @@ class ChatPane {
 
   render(forceScroll = false) {
     this.needs = this.needsKey();
-    const scroller = this.box.parentElement;
-    const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
     const reports = new Map(this.messages.filter(message => message.role === 'report')
       .map(message => [message.meta.chat_id, message.id]));
@@ -304,7 +338,8 @@ class ChatPane {
       if (this.box.children[index] !== node) this.box.insertBefore(node, this.box.children[index] || null);
     });
     while (this.box.children.length > nodes.length) this.box.lastElementChild.remove();
-    if (forceScroll || atEnd) scroller.scrollTop = scroller.scrollHeight;
+    if (forceScroll) this.following = true;
+    if (this.following) this.keepPlace();
   }
 
   renderActivity() {
