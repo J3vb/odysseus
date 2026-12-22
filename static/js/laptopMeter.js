@@ -11,11 +11,12 @@ const WARNING_ICON = '<svg class="laptop-meter-warning" hidden aria-hidden="true
 const ROWS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM']];
 const DETAILS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM'], ['gpu_memory', 'GPU memory']];
 const NOT_RUNNING = 'Not updating: Odysseus Companion is not running';
+const SIGN_IN_AGAIN = 'Not updating: sign in to Odysseus again';
+const UNREACHABLE = 'Not updating: Odysseus cannot be reached';
 
 let button;
 let railButton;
 let panel;
-let refs;
 let releaseEscape = null;
 let timer = null;
 
@@ -109,29 +110,6 @@ function build(sidebar) {
       <div class="laptop-meter-note"></div>
     </div>`).join('')}`;
 
-  refs = { rows: {}, details: {}, heading: panel.querySelector('h2') };
-  for (const [key] of ROWS) {
-    const row = button.querySelector(`[data-key="${key}"]`);
-    const stack = railButton.querySelector(`[data-key="${key}"]`);
-    refs.rows[key] = {
-      rowValue: row.querySelector('[data-value]'),
-      stackValue: stack.querySelector('[data-value]'),
-      rowWarning: row.querySelector('.laptop-meter-warning'),
-      stackWarning: stack.querySelector('.laptop-meter-warning'),
-      polyline: row.querySelector('polyline'),
-      polygon: row.querySelector('polygon'),
-    };
-  }
-  for (const [key] of DETAILS) {
-    const detail = panel.querySelector(`[data-key="${key}"]`);
-    refs.details[key] = {
-      detail,
-      value: detail.querySelector('[data-value]'),
-      track: detail.querySelector('.laptop-meter-track > div'),
-      note: detail.querySelector('.laptop-meter-note'),
-    };
-  }
-
   sidebar.insertBefore(button, document.getElementById('sidebar-user-bar'));
   const railSettings = document.getElementById('rail-settings');
   railSettings?.parentElement.insertBefore(railButton, railSettings);
@@ -167,52 +145,57 @@ function closePanel() {
   releaseEscape = null;
 }
 
-function setStale(stale) {
+function setStale(reason) {
   for (const element of [button, railButton]) {
-    element.classList.toggle('stale', stale);
-    element.title = stale ? NOT_RUNNING : '';
+    element.classList.toggle('stale', Boolean(reason));
+    element.title = reason || '';
+    element.setAttribute('aria-label', reason || 'Laptop use');
   }
-  refs.heading.textContent = stale ? 'Laptop (not updating)' : 'Laptop';
+  panel.querySelector('h2').textContent = reason ? 'Laptop (not updating)' : 'Laptop';
 }
 
 function render(stats) {
   const parts = describe(stats);
   for (const [key] of ROWS) {
-    const { rowValue, stackValue, rowWarning, stackWarning, polyline, polygon } = refs.rows[key];
+    const row = button.querySelector(`[data-key="${key}"]`);
+    const stack = railButton.querySelector(`[data-key="${key}"]`);
     const part = parts[key];
     const points = linePoints(stats.history[key]);
-    polyline.setAttribute('points', points.join(' '));
+    row.querySelector('polyline').setAttribute('points', points.join(' '));
     const area = points.length
       ? [`${points[0].split(',')[0]},${LINE_HEIGHT}`, ...points, `${points.at(-1).split(',')[0]},${LINE_HEIGHT}`]
       : [];
-    polygon.setAttribute('points', area.join(' '));
+    row.querySelector('polygon').setAttribute('points', area.join(' '));
     const memory = key === 'gpu' ? parts.gpu_memory : part;
-    for (const value of [rowValue, stackValue]) {
-      value.textContent = part ? `${part.percent}%` : '--';
-    }
-    for (const warning of [rowWarning, stackWarning]) {
-      warning.toggleAttribute('hidden', !memory?.full);
+    for (const element of [row, stack]) {
+      element.querySelector('[data-value]').textContent = part ? `${part.percent}%` : '--';
+      element.querySelector('.laptop-meter-warning').toggleAttribute('hidden', !memory?.full);
     }
   }
   for (const [key] of DETAILS) {
-    const { detail, value, track, note } = refs.details[key];
+    const detail = panel.querySelector(`[data-key="${key}"]`);
     const part = parts[key];
     detail.hidden = !part;
     if (!part) continue;
     detail.classList.toggle('full', part.full);
-    value.textContent = part.value;
-    track.style.width = `${part.percent}%`;
-    note.textContent = part.note;
+    detail.querySelector('[data-value]').textContent = part.value;
+    detail.querySelector('.laptop-meter-track > div').style.width = `${part.percent}%`;
+    detail.querySelector('.laptop-meter-note').textContent = part.note;
   }
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
-  const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
-  setStale(stats.stale);
-  if (!stats.stale) railButton.title = spoken.join('\n');
-  for (const element of [button, railButton]) {
-    element.setAttribute('aria-label', label);
-    element.hidden = false;
+  setStale(stats.stale ? NOT_RUNNING : '');
+  if (!stats.stale) {
+    const label = `Laptop use: ${spoken.join(', ')}`;
+    for (const element of [button, railButton]) element.setAttribute('aria-label', label);
+    railButton.title = spoken.join('\n');
+  } else {
+    for (const [key] of ROWS) {
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+    }
   }
+  for (const element of [button, railButton]) element.hidden = false;
 }
 
 async function poll() {
@@ -221,7 +204,7 @@ async function poll() {
   try {
     const response = await fetch('/api/laptop-meter');
     if (response.status === 401 || response.status === 403) {
-      setStale(true);
+      setStale(SIGN_IN_AGAIN);
       schedule(POLL_MS * 10);
       return;
     }
@@ -230,15 +213,16 @@ async function poll() {
       render(stats);
     } else {
       closePanel();
+      setStale('');
       button.hidden = true;
       railButton.hidden = true;
       next = POLL_MS * 10;
     }
   } catch {
-    setStale(true);
+    setStale(UNREACHABLE);
     for (const [key] of ROWS) {
-      refs.rows[key].rowValue.textContent = '--';
-      refs.rows[key].stackValue.textContent = '--';
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
     }
   }
   schedule(next);
