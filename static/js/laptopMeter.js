@@ -10,10 +10,12 @@ const WARNING_ICON = '<svg class="laptop-meter-warning" hidden aria-hidden="true
 
 const ROWS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM']];
 const DETAILS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM'], ['gpu_memory', 'GPU memory']];
+const NOT_RUNNING = 'Not updating: Odysseus Companion is not running';
 
 let button;
 let railButton;
 let panel;
+let refs;
 let releaseEscape = null;
 let timer = null;
 
@@ -107,6 +109,29 @@ function build(sidebar) {
       <div class="laptop-meter-note"></div>
     </div>`).join('')}`;
 
+  refs = { rows: {}, details: {}, heading: panel.querySelector('h2') };
+  for (const [key] of ROWS) {
+    const row = button.querySelector(`[data-key="${key}"]`);
+    const stack = railButton.querySelector(`[data-key="${key}"]`);
+    refs.rows[key] = {
+      rowValue: row.querySelector('[data-value]'),
+      stackValue: stack.querySelector('[data-value]'),
+      rowWarning: row.querySelector('.laptop-meter-warning'),
+      stackWarning: stack.querySelector('.laptop-meter-warning'),
+      polyline: row.querySelector('polyline'),
+      polygon: row.querySelector('polygon'),
+    };
+  }
+  for (const [key] of DETAILS) {
+    const detail = panel.querySelector(`[data-key="${key}"]`);
+    refs.details[key] = {
+      detail,
+      value: detail.querySelector('[data-value]'),
+      track: detail.querySelector('.laptop-meter-track > div'),
+      note: detail.querySelector('.laptop-meter-note'),
+    };
+  }
+
   sidebar.insertBefore(button, document.getElementById('sidebar-user-bar'));
   const railSettings = document.getElementById('rail-settings');
   railSettings?.parentElement.insertBefore(railButton, railSettings);
@@ -140,6 +165,14 @@ function closePanel() {
   for (const element of [button, railButton]) element.setAttribute('aria-expanded', 'false');
   releaseEscape?.();
   releaseEscape = null;
+}
+
+function setStale(stale) {
+  for (const element of [button, railButton]) {
+    element.classList.toggle('stale', stale);
+    element.title = stale ? NOT_RUNNING : '';
+  }
+  refs.heading.textContent = stale ? 'Laptop (not updating)' : 'Laptop';
 }
 
 function render(stats) {
