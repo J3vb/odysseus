@@ -858,6 +858,9 @@ app.include_router(project_thread_router)
 from routes.hwfit_routes import setup_hwfit_routes
 app.include_router(setup_hwfit_routes())
 
+from routes.laptop_meter_routes import setup_laptop_meter_routes
+app.include_router(setup_laptop_meter_routes())
+
 # Model A/B Comparison
 from routes.compare.compare_routes import setup_compare_routes
 app.include_router(setup_compare_routes(session_manager))
