@@ -178,43 +178,41 @@ function setStale(stale) {
 function render(stats) {
   const parts = describe(stats);
   for (const [key] of ROWS) {
-    const row = button.querySelector(`[data-key="${key}"]`);
-    const stack = railButton.querySelector(`[data-key="${key}"]`);
+    const { rowValue, stackValue, rowWarning, stackWarning, polyline, polygon } = refs.rows[key];
     const part = parts[key];
     const points = linePoints(stats.history[key]);
-    row.querySelector('polyline').setAttribute('points', points.join(' '));
+    polyline.setAttribute('points', points.join(' '));
     const area = points.length
       ? [`${points[0].split(',')[0]},${LINE_HEIGHT}`, ...points, `${points.at(-1).split(',')[0]},${LINE_HEIGHT}`]
       : [];
-    row.querySelector('polygon').setAttribute('points', area.join(' '));
+    polygon.setAttribute('points', area.join(' '));
     const memory = key === 'gpu' ? parts.gpu_memory : part;
-    for (const element of [row, stack]) {
-      element.querySelector('[data-value]').textContent = part ? `${part.percent}%` : '--';
-      element.querySelector('.laptop-meter-warning').toggleAttribute('hidden', !memory?.full);
+    for (const value of [rowValue, stackValue]) {
+      value.textContent = part ? `${part.percent}%` : '--';
+    }
+    for (const warning of [rowWarning, stackWarning]) {
+      warning.toggleAttribute('hidden', !memory?.full);
     }
   }
   for (const [key] of DETAILS) {
-    const detail = panel.querySelector(`[data-key="${key}"]`);
+    const { detail, value, track, note } = refs.details[key];
     const part = parts[key];
     detail.hidden = !part;
     if (!part) continue;
     detail.classList.toggle('full', part.full);
-    detail.querySelector('[data-value]').textContent = part.value;
-    detail.querySelector('.laptop-meter-track > div').style.width = `${part.percent}%`;
-    detail.querySelector('.laptop-meter-note').textContent = part.note;
+    value.textContent = part.value;
+    track.style.width = `${part.percent}%`;
+    note.textContent = part.note;
   }
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
   const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
-  const notRunning = 'Not updating: Odysseus Companion is not running';
-  button.title = stats.stale ? notRunning : '';
-  railButton.title = stats.stale ? notRunning : spoken.join('\n');
+  setStale(stats.stale);
+  if (!stats.stale) railButton.title = spoken.join('\n');
   for (const element of [button, railButton]) {
     element.setAttribute('aria-label', label);
-    element.classList.toggle('stale', stats.stale);
     element.hidden = false;
   }
-  panel.querySelector('h2').textContent = stats.stale ? 'Laptop (not updating)' : 'Laptop';
 }
 
 async function poll() {
@@ -222,7 +220,11 @@ async function poll() {
   let next = POLL_MS;
   try {
     const response = await fetch('/api/laptop-meter');
-    if (response.status === 401 || response.status === 403) return;
+    if (response.status === 401 || response.status === 403) {
+      setStale(true);
+      schedule(POLL_MS * 10);
+      return;
+    }
     const stats = response.ok ? await response.json() : { available: false };
     if (stats.available) {
       render(stats);
@@ -233,7 +235,11 @@ async function poll() {
       next = POLL_MS * 10;
     }
   } catch {
-    for (const element of [button, railButton]) element.classList.add('stale');
+    setStale(true);
+    for (const [key] of ROWS) {
+      refs.rows[key].rowValue.textContent = '--';
+      refs.rows[key].stackValue.textContent = '--';
+    }
   }
   schedule(next);
 }
