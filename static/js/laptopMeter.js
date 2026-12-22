@@ -11,11 +11,12 @@ const WARNING_ICON = '<svg class="laptop-meter-warning" hidden aria-hidden="true
 const ROWS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM']];
 const DETAILS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM'], ['gpu_memory', 'GPU memory']];
 const NOT_RUNNING = 'Not updating: Odysseus Companion is not running';
+const SIGN_IN_AGAIN = 'Not updating: sign in to Odysseus again';
+const UNREACHABLE = 'Not updating: Odysseus cannot be reached';
 
 let button;
 let railButton;
 let panel;
-let refs;
 let releaseEscape = null;
 let timer = null;
 
