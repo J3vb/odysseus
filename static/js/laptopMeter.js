@@ -149,7 +149,7 @@ function setStale(reason) {
   for (const element of [button, railButton]) {
     element.classList.toggle('stale', Boolean(reason));
     element.title = reason || '';
-    element.setAttribute('aria-label', reason || `Laptop use: ${element === railButton ? '' : ''}`);
+    element.setAttribute('aria-label', reason || 'Laptop use');
   }
   panel.querySelector('h2').textContent = reason ? 'Laptop (not updating)' : 'Laptop';
 }
@@ -199,7 +199,7 @@ async function poll() {
   try {
     const response = await fetch('/api/laptop-meter');
     if (response.status === 401 || response.status === 403) {
-      setStale(true);
+      setStale(SIGN_IN_AGAIN);
       schedule(POLL_MS * 10);
       return;
     }
@@ -213,10 +213,10 @@ async function poll() {
       next = POLL_MS * 10;
     }
   } catch {
-    setStale(true);
+    setStale(UNREACHABLE);
     for (const [key] of ROWS) {
-      refs.rows[key].rowValue.textContent = '--';
-      refs.rows[key].stackValue.textContent = '--';
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
     }
   }
   schedule(next);
