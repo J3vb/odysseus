@@ -436,6 +436,9 @@ class ChatProcessor:
                         temperature=0.1,
                         max_tokens=50,
                         timeout=15,
+                        # A reasoning model would spend the whole 50-token
+                        # budget thinking, and that text became the query.
+                        thinking_mode="off",
                     ).strip()
 
                     if generated_query:

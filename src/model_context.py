@@ -321,6 +321,54 @@ def _lookup_known(model: str) -> Optional[int]:
     return best_ctx
 
 
+def _endpoint_auth_headers(endpoint_url: str) -> Dict[str, str]:
+    """Auth headers of the enabled endpoint that owns ``endpoint_url``, if any."""
+    target = _normalize_base_for_compare(endpoint_url)
+    if not target or "core.database" not in sys.modules:
+        return {}
+    try:
+        from core.database import SessionLocal, ModelEndpoint
+        from src.endpoint_resolver import build_headers
+
+        db = SessionLocal()
+        try:
+            rows = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
+            for ep in rows:
+                base = _normalize_base_for_compare(getattr(ep, "base_url", "") or "")
+                api_key = getattr(ep, "api_key", None)
+                if base and api_key and (target == base or target.startswith(base + "/")):
+                    return build_headers(api_key, base)
+        finally:
+            db.close()
+    except Exception:
+        logger.debug("Could not resolve endpoint auth for context lookup")
+    return {}
+
+
+def _llamacpp_serving_ctx(m: dict) -> Optional[int]:
+    """Serving window from a llama.cpp /v1/models entry.
+
+    Its top-level ``context_length`` can be the training window, far above the
+    window actually served. Prefer the live ``meta.n_ctx``, then the
+    ``--ctx-size`` that router mode will launch an unloaded model with.
+    """
+    if not isinstance(m, dict):
+        return None
+    meta = m.get("meta")
+    n_ctx = meta.get("n_ctx") if isinstance(meta, dict) else None
+    if isinstance(n_ctx, (int, float)) and n_ctx > 0:
+        return int(n_ctx)
+    status = m.get("status")
+    args = status.get("args") if isinstance(status, dict) else None
+    if isinstance(args, list) and "--ctx-size" in args[:-1]:
+        try:
+            value = int(args[args.index("--ctx-size") + 1])
+            return value if value > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _model_ctx_from_entry(m: dict) -> Optional[int]:
     """Extract a positive context window from one /models catalog entry.
 
@@ -423,10 +471,16 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
         return DEFAULT_CONTEXT, False
 
     # Try llama.cpp /slots endpoint first — reports actual serving context
+    local_kwargs = {}
     if is_local_endpoint(endpoint_url):
+        # Key-protected local servers answer 401 to anonymous probes, which
+        # left the window unknown and trimmed agent prompts to ~1200 tokens.
+        auth_headers = _endpoint_auth_headers(endpoint_url)
+        if auth_headers:
+            local_kwargs["headers"] = auth_headers
         base = endpoint_url.split("/v1")[0] if "/v1" in endpoint_url else endpoint_url.rsplit("/", 1)[0]
         try:
-            r = httpx.get(f"{base}/slots", timeout=REQUEST_TIMEOUT)
+            r = httpx.get(f"{base}/slots", timeout=REQUEST_TIMEOUT, **local_kwargs)
             if r.is_success:
                 slots = r.json()
                 if isinstance(slots, list) and slots:
@@ -440,7 +494,7 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
         # /props endpoint still reports the active serving context, and is the
         # authoritative value for single-slot servers.
         try:
-            r = httpx.get(f"{base}/props", timeout=REQUEST_TIMEOUT)
+            r = httpx.get(f"{base}/props", timeout=REQUEST_TIMEOUT, **local_kwargs)
             if r.is_success:
                 props = r.json()
                 generation = props.get("default_generation_settings") if isinstance(props, dict) else None
@@ -466,7 +520,7 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
 
     models_url = build_models_url(endpoint_url)
     try:
-        r = httpx.get(models_url, timeout=REQUEST_TIMEOUT)
+        r = httpx.get(models_url, timeout=REQUEST_TIMEOUT, **local_kwargs)
         if r.is_success:
             data = r.json()
             models_list = data.get("data") or []
@@ -474,7 +528,9 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
             for m in models_list:
                 mid = m.get("id", "")
                 if mid == model or mid.split("/")[-1] == model.split("/")[-1]:
-                    api_ctx = _model_ctx_from_entry(m)
+                    if is_local_endpoint(endpoint_url):
+                        api_ctx = _llamacpp_serving_ctx(m)
+                    api_ctx = api_ctx or _model_ctx_from_entry(m)
                     break
     except Exception as e:
         logger.debug(f"Failed to query context length for {model}: {e}")

@@ -3262,7 +3262,22 @@ def setup_chat_routes(
             clean_v3_route=_clean_v3_route_requested,
             full_schema_route=(_effective_tool_schema_mode == "full"),
         )
+        # The Web search toggle is explicit user consent for web tools. The
+        # lexical classifiers only know English, so without this a Dutch or
+        # Swedish question had web_search denied despite the toggle (#7309).
+        # Only a request no classifier recognized gets this: a recognized
+        # email or calendar turn keeps its own narrower contract, and so do
+        # the first-party models on the clean-v3 route.
         _turn_history = getattr(sess, "history", []) or []
+        _web_toggle_granted = (
+            web_search_enabled_for_turn(allow_web_search, use_web)
+            and not _explicitly_denies_web_lookup(message)
+            and not _clean_v3_route_requested
+            and requested_capabilities(
+                message, _turn_history,
+                active_document=bool(active_doc), workspace=bool(workspace),
+            ) <= {"unknown"}
+        )
         from src.turn_contract import corrected_browser_target
         _corrected_browser_target = corrected_browser_target(message, _turn_history)
         _turn_capabilities = requested_capabilities(
@@ -3287,7 +3302,7 @@ def setup_chat_routes(
             # otherwise produce an empty contract despite the browser router
             # having classified them correctly.
             _turn_capabilities = _turn_capabilities | {"search_browser"}
-        if _use_turn_contract and _external_discovery_intent:
+        if _use_turn_contract and (_external_discovery_intent or _web_toggle_granted):
             _turn_capabilities = _turn_capabilities | {"search_browser"}
         if (
             _use_turn_contract
@@ -3567,7 +3582,7 @@ def setup_chat_routes(
             image_attachment=any(str(a.get('mime') or '').startswith('image/')
                                  for a in (ctx.preprocessed.attachment_meta or [])),
             capabilities=({'search_browser'} if (
-                _explicit_browser_intent or _external_discovery_intent
+                _explicit_browser_intent or _external_discovery_intent or _web_toggle_granted
             ) else ()),
         )
         if exact_tool_approval is not None:
