@@ -600,6 +600,11 @@ VARIABLE_NOTES: dict[str, tuple[str, str, str]] = {
         "`host=container` path pairs separated by commas or semicolons, so the agent "
         "can translate a container path back to the host path a user typed.",
     ),
+    "ODYSSEUS_HOST_WORKSPACE_MOUNT": (
+        "Container and workspace mounts", USER,
+        "Container path of the folder shared by `docker/host-workspace.yml`. The "
+        "Projects view clones a repository from GitHub into it.",
+    ),
     "ODYSSEUS_WORKSPACE_HOST_ROOT": (
         "Container and workspace mounts", USER,
         "Single host-side root, paired with the container root below. Simpler than "
