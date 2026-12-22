@@ -213,6 +213,7 @@ async function poll() {
       render(stats);
     } else {
       closePanel();
+      setStale('');
       button.hidden = true;
       railButton.hidden = true;
       next = POLL_MS * 10;
