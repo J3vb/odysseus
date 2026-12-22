@@ -6,6 +6,7 @@
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import markdownModule from './markdown.js';
+import settingsModule from './settings.js?v=20260912writingstyle3';
 
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
@@ -24,11 +25,25 @@ const STATUS_LABELS = {
 };
 const LOG_LABELS = {
   message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
-  done: 'Done', idle: 'Answered', stopped: 'Stopped', error: 'Error',
+  done: 'Done', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
+const PULLS = {
+  testing: { dot: 'running', now: 'Tests are running on GitHub' },
+  landing: { dot: 'done', now: 'Tests are green. Merges by itself.' },
+  green: { dot: 'done', now: 'Tests are green. Ready to merge.', why: 'tests are green, ready to merge' },
+  held: { dot: 'done', now: 'Look at this before it merges', why: 'look before it merges' },
+  failed: { dot: 'error', now: 'The tests stay red', why: 'its tests stay red', retry: 'Let the thread try again' },
+  conflict: { dot: 'error', now: 'In conflict with newer code', why: 'it conflicts with newer code', retry: 'Let the thread solve it' },
+  blocked: { dot: 'error', now: 'Could not be sent to GitHub', why: 'its work could not be sent to GitHub', retry: 'Send it again' },
+  red: { dot: 'running', now: 'The thread is repairing the tests' },
+  closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', why: 'its pull request was closed', retry: 'Open a new pull request' },
+  merged: { dot: 'merged', now: 'Merged' },
+};
+const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
-  ['Ready to merge', chat => isReady(chat)],
+  ['Needs you', chat => isReady(chat)],
+  ['On GitHub', chat => isOnGithub(chat)],
   ['Working', chat => isBusy(chat)],
   ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
   ['Done', chat => isDone(chat)],
@@ -129,8 +144,10 @@ const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
-const isReady = chat => chat.status === 'done' && chat.has_changes;
-const isDone = chat => !isReady(chat) && (chat.status === 'done' || chat.status === 'idle');
+const isOnGithub = chat => !isBusy(chat) && ['testing', 'landing'].includes(chat.pull?.state);
+const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
+const isDone = chat => !isReady(chat) && !isOnGithub(chat) && (chat.status === 'done' || chat.status === 'idle');
+const needsPull = chat => Boolean(_project.github_repo) && !chat.pull && chat.has_changes && !isBusy(chat);
 
 function stored(key, fallback) {
   try {
@@ -168,8 +185,9 @@ const isCleared = chat => isDone(chat) && _read.cleared[chat.id] === chat.update
 
 function needsUser(chat) {
   if (!chat || isBusy(chat)) return '';
-  if (isReady(chat)) return 'ready to merge';
-  if (isSeen(chat) || chat.status === 'merged') return '';
+  if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
+  if (isSeen(chat) || isOnGithub(chat) || chat.status === 'merged') return '';
+  if (chat.pull?.state === 'closed') return PULLS.closed.why;
   if (chat.status === 'error') return 'it stopped with an error';
   return chat.status === 'stopped' ? 'it has stopped' : 'read its answer';
 }
@@ -192,7 +210,15 @@ function statusDot(status) {
 }
 
 // Blue is only for work that can be merged.
-const dotKind = chat => (isDone(chat) ? 'stopped' : chat.status);
+function dotKind(chat) {
+  if (chat.pull && (isReady(chat) || isOnGithub(chat))) return PULLS[chat.pull.state].dot;
+  return isDone(chat) ? 'stopped' : chat.status;
+}
+
+function stateText(chat) {
+  if (chat.pull && !isBusy(chat) && chat.status !== 'error') return PULLS[chat.pull.state].now;
+  return isReady(chat) && !needsPull(chat) ? 'ready to merge' : STATUS_LABELS[chat.status];
+}
 
 function markdown(text) {
   const holder = document.createElement('template');
@@ -413,6 +439,9 @@ function needsLine(chat, why) {
 function messageNode(message, calls, chatId) {
   if (message.role === 'tool') return toolRow(message, calls, chatId);
   if (!message.content) return null;
+  if (message.meta.from === 'github') {
+    return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
+  }
   return h('div', { class: `projects-message is-${message.role}` },
     message.role === 'user' ? h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
@@ -454,7 +483,7 @@ async function openProject(id) {
 async function refresh() {
   if (!_view || !_project) return;
   const id = _project.id;
-  const seen = () => JSON.stringify([_chats.map(chat => [chat.id, chat.status, chat.has_changes]), _files.map(file => file.id)]);
+  const seen = () => JSON.stringify([_chats.map(chat => [chat.id, chat.status, chat.has_changes, chat.pull?.state]), _files.map(file => file.id)]);
   const before = seen();
   const data = await api(`/projects/${id}`);
   if (_project?.id !== id) return;
@@ -537,6 +566,9 @@ function renderModelLine() {
   const model = _project?.main_model;
   line.replaceChildren(statusDot(model ? 'merged' : 'idle'),
     h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
+  const note = part('note');
+  note.hidden = !_project?.github_note;
+  note.textContent = _project?.github_note ? `GitHub: ${_project.github_note}` : '';
 }
 
 function toggleGroup(name) {
@@ -620,10 +652,11 @@ function threadRow(id) {
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
       now.textContent = isBusy(chat)
         ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
-        : chat.summary || chat.error || STATUS_LABELS[chat.status];
+        : (!isDone(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
+          || chat.summary || chat.error || STATUS_LABELS[chat.status];
       now.classList.toggle('is-error', chat.status === 'error');
       model.textContent = `Local, ${chat.model || _project.thread_model || 'no model'}`;
-      const count = changeText(chat);
+      const count = [chat.pull?.number && `#${chat.pull.number}`, changeText(chat)].filter(Boolean).join(', ');
       if (changes.dataset.count !== count) {
         changes.dataset.count = count;
         changes.replaceChildren(...(count ? [icon('merge', 13), count] : []));
@@ -672,7 +705,7 @@ function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
-  const state = JSON.stringify([chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, _threadPane.view]);
+  const state = JSON.stringify([chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.pull, _threadPane.view]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
   const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
@@ -684,7 +717,10 @@ function renderThreadHead() {
     }),
   });
   const onChanges = _threadPane.view === 'changes';
-  head.replaceChildren(
+  const canMerge = chat.has_changes && !isBusy(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
+  const retry = !isBusy(chat) && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
+  const canClose = !isBusy(chat) && chat.pull?.number && !['closed', 'merged'].includes(chat.pull.state);
+  head.replaceChildren(...[
     h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
       h('h2', {}, chat.title),
       h('span', { class: 'projects-actions' },
@@ -692,10 +728,48 @@ function renderThreadHead() {
           _threadPane.view = onChanges ? 'chat' : 'changes';
           renderAll();
         }),
-        chat.has_changes && !isBusy(chat) && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
+        canMerge && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
     h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
-      h('span', {}, chat.status === 'done' && chat.has_changes ? 'ready to merge' : STATUS_LABELS[chat.status]),
-      chat.has_changes && h('span', {}, changeText(chat)), select));
+      h('span', {}, stateText(chat)),
+      chat.pull?.number && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
+      chat.pull?.number && h('span', {}, `into ${_project.base_branch}`),
+      chat.has_changes && h('span', {}, changeText(chat)), select),
+    pullPanel(chat),
+    (retry || canClose) && h('div', { class: 'projects-pull-actions' },
+      retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge ? '' : 'is-main' }),
+      canClose && button('Close the pull request', () => closePull(chat))),
+  ].filter(Boolean));
+}
+
+function pullPanel(chat) {
+  const { pull } = chat;
+  if (!pull || pull.state === 'merged') return null;
+  const note = pull.note && pull.note !== 'Tests are green' && h('div', { class: 'projects-pull-note' }, pull.note);
+  const order = check => (check.counts ? { red: 0, wait: 1 }[check.state] ?? 2 : 3);
+  const checks = [...pull.checks].sort((a, b) => order(a) - order(b));
+  const counted = checks.filter(check => check.counts);
+  const list = checks.length > 0 && h('details', {
+    class: 'projects-checks', open: _threadPane.checksOpen ?? ['testing', 'failed'].includes(pull.state),
+  }, h('summary', { onclick: event => { _threadPane.checksOpen = !event.currentTarget.parentElement.open; } }, `Tests on GitHub, ${counted.filter(check => ['ok', 'skip'].includes(check.state)).length} of ${counted.length} green`),
+  h('ul', {}, checks.map(check => {
+    const [mark, kind] = CHECK_MARKS[check.state];
+    return h('li', { class: check.counts ? kind : '' },
+      h('span', { class: 'projects-check-mark', 'aria-hidden': 'true' }, mark), h('span', {}, check.name),
+      h('span', { class: 'projects-muted' }, check.counts ? { red: check.note ? `${check.note} failed` : 'failed', wait: 'running', skip: 'skipped' }[check.state] : 'does not count'));
+  })));
+  const failure = pull.state === 'failed' && pull.failure && h('pre', { class: 'projects-diff projects-failure', tabIndex: 0 }, pull.failure);
+  return h('div', { class: 'projects-pull' }, note, list, failure);
+}
+
+async function pullAction(chat, action) {
+  await attempt(() => api(`/chats/${chat.id}/pull-request`, 'POST', { action }));
+  await attempt(refresh);
+}
+
+async function closePull(chat) {
+  const yes = await uiModule.styledConfirm(`Close pull request #${chat.pull.number}? The work of this thread is kept.`,
+    { title: 'Close pull request', confirmText: 'Close' });
+  if (yes) await pullAction(chat, 'close');
 }
 
 function diffNode(diff) {
@@ -737,11 +811,12 @@ async function mergeThread(id) {
   if (!commit) return;
   const chat = chatById(id);
   const yes = await uiModule.styledConfirm(
-    `Merge "${chat.title}" (${changeText(chat)}) into ${_project.base_branch}?`, { title: 'Merge thread', confirmText: 'Merge' });
+    `Merge "${chat.title}" (${changeText(chat)}) into ${_project.base_branch}${chat.pull ? ' on GitHub' : ''}?`, { title: 'Merge thread', confirmText: 'Merge' });
   if (!yes) return;
   try {
-    await api(`/chats/${id}/merge`, 'POST', { head_commit: commit });
-    uiModule.showToast(`Merged into ${_project.base_branch}`);
+    const done = await api(`/chats/${id}/merge`, 'POST', { head_commit: commit });
+    uiModule.showToast(done.commit ? `Merged into ${_project.base_branch}`
+      : `The tests run once more with the newest ${_project.base_branch}. Then it merges by itself.`);
     if (_threadPane?.chatId === id) _threadPane.view = 'chat';
   } finally {
     await refresh();
@@ -855,15 +930,17 @@ const field = (label, input) => h('label', { class: 'projects-field' }, h('span'
 const textInput = (value, options = {}) => h('input', { type: 'text', class: 'projects-field-input', value, ...options });
 const textArea = (value, rows, options = {}) => h('textarea', { class: 'projects-field-input', rows, value, ...options });
 
-function form(body, title, fields, buttonText, onsubmit) {
+function form(body, title, fields, buttonText, onsubmit, busyText = () => buttonText) {
   const submit = h('button', { type: 'submit', class: 'projects-btn is-main' }, buttonText);
   body.replaceChildren(h('form', {
     class: 'projects-form',
     onsubmit: async event => {
       event.preventDefault();
       submit.disabled = true;
+      submit.textContent = busyText();
       await attempt(onsubmit);
       submit.disabled = false;
+      submit.textContent = buttonText;
     },
   }, h('h2', {}, title), fields, h('div', {}, submit)));
 }
@@ -874,16 +951,51 @@ function noModels() {
 
 function renderNewProject(body) {
   const name = textInput('', { required: true, maxLength: 80 });
-  const repo = textInput('', { placeholder: 'Empty: Odysseus makes a new folder', spellcheck: false });
+  const isLink = () => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(repo.value.trim());
+  const branch = h('select', { class: 'projects-field-input' });
+  const target = h('div', { class: 'projects-muted', 'aria-live': 'polite' });
+  const cloning = h('div', { class: 'projects-clone', hidden: true }, field('Branch', branch), target);
+  let waiting = null;
+  let asked = '';
+  const look = async () => {
+    const link = repo.value.trim();
+    cloning.hidden = !isLink();
+    if (link === asked) return;
+    asked = link;
+    branch.replaceChildren();
+    branch.disabled = true;
+    if (!isLink()) return;
+    target.className = 'projects-muted';
+    target.textContent = 'Looking at GitHub';
+    try {
+      const found = await api(`/github/branches?repo=${encodeURIComponent(link)}`);
+      if (link !== asked) return;
+      branch.replaceChildren(...found.branches.map(item => h('option', { value: item, selected: item === found.default }, item)));
+      branch.disabled = false;
+      target.textContent = `Odysseus clones ${found.repo} into ${found.folder}`;
+    } catch (error) {
+      if (link !== asked) return;
+      asked = '';
+      target.className = 'is-error';
+      target.textContent = error.message;
+    }
+  };
+  const repo = textInput('', {
+    placeholder: 'Empty: Odysseus makes a new folder', spellcheck: false, onchange: look,
+    oninput: () => {
+      clearTimeout(waiting);
+      waiting = setTimeout(look, 600);
+    },
+  });
   const model = modelSelect('', '', 'Choose later');
   if (_models.length === 1) model.selectedIndex = 1;
-  form(body, 'New project', [noModels(), field('Name', name), field('Code folder (git repository)', repo), field('Local model', model)],
+  form(body, 'New project', [noModels(), field('Name', name), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
     'Create project', async () => {
       const [endpoint_id, modelName] = readModel(model);
-      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, endpoint_id, model: modelName });
+      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, branch: isLink() ? branch.value : '', endpoint_id, model: modelName });
       await loadProjects();
       await openProject(project.id);
-    });
+    }, () => (isLink() ? 'Cloning…' : 'Create project'));
   name.focus();
 }
 
@@ -922,6 +1034,146 @@ function renderSettings(body) {
     renderModelLine();
     await loadProjects();
   });
+  const section = h('section', { class: 'projects-form projects-github' });
+  body.append(section);
+  renderGithub(section);
+}
+
+function toggle(label, checked, onchange) {
+  return h('input', { type: 'checkbox', role: 'switch', class: 'projects-switch', checked, 'aria-label': label, onchange });
+}
+
+async function changeGithub(section, path, method, body, done = '') {
+  const id = _project.id;
+  const project = await attempt(() => api(`/projects/${id}${path}`, method, body));
+  if (_project?.id !== id) return;
+  if (project) {
+    _project = project;
+    if (done) uiModule.showToast(done);
+  }
+  renderModelLine();
+  if (section.isConnected) renderGithub(section);
+}
+
+function renderGithub(section) {
+  section.replaceChildren(h('h2', {}, 'GitHub'));
+  if (!_project.github_repo) {
+    attempt(() => renderGithubChoice(section));
+    return;
+  }
+  const names = _project.known_checks;
+  const flip = (name, counts) => changeGithub(section, '/merging', 'PATCH', {
+    ignored_checks: counts ? _project.ignored_checks.filter(item => item !== name) : [..._project.ignored_checks, name],
+  });
+  section.append(...[
+    h('div', {}, h('a', { href: `https://github.com/${_project.github_repo}`, target: '_blank', rel: 'noopener noreferrer' }, _project.github_repo),
+      h('div', { class: 'projects-muted' }, `Pull requests go into ${_project.base_branch}`)),
+    _project.github_public && h('div', { class: 'projects-field' },
+      'This repository is public. Everyone can see what a thread sends to GitHub.'),
+    h('label', { class: 'projects-choice' },
+      h('span', {}, h('strong', {}, 'Auto merge'),
+        h('span', { class: 'projects-field' }, 'A pull request merges by itself when its tests are green. Off: you press Merge.')),
+      toggle('Auto merge', _project.auto_merge, event => changeGithub(section, '/merging', 'PATCH', { auto_merge: event.target.checked }))),
+    h('fieldset', { class: 'projects-needed' }, h('legend', {}, 'Tests that must be green'),
+      names.length ? names.map(({ name, was_red }) => {
+        const counts = !_project.ignored_checks.includes(name);
+        return h('label', {}, h('input', { type: 'checkbox', checked: counts, onchange: event => flip(name, event.target.checked) }),
+          h('span', {}, name), was_red && h('span', { class: 'projects-muted' }, 'was already red before'));
+      }) : h('div', { class: 'projects-muted' }, 'The list fills itself after the first pull request.')),
+    h('div', {}, button('Disconnect', async () => {
+      const yes = await uiModule.styledConfirm('Stop using GitHub for this project? Open pull requests stay open on GitHub.',
+        { title: 'Disconnect GitHub', confirmText: 'Disconnect' });
+      if (yes) changeGithub(section, '/github', 'DELETE', undefined, 'GitHub is disconnected from this project');
+    })),
+  ].filter(Boolean));
+}
+
+async function renderGithubChoice(section) {
+  const intro = h('div', { class: 'projects-field' }, 'Finished threads open a pull request, and the tests run on GitHub.');
+  section.append(intro);
+  const { login } = await api('/github');
+  if (!section.contains(intro)) return;
+  if (!login) {
+    section.append(h('div', {}, button('Sign in with GitHub in the settings', () => settingsModule.open('integrations'))));
+    return;
+  }
+  const names = h('datalist', { id: 'projects-repositories' });
+  const repo = textInput('', { placeholder: 'owner/repository', spellcheck: false, list: 'projects-repositories', required: true });
+  const connect = h('button', { type: 'submit', class: 'projects-btn' }, 'Connect');
+  section.append(h('form', {
+    class: 'projects-form',
+    onsubmit: event => {
+      event.preventDefault();
+      connect.disabled = true;
+      changeGithub(section, '/github', 'POST', { repo: repo.value }, 'GitHub is connected');
+    },
+  }, field('GitHub repository', repo), names, h('div', {}, connect)));
+  const { repositories } = await api('/github/repositories').catch(() => ({ repositories: [] }));
+  names.replaceChildren(...repositories.map(value => h('option', { value })));
+}
+
+// ── Signing in with GitHub, a card in the settings of Odysseus ──
+
+function initGithubCard() {
+  const card = document.getElementById('projects-github-card');
+  if (!card) return;
+  const box = card.querySelector('[data-part="github"]');
+  let timer = null;
+  let visible = false;
+  let last = '';
+  const act = async (method, path) => {
+    for (const node of box.querySelectorAll('button')) node.disabled = true;
+    const state = await attempt(() => api(path, method));
+    last = '';
+    if (state) paint(state);
+    else load();
+  };
+  const add = (label, onclick) => h('button', { type: 'button', class: 'admin-btn-add', onclick }, label);
+  const paint = state => {
+    clearTimeout(timer);
+    if (visible && state.code) timer = setTimeout(load, 3000);
+    const now = JSON.stringify(state);
+    if (now === last) return;
+    last = now;
+    card.hidden = false;
+    if (state.login) {
+      box.replaceChildren(h('div', { class: 'projects-github-row' }, h('span', {}, 'Signed in as ', h('strong', {}, state.login)),
+        add('Sign out', async () => {
+          if (await uiModule.styledConfirm('Sign out from GitHub? Threads cannot open pull requests until you sign in again.',
+            { title: 'Sign out', confirmText: 'Sign out' })) act('DELETE', '/github');
+        })),
+      h('div', { class: 'admin-toggle-sub' }, 'Odysseus can reach all your repositories. You can also take this back on GitHub, under ',
+        h('a', { href: 'https://github.com/settings/applications', target: '_blank', rel: 'noopener noreferrer' }, 'Applications'), '.'));
+    } else if (state.code) {
+      const code = h('code', { class: 'projects-github-code' }, state.code);
+      box.replaceChildren(
+        h('div', { class: 'projects-github-row' }, h('span', {}, '1. Copy this code'), code,
+          add('Copy', () => navigator.clipboard?.writeText(state.code)
+            .then(() => uiModule.showToast('Code copied'), () => window.getSelection().selectAllChildren(code)))),
+        h('div', { class: 'projects-github-row' }, h('span', {}, '2. Enter it on ',
+          h('a', { href: state.page, target: '_blank', rel: 'noopener noreferrer' }, 'github.com/login/device'))),
+        h('div', { class: 'projects-github-row' }, h('span', { class: 'admin-toggle-sub', role: 'status' }, 'Waiting for GitHub. The code works for 15 minutes.'),
+          add('Cancel', () => act('DELETE', '/github'))));
+    } else {
+      box.replaceChildren(...[
+        state.error && h('div', { class: 'projects-github-error', role: 'alert' }, state.error),
+        h('div', { class: 'projects-github-row' }, state.available
+          ? h('span', {}, 'You get a code to enter on GitHub. Odysseus can then reach all your repositories, also private ones.')
+          : h('span', {}, 'The program gh is not installed for Odysseus, so signing in does not work yet.'),
+        state.available && add('Sign in with GitHub', () => act('POST', '/github/login'))),
+      ].filter(Boolean));
+    }
+  };
+  // Someone who may not use projects does not see the card.
+  const load = () => api('/github').then(paint, () => {
+    clearTimeout(timer);
+    if (visible && last) timer = setTimeout(load, 5000);
+  });
+  new IntersectionObserver(entries => {
+    visible = entries[entries.length - 1].isIntersecting;
+    if (visible) load();
+    else clearTimeout(timer);
+  }).observe(card.parentElement);
 }
 
 // ── The list in the sidebar ──
@@ -940,7 +1192,7 @@ function navRow(project) {
       openProjects(project.id);
     },
   }, h('span', { class: 'grow' }, project.name),
-  count('running', project.working, 'working'), count('done', project.ready, 'ready to merge'));
+  count('running', project.working, 'working'), count('done', project.ready, 'waiting for you'));
 }
 
 function renderNav() {
@@ -1057,6 +1309,7 @@ function buildView() {
         h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
         button('New thread', () => show('new-thread'), { symbol: 'plus', 'data-part': 'new-thread' }),
         iconButton('Close projects', 'close', closeProjects)),
+      h('div', { class: 'projects-note is-error', role: 'status', 'data-part': 'note', hidden: true }),
       h('div', { class: 'projects-body', 'data-part': 'body' })));
 }
 
@@ -1105,6 +1358,7 @@ export function initProjects() {
     document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
   }
   initNav();
+  initGithubCard();
 }
 
 export default { initProjects, openProjects, closeProjects };

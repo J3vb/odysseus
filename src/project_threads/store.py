@@ -83,7 +83,36 @@ CREATE TABLE IF NOT EXISTS shown_files (
     created_at REAL NOT NULL,
     UNIQUE (chat_id, name)
 );
+CREATE TABLE IF NOT EXISTS github_logins (
+    owner TEXT PRIMARY KEY,
+    login TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 """
+
+# Columns that came later. A database from before gets them when it is opened.
+_ADDED_COLUMNS = (
+    ("projects", "github_repo", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "github_public", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "github_note", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "pr_head", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "pr_since", "REAL NOT NULL DEFAULT 0"),
+    ("chats", "pr_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "pr_failure", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "pr_tries", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+# States of a pull request in which Odysseus keeps looking at GitHub.
+WATCHED = ("testing", "green", "landing", "held", "failed", "conflict")
 
 _LOG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -102,10 +131,12 @@ CREATE INDEX IF NOT EXISTS events_time ON events(created_at);
 _PROJECT_FIELDS = frozenset({
     "name", "main_endpoint_id", "main_model", "thread_endpoint_id",
     "thread_model", "instructions", "overview",
+    *(column for table, column, _ in _ADDED_COLUMNS if table == "projects"),
 })
 _CHAT_FIELDS = frozenset({
     "title", "status", "error", "endpoint_id", "model", "branch",
     "base_commit", "head_commit", "merged_commit", "summary", "change_count",
+    *(column for table, column, _ in _ADDED_COLUMNS if table == "chats"),
 })
 
 _SECRET_PATTERNS = (
@@ -120,6 +151,12 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?i)((?:password|passwd|wachtwoord|secret|api[_-]?key|access[_-]?key|token)[\w-]{0,64}"
     r"[\"']?\s*[:=]\s*[\"']?|bearer\s+)([^\s\"',;]{6,})"
 )
+
+
+def find_secret(text: str, known: Iterable[str] = ()) -> bool:
+    """Only the sure cases. Code is full of names like token = value."""
+    return any(len(value) >= 6 and value in text for value in known) or \
+        any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
 def redact(text: str, known: Iterable[str] = ()) -> str:
@@ -152,6 +189,9 @@ class Store:
         self.known_secrets: tuple[str, ...] = ()
         with self._db() as db:
             db.executescript(_SCHEMA)
+            for table, column, kind in _ADDED_COLUMNS:
+                if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         with self._log_db() as db:
             if not db.execute("PRAGMA page_count").fetchone()[0]:
                 db.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -203,7 +243,8 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit), 0) AS ready "
+                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
@@ -216,7 +257,7 @@ class Store:
             return None
         return dict(row)
 
-    def update_project(self, project_id: str, **fields: str) -> None:
+    def update_project(self, project_id: str, **fields: Any) -> None:
         self._update("projects", _PROJECT_FIELDS, project_id, fields)
 
     # Chats
@@ -246,7 +287,7 @@ class Store:
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
 
-    def update_chat(self, chat_id: str, **fields: str) -> None:
+    def update_chat(self, chat_id: str, **fields: Any) -> None:
         self._update("chats", _CHAT_FIELDS, chat_id, fields)
 
     def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict) -> None:
@@ -267,6 +308,41 @@ class Store:
             db.execute(
                 "UPDATE chats SET status = 'stopped', error = ? WHERE status IN ('queued', 'running')",
                 ("Odysseus restarted. Send a message to continue.",))
+        return [dict(row) for row in rows]
+
+    # GitHub
+
+    def save_github_login(self, owner: str, login: str, secret: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO github_logins (owner, login, secret, created_at) VALUES (?,?,?,?)",
+                       (owner, login, secret, time.time()))
+
+    def github_login(self, owner: str) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM github_logins WHERE owner = ?", (owner,)).fetchone()
+        return dict(row) if row else None
+
+    def forget_github_login(self, owner: str) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM github_logins WHERE owner = ?", (owner,))
+
+    def github_secrets(self) -> list[str]:
+        with self._db() as db:
+            return [row["secret"] for row in db.execute("SELECT secret FROM github_logins")]
+
+    def forget_pulls(self, project_id: str) -> None:
+        """The numbers mean nothing in another repository."""
+        with self._db() as db:
+            db.execute("UPDATE chats SET pr_number = 0, pr_state = '', pr_note = '', pr_head = '', pr_checks = '[]', "
+                       "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ?", (project_id,))
+
+    def watched_pulls(self) -> list[dict]:
+        """Threads with a pull request to look at, oldest first."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.github_repo != '' "
+                f"AND c.pr_number > 0 AND c.pr_state IN ({', '.join('?' * len(WATCHED))}) ORDER BY c.pr_number",
+                WATCHED).fetchall()
         return [dict(row) for row in rows]
 
     # Messages
