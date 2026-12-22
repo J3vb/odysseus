@@ -110,29 +110,6 @@ function build(sidebar) {
       <div class="laptop-meter-note"></div>
     </div>`).join('')}`;
 
-  refs = { rows: {}, details: {}, heading: panel.querySelector('h2') };
-  for (const [key] of ROWS) {
-    const row = button.querySelector(`[data-key="${key}"]`);
-    const stack = railButton.querySelector(`[data-key="${key}"]`);
-    refs.rows[key] = {
-      rowValue: row.querySelector('[data-value]'),
-      stackValue: stack.querySelector('[data-value]'),
-      rowWarning: row.querySelector('.laptop-meter-warning'),
-      stackWarning: stack.querySelector('.laptop-meter-warning'),
-      polyline: row.querySelector('polyline'),
-      polygon: row.querySelector('polygon'),
-    };
-  }
-  for (const [key] of DETAILS) {
-    const detail = panel.querySelector(`[data-key="${key}"]`);
-    refs.details[key] = {
-      detail,
-      value: detail.querySelector('[data-value]'),
-      track: detail.querySelector('.laptop-meter-track > div'),
-      note: detail.querySelector('.laptop-meter-note'),
-    };
-  }
-
   sidebar.insertBefore(button, document.getElementById('sidebar-user-bar'));
   const railSettings = document.getElementById('rail-settings');
   railSettings?.parentElement.insertBefore(railButton, railSettings);
