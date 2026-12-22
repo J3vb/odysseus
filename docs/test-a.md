@@ -1,4 +1,4 @@
-# Uitleg: `scripts/laptop_meter.py`
+# Handleiding: laptop_meter.py — systeemmeting op Windows
 
 ## Wat doet het script?
 
