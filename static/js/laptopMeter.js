@@ -12,6 +12,7 @@ const ROWS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM']];
 const DETAILS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM'], ['gpu_memory', 'GPU memory']];
 
 let button;
+let railButton;
 let panel;
 let releaseEscape = null;
 let timer = null;
@@ -61,24 +62,36 @@ export function describe(stats) {
   };
 }
 
+function meterButton(id) {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.id = id;
+  element.hidden = true;
+  element.setAttribute('aria-expanded', 'false');
+  element.setAttribute('aria-controls', 'laptop-meter-details');
+  element.addEventListener('click', () => (panel.hidden ? openPanel(element) : closePanel()));
+  return element;
+}
+
 function build(sidebar) {
   const stylesheet = document.createElement('link');
   stylesheet.rel = 'stylesheet';
   stylesheet.href = '/static/css/laptop-meter.css';
   document.head.appendChild(stylesheet);
 
-  button = document.createElement('button');
-  button.type = 'button';
-  button.id = 'laptop-meter';
-  button.className = 'laptop-meter';
-  button.hidden = true;
-  button.setAttribute('aria-expanded', 'false');
-  button.setAttribute('aria-controls', 'laptop-meter-details');
+  button = meterButton('laptop-meter');
   button.innerHTML = ROWS.map(([key, name]) => `
     <span class="laptop-meter-row" data-key="${key}">
       <span class="laptop-meter-name">${name}</span>
       <svg class="laptop-meter-line" aria-hidden="true" viewBox="0 0 ${LINE_WIDTH} ${LINE_HEIGHT}" preserveAspectRatio="none"><polygon/><polyline/></svg>
       <span class="laptop-meter-value">${WARNING_ICON}<span data-value></span></span>
+    </span>`).join('');
+
+  railButton = meterButton('laptop-meter-rail');
+  railButton.innerHTML = ROWS.map(([key, name]) => `
+    <span class="laptop-meter-stack" data-key="${key}">
+      <span class="laptop-meter-label">${name}${WARNING_ICON}</span>
+      <span data-value></span>
     </span>`).join('');
 
   panel = document.createElement('div');
@@ -95,18 +108,19 @@ function build(sidebar) {
     </div>`).join('')}`;
 
   sidebar.insertBefore(button, document.getElementById('sidebar-user-bar'));
+  const railSettings = document.getElementById('rail-settings');
+  railSettings?.parentElement.insertBefore(railButton, railSettings);
   document.body.appendChild(panel);
-  button.addEventListener('click', () => (panel.hidden ? openPanel() : closePanel()));
   document.addEventListener('pointerdown', (event) => {
-    if (!panel.hidden && !panel.contains(event.target) && !button.contains(event.target)) closePanel();
+    if (!panel.hidden && ![panel, button, railButton].some((part) => part.contains(event.target))) closePanel();
   });
   window.addEventListener('resize', closePanel);
 }
 
-function openPanel() {
+function openPanel(opener) {
   panel.hidden = false;
-  button.setAttribute('aria-expanded', 'true');
-  const anchor = button.getBoundingClientRect();
+  opener.setAttribute('aria-expanded', 'true');
+  const anchor = opener.getBoundingClientRect();
   const width = panel.offsetWidth;
   let left = anchor.right + 12;
   let bottom = window.innerHeight - anchor.bottom;
@@ -123,7 +137,7 @@ function openPanel() {
 function closePanel() {
   if (panel.hidden) return;
   panel.hidden = true;
-  button.setAttribute('aria-expanded', 'false');
+  for (const element of [button, railButton]) element.setAttribute('aria-expanded', 'false');
   releaseEscape?.();
   releaseEscape = null;
 }
@@ -132,16 +146,19 @@ function render(stats) {
   const parts = describe(stats);
   for (const [key] of ROWS) {
     const row = button.querySelector(`[data-key="${key}"]`);
+    const stack = railButton.querySelector(`[data-key="${key}"]`);
     const part = parts[key];
     const points = linePoints(stats.history[key]);
-    row.querySelector('[data-value]').textContent = part ? `${part.percent}%` : '--';
     row.querySelector('polyline').setAttribute('points', points.join(' '));
     const area = points.length
       ? [`${points[0].split(',')[0]},${LINE_HEIGHT}`, ...points, `${points.at(-1).split(',')[0]},${LINE_HEIGHT}`]
       : [];
     row.querySelector('polygon').setAttribute('points', area.join(' '));
     const memory = key === 'gpu' ? parts.gpu_memory : part;
-    row.querySelector('.laptop-meter-warning').toggleAttribute('hidden', !memory?.full);
+    for (const element of [row, stack]) {
+      element.querySelector('[data-value]').textContent = part ? `${part.percent}%` : '--';
+      element.querySelector('.laptop-meter-warning').toggleAttribute('hidden', !memory?.full);
+    }
   }
   for (const [key] of DETAILS) {
     const detail = panel.querySelector(`[data-key="${key}"]`);
@@ -156,11 +173,15 @@ function render(stats) {
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
   const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
-  button.setAttribute('aria-label', label);
-  button.title = stats.stale ? 'Not updating: Odysseus Companion is not running' : '';
-  button.classList.toggle('stale', stats.stale);
+  const notRunning = 'Not updating: Odysseus Companion is not running';
+  button.title = stats.stale ? notRunning : '';
+  railButton.title = stats.stale ? notRunning : spoken.join('\n');
+  for (const element of [button, railButton]) {
+    element.setAttribute('aria-label', label);
+    element.classList.toggle('stale', stats.stale);
+    element.hidden = false;
+  }
   panel.querySelector('h2').textContent = stats.stale ? 'Laptop (not updating)' : 'Laptop';
-  button.hidden = false;
 }
 
 async function poll() {
@@ -175,10 +196,11 @@ async function poll() {
     } else {
       closePanel();
       button.hidden = true;
+      railButton.hidden = true;
       next = POLL_MS * 10;
     }
   } catch {
-    button.classList.add('stale');
+    for (const element of [button, railButton]) element.classList.add('stale');
   }
   schedule(next);
 }
