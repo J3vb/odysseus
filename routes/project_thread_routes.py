@@ -18,13 +18,13 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import commands, home, library, memory, models, schedules
+from src.project_threads import code_folders, commands, home, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import ARCHIVED, JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
-from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, is_resolved, redact
+from src.project_threads.store import ASKING, CODE_FIELDS, OPEN_STATUSES, WAITING, Store, is_resolved, redact
 from src.project_threads.tools import ToolError
 from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
@@ -59,6 +59,11 @@ class ProjectUpdate(BaseModel):
 
 class ProjectOrder(BaseModel):
     ids: list[str] = Field(max_length=1000)
+
+
+class FolderAdd(BaseModel):
+    repo_path: str = Field(min_length=1, max_length=1000)
+    branch: str = Field(default="", max_length=200)
 
 
 class RepoLink(BaseModel):
@@ -144,6 +149,7 @@ class ThreadCreate(BaseModel):
     task: str = Field(min_length=1, max_length=_MAX_TEXT)
     endpoint_id: str = Field(default="", max_length=100)
     model: str = Field(default="", max_length=300)
+    folder: str = Field(default="", max_length=64)
     pictures: Pictures
 
 
@@ -246,10 +252,17 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def chat_for(request: Request, chat_id: str) -> tuple[dict, dict]:
         owner = user(request)
         chat = service().store.get_chat(chat_id)
-        project = service().store.get_project(chat["project_id"], owner) if chat else None
-        if project is None:
+        project = service().store.code_of(chat) if chat else None
+        if project is None or project["owner"] != owner:
             raise HTTPException(404, "Chat not found")
         return check_archive(request, project), chat
+
+    def code_for(request: Request, project_id: str, folder: str) -> dict:
+        """The project with the code folder that this is about."""
+        code = service().store.in_folder(project_for(request, project_id), folder)
+        if code is None:
+            raise HTTPException(404, "This code folder is not in the project")
+        return code
 
     def check_model(owner: str, endpoint_id: str, model: str) -> None:
         if endpoint_id or model:
@@ -257,17 +270,23 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             if (endpoint_id, model) not in known:
                 raise HTTPException(400, "This model is not available on a local model server")
 
+    def show_code(name: str, code: dict) -> dict:
+        return {"id": code["folder"], "name": name, "removed": bool(code["removed_at"]), "repo_path": shown_folder(code["repo_path"]),
+                **{key: code[key] for key in ("base_branch", "github_repo", "github_note", "github_problem")},
+                "auto_merge": bool(code["auto_merge"]), "github_public": bool(code["github_public"]),
+                "known_checks": json.loads(code["known_checks"]), "ignored_checks": json.loads(code["ignored_checks"])}
+
     def show_project(project: dict) -> dict:
         always, never = commands.rules_of(project)
+        folders = code_folders.named(service().store.code_folders(project, also_removed=True))
+        shown = [show_code(name, code) for name, code in folders.items()]
         return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections", "messages_"))},
+                **{key: shown[0][key] for key in CODE_FIELDS}, "folders": shown,
                 "commands": {"on": bool(project["commands_on"]), "mode": commands.mode_of(project),
                              "always": always, "never": never, "home": bool(project["commands_home"]),
                              "addresses": service().store.home_addresses(),
                              "keys": list(service().store.project_keys(project["id"]))},
-                "repo_path": shown_folder(project["repo_path"]),
-                "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
-                "known_checks": json.loads(project["known_checks"]),
-                "ignored_checks": json.loads(project["ignored_checks"]), "skills": memory.chosen_skills(project)}
+                "skills": memory.chosen_skills(project)}
 
     def shown_folder(folder: str) -> str:
         """The name of a folder on the computer itself. In Docker it has another name for Odysseus."""
@@ -278,7 +297,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         return folder
 
     def show_pull(chat: dict) -> Optional[dict]:
-        project = service().store.get_project(chat["project_id"])
+        project = service().store.code_of(chat)
         if not project["github_repo"] or not chat["pr_state"]:
             return None
         number = chat["pr_number"]
@@ -289,7 +308,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     def show_chat(chat: dict) -> dict:
         shown = {key: chat[key] for key in (
-            "id", "kind", "title", "error", "endpoint_id", "model", "thinking", "branch", "summary", "change_count",
+            "id", "kind", "title", "error", "endpoint_id", "model", "thinking", "folder", "branch", "summary", "change_count",
             "created_at", "updated_at")}
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
@@ -438,8 +457,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                            "Make a new project with the link of the repository.")
 
     @router.get("/projects/{project_id}/github")
-    async def repositories_of_project(request: Request, project_id: str):
-        project = project_for(request, project_id)
+    async def repositories_of_project(request: Request, project_id: str, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             return {"repositories": await repos_of(project["repo_path"], project["base_branch"]),
                     "no_code": await service().has_no_code(project)}
@@ -447,52 +466,50 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, redact(str(exc))) from exc
 
     @router.post("/projects/{project_id}/github")
-    async def link_repository(request: Request, project_id: str, body: RepoLink):
-        project = project_for(request, project_id)
+    async def link_repository(request: Request, project_id: str, body: RepoLink, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             repo = clean_repo(body.repo)
             if await service().has_no_code(project):
-                repo, folder, branch = await get_from_github(project["owner"], repo, body.branch)
+                repo, path, branch = await get_from_github(project["owner"], repo, body.branch)
                 await service().pulls.link({**project, "base_branch": branch}, repo)
-                service().store.move_project(project_id, folder, branch)
+                service().store.move_project(project_id, path, branch)
             else:
                 await same_code(project, repo)
                 await service().pulls.link(project, repo)
         except (GitError, GithubError) as exc:
             raise HTTPException(400, redact(str(exc))) from exc
-        updated = service().store.get_project(project_id)
-        if project["github_repo"] and updated["github_repo"] != project["github_repo"]:
-            service().store.forget_pulls(project_id)
-        return show_project(updated)
+        if project["github_repo"] and service().store.fresh(project)["github_repo"] != project["github_repo"]:
+            service().store.forget_pulls(project_id, folder)
+        return show_project(service().store.get_project(project_id))
 
     @router.delete("/projects/{project_id}/github")
-    async def unlink_repository(request: Request, project_id: str):
-        project_for(request, project_id)
-        store = service().store
-        store.forget_pulls(project_id)
-        store.update_project(project_id, github_repo="", github_note="", github_problem="", auto_merge=0,
-                             known_checks="[]", ignored_checks="[]")
+    async def unlink_repository(request: Request, project_id: str, folder: str = ""):
+        project, store = code_for(request, project_id, folder), service().store
+        store.forget_pulls(project_id, folder)
+        store.update_code(project, github_repo="", github_note="", github_problem="", auto_merge=0,
+                          known_checks="[]", ignored_checks="[]")
         return show_project(store.get_project(project_id))
 
     @router.get("/projects/{project_id}/own-work")
-    async def own_work(request: Request, project_id: str):
-        project = project_for(request, project_id)
+    async def own_work(request: Request, project_id: str, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             return await service().pulls.own_work(project)
         except (GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
 
     @router.post("/projects/{project_id}/own-work")
-    async def solve_own_work(request: Request, project_id: str, body: OwnWork):
-        project = project_for(request, project_id)
+    async def solve_own_work(request: Request, project_id: str, body: OwnWork, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             return {"branch": await service().pulls.solve(project, body.send)}
         except (GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
 
     @router.patch("/projects/{project_id}/merging")
-    async def change_merging(request: Request, project_id: str, body: MergeRules):
-        project = project_for(request, project_id)
+    async def change_merging(request: Request, project_id: str, body: MergeRules, folder: str = ""):
+        project = code_for(request, project_id, folder)
         if body.auto_merge and not project["github_repo"]:
             raise HTTPException(400, "Choose a GitHub repository first")
         fields = {}
@@ -500,7 +517,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             fields["auto_merge"] = int(body.auto_merge)
         if body.ignored_checks is not None:
             fields["ignored_checks"] = json.dumps(sorted({name[:300] for name in body.ignored_checks}))
-        service().store.update_project(project_id, **fields)
+        if fields:
+            service().store.update_code(project, **fields)
         service().pulls.wake()
         return show_project(service().store.get_project(project_id))
 
@@ -688,6 +706,52 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().store.order_projects(user(request), body.ids)
         return await list_projects(request)
 
+    async def find_code(owner: str, text: str, branch: str) -> tuple[str, str, str]:
+        """The GitHub repository when it was a link, the folder and the branch."""
+        if is_link(text):
+            return await get_from_github(owner, text, branch)
+        from src.tool_execution import vet_workspace
+        from src.workspace_paths import backend_workspace_path
+        repo = vet_workspace(backend_workspace_path(text))
+        if repo is None:
+            raise HTTPException(400, "Odysseus cannot use this folder. In Docker the folder must be "
+                                     "visible in the container, see docker/host-workspace.yml.")
+        return "", repo, await asyncio.to_thread(service().git.inspect, repo)
+
+    async def link_itself(project: dict, linked: str) -> None:
+        """Connect a new code folder to its GitHub repository when that is possible."""
+        if not service().store.github_login(project["owner"]):
+            return
+        for candidate in [linked] if linked else await repos_of(project["repo_path"], project["base_branch"]):
+            try:
+                await service().pulls.link(project, candidate)
+                break
+            except GithubError as exc:
+                # The project works without pull requests too, so this only leaves a note.
+                if linked:
+                    service().store.update_code(project, github_note=redact(str(exc)))
+
+    @router.post("/projects/{project_id}/folders")
+    async def add_folder(request: Request, project_id: str, body: FolderAdd):
+        project, store = project_for(request, project_id), service().store
+        try:
+            linked, repo, branch = await find_code(project["owner"], body.repo_path, body.branch)
+        except (GitError, GithubError) as exc:
+            raise HTTPException(400, redact(str(exc))) from exc
+        if repo in [os.path.realpath(code["repo_path"]) for code in store.code_folders(project)]:
+            raise HTTPException(400, "This folder is already in the project")
+        code = store.add_folder(project, repo, branch)
+        if not code["github_repo"]:
+            await link_itself(code, linked)
+        return show_project(store.get_project(project_id))
+
+    @router.delete("/projects/{project_id}/folders/{folder}")
+    async def take_folder_out(request: Request, project_id: str, folder: str):
+        """The folder itself and GitHub stay as they are, and threads that work in it can finish."""
+        code_for(request, project_id, folder)
+        service().store.take_folder_out(folder)
+        return show_project(service().store.get_project(project_id))
+
     @router.post("/projects")
     async def create_project(request: Request, body: ProjectCreate):
         owner = user(request)
@@ -695,21 +759,13 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if not name:
             raise HTTPException(400, "Give the project a name")
         await asyncio.to_thread(check_model, owner, body.endpoint_id, body.model)
-        project_id, git, linked = uuid.uuid4().hex, service().git, ""
+        project_id, linked = uuid.uuid4().hex, ""
         try:
-            if is_link(body.repo_path):
-                linked, repo, branch = await get_from_github(owner, body.repo_path, body.branch)
-            elif body.repo_path.strip():
-                from src.tool_execution import vet_workspace
-                from src.workspace_paths import backend_workspace_path
-                repo = vet_workspace(backend_workspace_path(body.repo_path))
-                if repo is None:
-                    raise HTTPException(400, "Odysseus cannot use this folder. In Docker the folder must be "
-                                             "visible in the container, see docker/host-workspace.yml.")
-                branch = await asyncio.to_thread(git.inspect, repo)
+            if body.repo_path.strip():
+                linked, repo, branch = await find_code(owner, body.repo_path, body.branch)
             else:
                 repo = os.path.join(service().store.folder, "repos", project_id)
-                branch = await asyncio.to_thread(git.create_repo, repo)
+                branch = await asyncio.to_thread(service().git.create_repo, repo)
         except (GitError, GithubError) as exc:
             raise HTTPException(400, redact(str(exc))) from exc
         project = service().store.create_project(
@@ -717,15 +773,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             commands_ask=commands.MODE_NUMBERS[commands.APPROVE],
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
-        if service().store.github_login(owner):
-            for candidate in [linked] if linked else await repos_of(repo, branch):
-                try:
-                    await service().pulls.link(project, candidate)
-                    break
-                except GithubError as exc:
-                    # The project works without pull requests too, so this only leaves a note.
-                    if linked:
-                        service().store.update_project(project_id, github_note=redact(str(exc)))
+        await link_itself(project, linked)
         if body.goal.strip():
             remember_typed(service().store, project_id, body.goal)
             if body.model:
@@ -928,7 +976,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         remember_typed(service().store, project_id, body.task)
         try:
             return show_chat(service().start_thread(
-                project, body.title, body.task, body.endpoint_id, body.model, pictures))
+                project, body.title, body.task, body.endpoint_id, body.model, pictures, folder=body.folder))
         except ToolError as exc:
             raise HTTPException(400, str(exc)) from exc
 

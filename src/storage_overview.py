@@ -88,6 +88,9 @@ class Storage:
         self._lock = asyncio.Lock()
         self._sizes: Optional[tuple[float, dict]] = None
 
+    def _folders(self, project: dict) -> list[str]:
+        return list(dict.fromkeys(os.path.realpath(code["repo_path"]) for code in self._runner().store.code_folders(project)))
+
     def _threads(self, project_id: str) -> str:
         return os.path.join(self._runner().store.folder, "threads", project_id)
 
@@ -98,7 +101,7 @@ class Storage:
 
     def _measure(self, projects: list[dict], chats: dict[str, list[dict]]) -> dict:
         store = self._runner().store
-        repos = {os.path.realpath(project["repo_path"]) for project in projects}
+        repos = {path for project in projects for path in self._folders(project)}
         code = {path: folder_size(path, frozenset(repos - {path})) for path in repos}
         copies = {chat["id"]: self._copy_size(project_id, chat)
                   for project_id, items in chats.items() for chat in items if chat["kind"] == "thread"}
@@ -147,18 +150,18 @@ class Storage:
                     "working" if self._busy(chat) else \
                     "nothing" if await asyncio.to_thread(self._changed_nothing, chat) else "kept"
                 threads.append({"id": chat["id"], "title": chat["title"], "state": state, "size": size})
-            path = os.path.realpath(project["repo_path"])
-            shown.append({"id": project["id"], "name": project["name"], "code": sizes["code"].get(path, 0),
-                          "shared": path in counted, "threads": sorted(threads, key=lambda item: -item["size"]),
+            paths = self._folders(project)
+            shown.append({"id": project["id"], "name": project["name"], "code": sum(sizes["code"].get(path, 0) for path in paths),
+                          "shared": counted.issuperset(paths), "threads": sorted(threads, key=lambda item: -item["size"]),
                           "copies": sum(item["size"] for item in threads)})
-            counted.add(path)
+            counted.update(paths)
         laptop = laptop_disk(self._data)
         models = [size for item in _read_json(os.path.join(self._data, MODELS_FILE)).get("models") or []
                   if isinstance(item, dict) and (size := _size(item.get("size")))]
         spare = [thread for project in shown for thread in project["threads"] if thread["state"] == "nothing"]
         parts = {
             "models": sum(models) + sizes["downloads"],
-            "code": sum(project["code"] for project in shown if not project["shared"]),
+            "code": sum(sizes["code"].get(path, 0) for path in counted),
             "copies": sum(project["copies"] for project in shown),
             "backups": laptop.get("backups"),
             "rest": sizes["rest"],

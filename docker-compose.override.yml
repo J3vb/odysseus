@@ -71,6 +71,7 @@ services:
       - ./routes/project_thread_routes.py:/app/routes/project_thread_routes.py:ro
       - ./static/app.js:/app/static/app.js:ro
       - ./static/sw.js:/app/static/sw.js:ro
+      - ./static/js/ui.js:/app/static/js/ui.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
