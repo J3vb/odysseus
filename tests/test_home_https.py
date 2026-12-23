@@ -85,8 +85,9 @@ def test_the_same_page_answers_with_https_and_learns_a_new_name(home):
     async def run():
         await home.start()
         try:
-            while not home.running:
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(10):
+                while not home.running:
+                    await asyncio.sleep(0.01)
             base = f"https://127.0.0.1:{home._public_port}"
 
             def trusting():

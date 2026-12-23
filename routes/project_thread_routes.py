@@ -17,13 +17,13 @@ from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import commands, memory, models
+from src.project_threads import commands, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
-from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, redact
+from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, is_resolved, redact
 from src.project_threads.tools import ToolError
 from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
@@ -113,8 +113,23 @@ class ThreadCreate(BaseModel):
 
 
 class ChatUpdate(BaseModel):
-    endpoint_id: str = Field(max_length=100)
-    model: str = Field(max_length=300)
+    endpoint_id: Optional[str] = Field(default=None, max_length=100)
+    model: Optional[str] = Field(default=None, max_length=300)
+    title: Optional[str] = Field(default=None, max_length=80)
+    resolved: Optional[bool] = None
+
+
+class Schedule(BaseModel):
+    task: str = Field(max_length=_MAX_TEXT)
+    repeat: Literal[schedules.REPEATS]
+    at: str = Field(pattern=r"^\d\d:\d\d$")
+    day: str = Field(default="", max_length=10)
+    zone: str = Field(max_length=100)
+    target: Literal["thread", "main"]
+
+
+class Switch(BaseModel):
+    on: bool
 
 
 class Message(BaseModel):
@@ -233,6 +248,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             "created_at", "updated_at")}
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
+        shown["resolved"] = is_resolved(chat)
         shown["pull"] = show_pull(chat)
         asked = commands.Commands.asked(chat)
         shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
@@ -552,7 +568,89 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         store = service().store
         return {"project": show_project(project), "chats": [show_chat(chat) for chat in store.list_chats(project_id)],
-                "files": [show_file(item) for item in store.list_shown_files(project_id)]}
+                "files": [show_file(item) for item in store.list_shown_files(project_id)],
+                "documents": [show_document(item) for item in store.list_documents(project_id)],
+                "schedules": store.list_schedules(project_id)}
+
+    # Files that the user adds
+
+    def show_document(item: dict) -> dict:
+        return {key: item[key] for key in ("id", "name", "kind", "size", "created_at")}
+
+    @router.post("/projects/{project_id}/documents")
+    async def add_document(request: Request, project_id: str, name: str = Query(max_length=1000)):
+        project_for(request, project_id)
+        content = bytearray()
+        async for chunk in request.stream():
+            content += chunk
+            if len(content) > library.MAX_FILE_BYTES:
+                raise HTTPException(413, f"A file can be {library.MAX_FILE_BYTES // 1_000_000} MB at most")
+        try:
+            service().check_space()
+            return show_document(await asyncio.to_thread(library.add, service().store, project_id, name, bytes(content)))
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.delete("/projects/{project_id}/documents")
+    def delete_documents(request: Request, project_id: str, name: str = Query(max_length=1000)):
+        project_for(request, project_id)
+        return {"deleted": service().store.delete_documents(project_id, name)}
+
+    @router.get("/documents/{document_id}")
+    def get_document(request: Request, document_id: str):
+        owner = user(request)
+        item = service().store.get_document(document_id)
+        if item is None or service().store.get_project(item["project_id"], owner) is None:
+            raise HTTPException(404, "File not found")
+        return FileResponse(service().store.document_path(document_id), media_type="application/octet-stream",
+                            filename=item["name"].rsplit("/", 1)[-1], headers={"X-Content-Type-Options": "nosniff"})
+
+    # Scheduled tasks
+
+    def schedule_for(request: Request, schedule_id: int) -> dict:
+        owner = user(request)
+        item = service().store.get_schedule(schedule_id)
+        if item is None or service().store.get_project(item["project_id"], owner) is None:
+            raise HTTPException(404, "This scheduled task does not exist")
+        return item
+
+    def save_schedule(project_id: str, body: Schedule, schedule_id: int = 0) -> dict:
+        if not body.task.strip():
+            raise HTTPException(400, "Write what has to be done")
+        try:
+            saved = service().schedules.save(project_id, schedule_id, **{**body.model_dump(), "task": body.task.strip()})
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        remember_typed(service().store, project_id, body.task)
+        return saved
+
+    @router.post("/projects/{project_id}/schedules")
+    async def add_schedule(request: Request, project_id: str, body: Schedule):
+        project_for(request, project_id)
+        return save_schedule(project_id, body)
+
+    @router.put("/schedules/{schedule_id}")
+    async def change_schedule(request: Request, schedule_id: int, body: Schedule):
+        return save_schedule(schedule_for(request, schedule_id)["project_id"], body, schedule_id)
+
+    @router.patch("/schedules/{schedule_id}")
+    async def switch_schedule(request: Request, schedule_id: int, body: Switch):
+        try:
+            return service().schedules.switch(schedule_for(request, schedule_id), body.on)
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/schedules/{schedule_id}/run")
+    async def run_schedule(request: Request, schedule_id: int):
+        try:
+            return {"chat_id": service().schedules.run(schedule_for(request, schedule_id))}
+        except (ToolError, Busy, GitError) as exc:
+            raise HTTPException(409, f"Not started: {exc}") from exc
+
+    @router.delete("/schedules/{schedule_id}")
+    async def delete_schedule(request: Request, schedule_id: int):
+        service().store.delete_schedule(schedule_for(request, schedule_id)["id"])
+        return {"deleted": schedule_id}
 
     @router.get("/projects/{project_id}/memory")
     def get_memory(request: Request, project_id: str):
@@ -670,10 +768,35 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.patch("/chats/{chat_id}")
     async def update_chat(request: Request, chat_id: str, body: ChatUpdate):
-        project, _ = chat_for(request, chat_id)
-        await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
-        service().store.update_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
-        return show_chat(service().store.get_chat(chat_id))
+        project, chat = chat_for(request, chat_id)
+        store = service().store
+        if chat["kind"] != "thread" and (body.title is not None or body.resolved is not None):
+            raise HTTPException(400, "This is only for threads")
+        if body.endpoint_id is not None and body.model is not None:
+            await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+            store.mark_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
+        if body.title is not None:
+            title = " ".join(body.title.split())
+            if not title:
+                raise HTTPException(400, "Give the thread a name")
+            store.mark_chat(chat_id, title=title)
+        if body.resolved is not None:
+            try:
+                service().resolve_thread(chat_id, body.resolved)
+            except Busy as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return show_chat(store.get_chat(chat_id))
+
+    @router.delete("/chats/{chat_id}")
+    async def delete_thread(request: Request, chat_id: str):
+        project, chat = chat_for(request, chat_id)
+        if chat["kind"] != "thread":
+            raise HTTPException(400, "Only a thread can be deleted")
+        try:
+            await service().delete_thread(project, chat_id)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"deleted": chat_id}
 
     @router.get("/chats/{chat_id}/messages")
     async def get_messages(request: Request, chat_id: str, after: int = 0):
@@ -742,4 +865,5 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.stop_running_work = stop_running_work
     both.runner = service
     both.laptop_news = laptop_news
+    both.watch_schedules = lambda: schedules.watch(lambda: service() if used_store() else None)
     return both

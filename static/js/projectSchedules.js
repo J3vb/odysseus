@@ -1,0 +1,121 @@
+// static/js/projectSchedules.js
+//
+// The Scheduled tab of the Projects view: tasks that start by themselves at a
+// fixed time. The clock itself is in src/project_threads/schedules.py.
+
+const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const REPEATS = [['daily', 'Every day'], ['weekdays', 'Every weekday'], ...WEEK.map((name, index) => [String(index), `Every ${name}`]), ['once', 'Once']];
+
+const dateText = (seconds, options) => new Date(seconds * 1000).toLocaleDateString('en-GB', options);
+
+export function whenText({ repeat, at, day }) {
+  if (repeat !== 'once') return `${REPEATS.find(([key]) => key === repeat)[1]} at ${at}`;
+  return `Once, on ${new Date(`${day}T12:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })} at ${at}`;
+}
+
+export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmLines, toggle, stateOf, openChat }) {
+  let editing = null; // a schedule, or {} for a new one
+
+  function stateText(item) {
+    if (item.note) return item.note;
+    const last = item.target === 'thread' && stateOf(item.last_chat_id);
+    if (last) return `last time: ${last}`;
+    if (!item.is_on) return item.last_at && item.repeat === 'once' ? `started on ${dateText(item.last_at, { day: 'numeric', month: 'long' })}` : 'switched off';
+    return `next: ${dateText(item.next_at, { weekday: 'long', day: 'numeric', month: 'long' })}`;
+  }
+
+  function editor(projectId, changed, close) {
+    const item = editing;
+    const input = (props, ...children) => h(props.tag || 'input', { class: 'projects-field-input', ...props, tag: undefined }, ...children);
+    const choice = (label, value, options) => input({ tag: 'select', 'aria-label': label },
+      options.map(([key, text]) => h('option', { value: key, selected: key === value }, text)));
+    const task = input({ tag: 'textarea', rows: 3, required: true, value: item.task || '', placeholder: 'What has to be done?', 'aria-label': 'Task' });
+    const repeat = choice('How often', item.repeat || 'weekdays', REPEATS);
+    const at = input({ type: 'time', required: true, value: item.at || '08:00', 'aria-label': 'Time' });
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const day = input({ type: 'date', value: item.day || today, min: today, 'aria-label': 'Day' });
+    const target = choice('Where', item.target || 'thread', [['thread', 'New thread'], ['main', 'Main chat']]);
+    const fit = () => { day.hidden = repeat.value !== 'once'; };
+    repeat.addEventListener('change', fit);
+    fit();
+    const save = h('button', { type: 'submit', class: 'projects-btn is-main' }, 'Save');
+    const node = h('form', {
+      class: 'projects-plan-form',
+      onsubmit: async event => {
+        event.preventDefault();
+        save.disabled = true;
+        const body = {
+          task: task.value, repeat: repeat.value, at: at.value.slice(0, 5), day: repeat.value === 'once' ? day.value : '',
+          zone: Intl.DateTimeFormat().resolvedOptions().timeZone, target: target.value,
+        };
+        const done = await attempt(() => (item.id ? api(`/schedules/${item.id}`, 'PUT', body) : api(`/projects/${projectId}/schedules`, 'POST', body)));
+        save.disabled = false;
+        if (!done) return;
+        editing = null;
+        await changed();
+        close();
+      },
+    }, task, h('div', { class: 'projects-plan-row' }, repeat, day, at, target),
+    h('div', { class: 'projects-plan-row is-end' }, button('Cancel', () => {
+      editing = null;
+      close();
+    }), save));
+    setTimeout(() => task.isConnected && task.focus());
+    return node;
+  }
+
+  function row(item, changed, edit) {
+    const title = item.task.trim().split('\n')[0];
+    const act = (path, method, body) => attempt(async () => {
+      try {
+        return await api(`/schedules/${item.id}${path}`, method, body);
+      } finally {
+        await changed();
+      }
+    });
+    const remove = async () => {
+      if (await confirmLines(['The task does not start any more. Threads that it started stay.'],
+        { title: 'Delete this scheduled task?', confirmText: 'Delete', danger: true })) await act('', 'DELETE');
+    };
+    return h('div', { class: 'projects-memory-row' },
+      h('div', {}, h('span', { class: 'projects-plan-title', title: item.task }, title),
+        h('small', { class: item.note ? 'is-error' : '' }, `${whenText(item)}, ${stateText(item)}`)),
+      toggle(`Start "${title}" by itself`, Boolean(item.is_on), event => act('', 'PATCH', { on: event.target.checked })),
+      h('button', {
+        type: 'button', class: 'projects-more', title: 'Actions', 'aria-label': `Actions for ${title}`, 'aria-haspopup': 'menu',
+        onclick: event => popMenu(event, [
+          item.target === 'thread' && stateOf(item.last_chat_id) && ['Open the last thread', () => openChat(item.last_chat_id)],
+          ['Start now', async () => {
+            const started = await act('/run', 'POST');
+            if (started && item.target === 'thread') openChat(started.chat_id);
+          }],
+          ['Change', () => edit(item)],
+          ['Delete', remove, true],
+        ]),
+      }, icon('more', 16)));
+  }
+
+  function render(body, projectId, items, changed, onlyWhenNew = false) {
+    const key = JSON.stringify([projectId, items, items.map(item => stateOf(item.last_chat_id))]);
+    if (onlyWhenNew && body.dataset.plans === key) return;
+    if (editing && editing.projectId !== projectId) editing = null;
+    const redraw = () => render(body, projectId, body._plans, changed);
+    const edit = item => {
+      editing = { ...item, projectId };
+      redraw();
+    };
+    const open = onlyWhenNew && editing && body.querySelector('.projects-plan-form');
+    body.dataset.plans = key;
+    body._plans = items;
+    const list = h('section', {},
+      h('div', { class: 'projects-files-head' }, h('h3', {}, `Scheduled, ${items.length}`), !editing && button('New task', () => edit({}))),
+      items.map(item => row(item, changed, edit)),
+      h('p', { class: 'projects-muted' }, `${items.length ? '' : 'A task starts by itself at the time that you choose, for example a check of the tests every morning. '}`
+        + 'Runs while the laptop is on. A missed time runs once, as soon as Odysseus is back.'));
+    if (open) open.nextElementSibling.replaceWith(list);
+    else body.replaceChildren(...[editing && editor(projectId, changed, () => body.isConnected && redraw()), list].filter(Boolean));
+  }
+
+  return { render };
+}

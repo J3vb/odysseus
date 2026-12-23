@@ -1417,6 +1417,7 @@ async def _startup_event():
     _startup_tasks.append(asyncio.create_task(odysseus_updates.watch()))
     _startup_tasks.append(asyncio.create_task(local_usage.watch()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
+    _startup_tasks.append(asyncio.create_task(project_thread_router.watch_schedules()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
     # containment grants, and stop trusting background-job records whose pid the

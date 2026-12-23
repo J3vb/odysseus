@@ -117,6 +117,8 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
             if meta.get("call_id") in open_calls:
                 open_calls.remove(meta["call_id"])
                 result.append({"role": "tool", "tool_call_id": meta["call_id"], "content": message["content"]})
+                if meta.get("pictures"):
+                    waiting.append({"role": "user", "content": with_pictures({"content": "[From the project files.]", "meta": meta}, show)})
                 if not open_calls:
                     close_calls()
         elif role == "report":
@@ -131,6 +133,8 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
                 entry["content"] = with_pictures(message, show)
             if meta.get("from") == "github":
                 entry["content"] = "[From Odysseus, not from the user.]\n" + message["content"]
+            if meta.get("from") == "schedule":
+                entry["content"] = "[A scheduled task of the user, sent by Odysseus.]\n" + message["content"]
             if meta.get("from") == "main":
                 entry["content"] = "[From the main chat of this project.]\n" + message["content"]
             if meta.get("tool_calls"):

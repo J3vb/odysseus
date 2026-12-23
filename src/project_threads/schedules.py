@@ -1,0 +1,110 @@
+"""Tasks that start by themselves at a fixed time. Only the user makes them."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import date, datetime, timedelta
+from datetime import time as clock
+from typing import Callable, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .git_ops import GitError
+from .pulls import Busy
+from .store import OPEN_STATUSES, is_resolved
+from .tools import ToolError
+
+logger = logging.getLogger(__name__)
+
+LOOK_SECONDS = 20
+MAX_SCHEDULES = 30
+_WEEKDAYS = {"daily": range(7), "weekdays": range(5), **{str(day): (day,) for day in range(7)}}
+REPEATS = (*_WEEKDAYS, "once")
+
+
+def next_run(repeat: str, at: str, day: str, zone: str, after: float) -> Optional[float]:
+    """The first moment after the given one, on the clock of the user. Nothing when a single moment is over."""
+    try:
+        where = ZoneInfo(zone)
+        moment = clock.fromisoformat(at)
+        if repeat == "once":
+            found = datetime.combine(date.fromisoformat(day), moment, where).timestamp()
+            return found if found > after else None
+        today = datetime.fromtimestamp(after, where).date()
+        for step in range(8):
+            candidate = today + timedelta(days=step)
+            if candidate.weekday() in _WEEKDAYS[repeat]:
+                found = datetime.combine(candidate, moment, where).timestamp()
+                if found > after:
+                    return found
+    except (ValueError, KeyError, ZoneInfoNotFoundError) as exc:
+        raise ToolError("This time cannot be used") from exc
+    return None
+
+
+def title_of(task: str) -> str:
+    line = " ".join(task.strip().split("\n")[0].split())
+    return line if len(line) <= 60 else line[:60].rsplit(" ", 1)[0] + "…"
+
+
+class Schedules:
+    def __init__(self, runner, now: Callable[[], float] = time.time) -> None:
+        self._runner = runner
+        self._store = runner.store
+        self._now = now
+
+    def save(self, project_id: str, schedule_id: int = 0, **fields) -> dict:
+        if not schedule_id and len(self._store.list_schedules(project_id)) >= MAX_SCHEDULES:
+            raise ToolError(f"A project can have {MAX_SCHEDULES} scheduled tasks at most")
+        upcoming = next_run(fields["repeat"], fields["at"], fields["day"], fields["zone"], self._now())
+        if upcoming is None:
+            raise ToolError("This moment is already over")
+        return self._store.save_schedule(project_id, schedule_id, {**fields, "next_at": upcoming, "is_on": 1, "note": ""})
+
+    def switch(self, schedule: dict, on: bool) -> dict:
+        upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now()) if on else None
+        if on and upcoming is None:
+            raise ToolError("This moment is already over. Change the time first.")
+        self._store.update_schedule(schedule["id"], is_on=int(on), next_at=upcoming or 0, note="")
+        return self._store.get_schedule(schedule["id"])
+
+    def look(self) -> None:
+        """Start what is due. A time that passed while Odysseus was off counts once."""
+        for schedule in self._store.due_schedules(self._now()):
+            upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now())
+            # Written down first, so a task that goes wrong is not tried again every few seconds.
+            self._store.update_schedule(schedule["id"], next_at=upcoming or 0, is_on=int(upcoming is not None))
+            try:
+                self.run(schedule)
+            except (ToolError, Busy, GitError) as exc:
+                self._store.update_schedule(schedule["id"], note=f"Did not start: {exc}")
+                self._store.log(schedule["project_id"], "", "schedule", ok=False, text=title_of(schedule["task"]), error=str(exc))
+
+    def run(self, schedule: dict) -> str:
+        store, runner = self._store, self._runner
+        project, meta = store.get_project(schedule["project_id"]), {"from": "schedule"}
+        if schedule["target"] == "main":
+            chat_id = store.main_chat(project["id"])["id"]
+            runner.tell(chat_id, schedule["task"], meta)
+        else:
+            last = store.get_chat(schedule["last_chat_id"]) if schedule["last_chat_id"] else None
+            if last and last["status"] in OPEN_STATUSES and not is_resolved(last):
+                raise ToolError("the thread of the last time is not finished yet")
+            chat_id = runner.start_thread(project, title_of(schedule["task"]), schedule["task"], meta=meta)["id"]
+            if last and last["head_commit"] == last["base_commit"]:
+                store.mark_chat(last["id"], resolved_at=self._now())
+        store.update_schedule(schedule["id"], last_at=self._now(), last_chat_id=chat_id, note="")
+        store.log(project["id"], chat_id, "schedule", text=title_of(schedule["task"]))
+        return chat_id
+
+
+async def watch(runner: Callable[[], Optional[object]]) -> None:
+    """Runs as long as Odysseus runs. The runner is missing while nobody has used projects."""
+    while True:
+        try:
+            current = runner()
+            if current is not None:
+                current.schedules.look()
+        except Exception:
+            logger.warning("Could not look at the scheduled tasks", exc_info=True)
+        await asyncio.sleep(LOOK_SECONDS)
