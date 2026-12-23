@@ -558,4 +558,5 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.include_router(router)
     both.include_router(pages)
     both.stop_running_work = stop_running_work
+    both.service = service
     return both
