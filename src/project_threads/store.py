@@ -643,6 +643,13 @@ class Store:
         return {"id": cursor.lastrowid, "chat_id": chat_id, "role": role, "content": content,
                 "meta": meta or {}, "created_at": now}
 
+    def add_older_messages(self, chat_id: str, messages: list[dict]) -> None:
+        """Messages that were written somewhere else, with their own time."""
+        with self._db() as db:
+            db.executemany(
+                "INSERT INTO messages (chat_id, role, content, meta, created_at) VALUES (?,?,?,?,?)",
+                [(chat_id, item["role"], item["content"], json.dumps(item["meta"]), item["created_at"]) for item in messages])
+
     def get_message(self, chat_id: str, message_id: int) -> Optional[dict]:
         with self._db() as db:
             row = db.execute("SELECT * FROM messages WHERE id = ? AND chat_id = ?", (message_id, chat_id)).fetchone()
