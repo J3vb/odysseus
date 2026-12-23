@@ -9,7 +9,7 @@ from typing import Callable, Optional
 
 from .git_ops import GitError, MergeConflict, OutOfStep
 from .github import Github, GithubError, shorten_log
-from .store import ACTIVE_STATUSES, find_secret, redact
+from .store import OPEN_STATUSES, find_secret, redact
 from .tools import ToolError
 
 
@@ -261,7 +261,7 @@ class PullRequests:
             async with self._runner.lock(project):
                 # The thread or the user can have changed something while this waited.
                 project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat_id)
-                if project and chat and chat["status"] not in ACTIVE_STATUSES and chat["pr_number"] and project["github_repo"]:
+                if project and chat and chat["status"] not in OPEN_STATUSES and chat["pr_number"] and project["github_repo"]:
                     await self._check(project, chat)
                     await self._clear_note(project)
         except (GithubError, GitError) as exc:
@@ -484,7 +484,7 @@ class PullRequests:
                 continue
             self._note(other, "")
             for chat in self._store.list_chats(other["id"]):
-                if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in ACTIVE_STATUSES:
+                if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in OPEN_STATUSES:
                     await self.publish(other, chat["id"])
         self.wake()
         return name

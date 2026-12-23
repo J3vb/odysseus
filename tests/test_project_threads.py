@@ -499,6 +499,58 @@ async def test_a_thread_gets_the_pictures_of_the_question(setup):
     assert not any(os.path.exists(runner.store.shown_path(file["id"])) for file in files)
 
 
+CHOICE = {"question": "Where does it go?", "options": [
+    {"label": "Sidebar", "detail": "Always there", "recommended": True}, "Own page", {"label": "Own page"}]}
+
+
+async def test_a_thread_waits_for_the_choice_of_the_user(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [
+        [call("ask_user", question="Which?", options=["Only one"])],
+        [{"type": "tool_calls", "calls": [made["calls"][0] for made in (
+            call("write_file", path="a.txt", content="x"), call("ask_user", **CHOICE), call("delete_file", path="a.txt"))]}],
+        [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Status", "Show the status")
+    await settle(runner)
+    asking = runner.store.get_chat(chat["id"])
+    assert (asking["status"], asking["summary"]) == ("asking", "Where does it go?")
+    assert os.path.exists(os.path.join(runner.clone_path(chat), "a.txt"))
+    question = runner.question(chat["id"])
+    assert question["options"] == [{"label": "Sidebar", "detail": "Always there", "recommended": True},
+                                   {"label": "Own page", "detail": "", "recommended": False}]
+    report = runner.store.list_messages(runner.store.main_chat(project["id"])["id"])[-1]
+    assert (report["meta"]["status"], report["content"]) == ("asking", "Where does it go?")
+    with pytest.raises(Busy, match="waits for your answer"):
+        await runner.merge(project, chat["id"], asking["head_commit"])
+    runner.recover()
+    assert runner.store.get_chat(chat["id"])["status"] == "asking"
+    assert runner.store.list_projects(project["owner"])[0]["ready"] == 1
+
+    with pytest.raises(ToolError):
+        runner.answer(chat["id"], question["message_id"], 2)
+    runner.answer(chat["id"], question["message_id"], 1)
+    with pytest.raises(Busy):
+        runner.answer(chat["id"], question["message_id"], 0)
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+    assert fake.requests[-1][1][-1] == {"role": "user", "content": "Own page"}
+    assert runner.question(chat["id"]) is None
+
+
+async def test_the_main_chat_can_ask_and_takes_a_typed_answer(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["main"] = [[call("ask_user", **CHOICE)], [{"delta": "Fine"}]]
+    runner.send(main, "Show the status")
+    await settle(runner)
+    assert runner.store.get_chat(main)["status"] == "idle"
+    assert runner.question(main)["question"] == "Where does it go?"
+    runner.send(main, "On the phone")
+    await settle(runner)
+    assert runner.question(main) is None
+    assert runner.store.list_messages(main)[-1]["content"] == "Fine"
+
+
 async def test_restart_marks_busy_chats(setup):
     runner, project, _ = setup
     thread = runner.store.create_thread(project["id"], "T")
@@ -625,6 +677,28 @@ def test_api_takes_pictures(client, setup):
     [picture] = sent["meta"]["pictures"]
     assert picture["name"] == "één foto.png"
     assert api.get(f"/api/project-threads/files/{picture['id']}").content == PNG
+
+
+def test_api_answers_a_question(client, setup):
+    api, _, fake = client
+    base = "/api/project-threads"
+    fake.script["thread"] = [[call("ask_user", **CHOICE)], [{"delta": "Done"}]]
+    thread = api.post(f"{base}/projects/{setup[1]['id']}/threads", json={"title": "A", "task": "b"}).json()
+
+    def wait_for(status):
+        for _ in range(200):
+            chat = api.get(f"{base}/chats/{thread['id']}/messages").json()["chat"]
+            if chat["status"] == status:
+                return chat
+            time.sleep(0.02)
+        raise AssertionError(f"still {chat['status']}")
+
+    url = f"{base}/chats/{thread['id']}/answer"
+    body = {"message_id": wait_for("asking")["question"]["message_id"], "option": 0}
+    assert api.post(url, json={**body, "option": 3}).status_code == 400
+    assert api.post(url, json=body).json()["content"] == "Sidebar"
+    assert api.post(url, json=body).status_code == 409
+    assert wait_for("done")["question"] is None
 
 
 def test_api_shown_file_is_a_download_for_its_owner(client, setup):

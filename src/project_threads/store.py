@@ -16,6 +16,9 @@ LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
+ASKING = "asking"
+# A thread that waits for an answer is not finished, so its work is not sent or merged yet.
+OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -255,7 +258,7 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.status = 'asking' OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
