@@ -273,6 +273,37 @@ class Git:
         lines = self.run(clone, "ls-files", "-s", "-z").stdout.split("\0")
         return [line.partition("\t")[2] for line in lines if line.startswith("160000 ")]
 
+    def is_untouched(self, clone: str, start: str) -> bool:
+        """Nothing in a thread's copy would be lost with it. In doubt the answer is no."""
+        if self.head(clone) != start or self._repositories_inside(clone):
+            return False
+        status = self.run(clone, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching").stdout
+        for line in status.split("\0"):
+            name = os.path.basename(line[3:].rstrip("/"))
+            made = f"{name}/" in _LEFT_OUT if line.endswith("/") else name.endswith(".pyc")
+            if line and not (line.startswith("!! ") and made):
+                return False
+        return self._shown_git_is_untouched(os.path.join(clone, ".git"), start)
+
+    @staticmethod
+    def _shown_git_is_untouched(inside: str, start: str) -> bool:
+        """A command can also keep work in there, as a commit on another branch or a stash. Git itself never runs here."""
+        if not os.path.lexists(inside):
+            return True
+        if os.path.islink(inside) or os.path.exists(os.path.join(inside, "packed-refs")):
+            return False
+        files = [os.path.join(inside, "HEAD")]
+        for folder, _, names in os.walk(os.path.join(inside, "refs")):
+            files += [os.path.join(folder, name) for name in names]
+        for path in files:
+            if os.path.islink(path) or not os.path.isfile(path):
+                return False
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read(200).strip()
+            if text != start and not (path == files[0] and text.startswith("ref: refs/heads/")):
+                return False
+        return True
+
     def is_ignored(self, clone: str, path: str) -> bool:
         return self.run(clone, "--no-literal-pathspecs", "check-ignore", "-q", "--", f"./{path}",
                         ok_codes=(0, 1)).returncode == 0

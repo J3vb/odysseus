@@ -1,0 +1,149 @@
+body.usage-open .chat-container { display: none; }
+body.usage-open #session-list .active-session { background: transparent; }
+
+#usage-storage-btn { margin: 0; padding: 6px 8px; }
+#usage-storage-btn .sidebar-action-icon { position: relative; left: -1.5px; }
+#usage-storage-btn .grow { position: relative; left: -2px; }
+#usage-storage-btn.active { box-shadow: inset 2px 0 0 var(--red); }
+
+.projects-view.usage-view {
+  --usage-models: #338ced;
+  --usage-code: #e76624;
+  --usage-copies: #00a888;
+  --usage-backups: #d28e05;
+  --usage-rest: #8b98a3;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-body { flex: 1; min-height: 0; overflow-y: auto; }
+.usage-page {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 28px 24px 48px;
+  box-sizing: border-box;
+}
+.usage-page.is-loading { opacity: 0.6; }
+.usage-page section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.usage-page p { margin: 0; max-width: 64ch; }
+.usage-page h2 { font-size: 20px; }
+.usage-page h3 { margin: 0; font-size: 16px; font-weight: 600; opacity: 1; }
+.projects-view.usage-view .usage-table a { color: inherit; }
+.usage-muted { font-size: 13px; opacity: 0.75; }
+.usage-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.usage-headline { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px 40px; }
+.usage-big { font-size: 52px; line-height: 1; font-weight: 700; }
+.usage-headline.is-free { align-items: baseline; gap: 6px 14px; }
+.usage-warning { color: var(--color-error-light); font-weight: 600; }
+
+.usage-periods { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.usage-periods button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+}
+.usage-periods button:hover { background: var(--projects-raise); }
+.usage-periods button[aria-pressed="true"] { background: color-mix(in srgb, var(--fg) 15%, var(--bg)); }
+.projects-view .usage-periods button:focus-visible { outline-offset: -2px; }
+.usage-compare { display: flex; flex-direction: column; gap: 4px; }
+.usage-compare select {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 15px;
+  opacity: 1;
+}
+
+.usage-chart { display: flex; gap: 10px; }
+.usage-axis { display: flex; flex-direction: column; justify-content: space-between; min-width: 44px; height: 160px; font-size: 12px; text-align: right; opacity: 0.75; }
+.usage-bars {
+  flex: 1;
+  min-width: 0;
+  height: 160px;
+  display: flex;
+  gap: 2px;
+  box-sizing: border-box;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.usage-bars button {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.usage-bars span { width: 100%; max-width: 28px; border-radius: 4px 4px 0 0; background: var(--usage-models); }
+.usage-bars button:is(:hover, :focus) { background: var(--projects-raise); }
+.usage-dates { display: flex; justify-content: space-between; padding-left: 54px; font-size: 12px; opacity: 0.75; }
+
+.usage-table { width: 100%; border-collapse: collapse; }
+.usage-table :is(th, td) { padding: 11px 8px; border-top: 1px solid var(--projects-line); text-align: right; font-weight: inherit; vertical-align: top; }
+.usage-table :is(th, td):first-child { padding-left: 0; text-align: left; overflow-wrap: anywhere; }
+.usage-table :is(th, td):last-child { padding-right: 0; }
+.usage-table thead th { border-top: 0; font-size: 13px; white-space: nowrap; opacity: 0.75; }
+.usage-table tbody th { font-weight: 500; }
+.usage-table tfoot { font-weight: 700; }
+.usage-table td { white-space: nowrap; }
+.usage-table td.is-text { text-align: left; white-space: normal; }
+.usage-table.is-usage :is(th, td):not(:first-child) { width: 15%; }
+.usage-table.is-storage :is(th, td):not(:first-child) { width: 19%; }
+.usage-table.is-rest th { width: 28%; }
+.usage-fold, .usage-thread-link { border: 0; padding: 0; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
+.usage-fold { display: flex; align-items: center; gap: 8px; min-height: 24px; font-weight: 500; }
+.usage-fold svg { flex-shrink: 0; }
+.usage-fold[aria-expanded="true"] svg { transform: rotate(90deg); }
+.usage-thread { padding-left: 22px; }
+.usage-thread-link { text-decoration: underline; text-underline-offset: 2px; font-weight: 500; }
+:is(.usage-fold, .usage-thread-link):hover { background: transparent; opacity: 0.8; }
+
+.usage-parts { display: flex; gap: 2px; height: 22px; border-radius: 5px; overflow: hidden; }
+.usage-parts span { min-width: 4px; }
+.usage-legend { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0; padding: 0; list-style: none; }
+.usage-legend li { display: flex; align-items: center; gap: 8px; }
+.usage-legend li > span:first-child { width: 12px; height: 12px; border-radius: 3px; }
+.usage-legend strong { font-weight: 600; color: inherit; }
+.usage-page section.usage-clean {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--projects-raise);
+}
+.usage-clean > div { flex: 1 1 300px; }
+.usage-view .usage-details { margin: 0; padding: 14px 0 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: none; font-size: inherit; }
+.usage-view .usage-details summary { min-height: 28px; padding: 0; color: var(--fg); font-size: 15px; font-weight: 600; opacity: 1; cursor: pointer; }
+.usage-details p { padding-top: 8px; }
+
+@media (max-width: 768px) {
+  .usage-view .projects-head { padding-left: 48px; padding-right: 48px; }
+  .usage-page .usage-row { margin-bottom: 4px; }
+  .usage-page { gap: 28px; padding: 20px 16px 40px; }
+  .usage-table { font-size: 14px; }
+  .usage-table :is(th, td) { padding: 10px 5px; }
+  .usage-table.is-usage :is(th, td):nth-child(2) { display: none; }
+  .usage-table thead th { white-space: normal; vertical-align: bottom; }
+  .usage-periods button, .usage-compare select { min-height: 44px; }
+  #usage-storage-btn .grow { left: 0; }
+  #usage-storage-btn { padding: 12px 10px !important; min-height: 48px !important; }
+}
