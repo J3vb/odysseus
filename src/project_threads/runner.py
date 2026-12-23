@@ -17,7 +17,8 @@ from .github import Github
 from .github_login import GithubLogin
 from .pulls import Busy, PullRequests
 from .store import ACTIVE_STATUSES, Store
-from .tools import MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS, FileTools, ToolError, parse_arguments
+from .tools import (MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, clean_steps,
+                    parse_arguments)
 from .web import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,10 @@ MIN_FREE_BYTES = 5 * 1024**3
 MAX_ROUNDS = {"main": 20, "thread": 80}
 MAX_OVERVIEW_CHARS = 12_000
 _SAME_CALL_LIMIT = 4
+_LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it repeated the same text. Go on with the "
+              "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
+_ROUNDS_WITHOUT_PLAN = 3
+_ROUNDS_WITH_OLD_PLAN = 6
 _LOG_CHARS = 2_000
 _SUMMARY_CHARS = 240
 _UNKNOWN_CONTEXT = 16_000
@@ -42,6 +47,35 @@ PULL_STATES = {
 
 class RunFailed(RuntimeError):
     pass
+
+
+class ModelLooped(RunFailed):
+    """llm_core stopped the model because it wrote the same text over and over."""
+
+
+def _plan(messages: list[dict]) -> list[dict]:
+    """The steps as the user sees them now."""
+    return next((message["meta"]["steps"] for message in reversed(messages) if message["meta"].get("steps")), [])
+
+
+def _plan_note(messages: list[dict]) -> str:
+    """Local models forget their list of steps, so remind them of it now and then."""
+    asked = max((index for index, message in enumerate(messages) if message["role"] == "user"), default=0)
+    turn = messages[asked:]
+    rounds = 0
+    for message in reversed(turn):
+        if message["meta"].get("steps"):
+            break
+        rounds += bool(message["meta"].get("tool_calls"))
+    plan = _plan(turn)
+    if not rounds or rounds % (_ROUNDS_WITH_OLD_PLAN if plan else _ROUNDS_WITHOUT_PLAN):
+        return ""
+    if not plan:
+        return ("[Note from Odysseus: the user cannot follow your work yet. Send your steps with update_steps, "
+                "then go on with the task.]")
+    now = "\n".join(f"- {step['text']}: {step['status']}" for step in plan)
+    return (f"[Note from Odysseus: the user still sees this list:\n{now}\n"
+            "Send it again with update_steps if it is out of date, then go on with the task.]")
 
 
 def _slug(title: str) -> str:
@@ -69,7 +103,8 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
             if not isinstance(data, dict):
                 continue
             if is_error or "error" in data:
-                raise RunFailed(str(data.get("error") or data.get("text") or "The model server gave an error"))
+                error = str(data.get("error") or data.get("text") or "The model server gave an error")
+                raise (ModelLooped if "started repeating tokens" in error else RunFailed)(error)
             yield data
 
 
@@ -298,7 +333,8 @@ class Runner:
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
         web = WebTools(self.store, project)
-        schemas = READ_TOOLS + SHOW_TOOLS + WEB_TOOLS + (WRITE_TOOLS if kind == "thread" else MAIN_TOOLS)
+        schemas = READ_TOOLS + SHOW_TOOLS + WEB_TOOLS + (
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
@@ -307,9 +343,16 @@ class Runner:
         for step in range(1, MAX_ROUNDS[kind] + 1):
             project = self.store.get_project(project["id"])
             system = {"role": "system", "content": context.system_prompt(project, kind)}
-            history = context.to_model_messages(self.store.list_messages(chat_id))
-            history = context.fit(history, budget - context.estimate_tokens([system]))
-            text, calls = await self._ask(project, chat, target, [system, *history], schemas, answer_tokens, step)
+            stored = self.store.list_messages(chat_id)
+            history = context.fit(context.to_model_messages(stored), budget - context.estimate_tokens([system]))
+            note = _plan_note(stored) if kind == "thread" else ""
+            if note:
+                history = context.with_note(history, note)
+            request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
+            try:
+                text, calls = await self._ask(*request)
+            except ModelLooped:
+                text, calls = await self._ask(*request, again=True)
             if not calls:
                 if not text.strip():
                     raise RunFailed("The model gave an empty answer. Send a message to try again.")
@@ -322,9 +365,13 @@ class Runner:
                 seen[signature] = seen.get(signature, 0) + 1
                 if seen[signature] > _SAME_CALL_LIMIT:
                     raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
+                if function["name"] != "update_steps":
+                    seen = {key: count for key, count in seen.items() if not key.startswith("update_steps")}
                 result, ok = await self._call_tool(project, chat, files, web, function)
-                self.store.add_message(chat_id, "tool", result, {
-                    "call_id": call["id"], "name": function["name"], "ok": ok})
+                meta = {"call_id": call["id"], "name": function["name"], "ok": ok}
+                if ok and function["name"] == "update_steps":
+                    meta["steps"] = clean_steps(parse_arguments(function["arguments"])["steps"])
+                self.store.add_message(chat_id, "tool", result, meta)
             if await self._commit(chat, f"step {step}"):
                 seen.clear()
         raise RunFailed(f"Stopped after {MAX_ROUNDS[kind]} steps. Send a message to continue.")
@@ -339,12 +386,15 @@ class Runner:
             return self.store.known_secrets
 
     async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
-                   schemas: list[dict], answer_tokens: int, step: int) -> tuple[str, list[dict]]:
+                   schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, list[dict]]:
         stream = self._stream
         if stream is None:
             from src.llm_core import stream_llm as stream
         live = self.live[chat["id"]]
-        live.update(activity="waiting for the model", text="", since=time.time())
+        live.update(activity="trying again, the model repeated itself" if again else "waiting for the model",
+                    text="", since=time.time())
+        if again:
+            messages = context.with_note(messages, _LOOP_NOTE)
         started, text, calls, usage = time.monotonic(), "", [], {}
         error = ""
         try:
@@ -363,11 +413,14 @@ class Runner:
                     usage = event.get("data") or {}
         except RunFailed as exc:
             error = str(exc)
+            if again and isinstance(exc, ModelLooped):
+                raise RunFailed("The model got stuck repeating itself, also on a second try. The work so far is kept. "
+                                "Send \"continue\" to go on, or give a smaller step.") from exc
             raise
         except asyncio.CancelledError:
             error = "stopped"
             if text.strip():
-                self.store.add_message(chat["id"], "assistant", text)
+                self.store.add_message(chat["id"], "assistant", text, {"stopped": True})
             raise
         finally:
             self.store.log(project["id"], chat["id"], "model", ok=not error, model=target.model, step=step,
@@ -394,6 +447,9 @@ class Runner:
                 result = await web.call(name, arguments)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
+            elif name == "update_steps" and chat["kind"] == "thread":
+                clean_steps(arguments.get("steps"))
+                result = "The user sees the list. Go on with the task."
             elif chat["kind"] == "main":
                 result = await self._main_tool(project, name, arguments)
             else:
@@ -439,7 +495,8 @@ class Runner:
             files = (await self.changes(chat))["files"]
             return (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\n"
                     f"{self._pull_text(chat)}\nTask: {task[:4000]}\n"
-                    f"Last answer: {answer[:6000]}\nChanged files: "
+                    f"Last answer: {answer[:6000]}\n"
+                    + "".join(f"Step: {step['text']}, {step['status']}\n" for step in _plan(messages)) + "Changed files: "
                     + (", ".join(item["path"] for item in files) or "none"))
         if name == "update_overview":
             overview = text("overview")
