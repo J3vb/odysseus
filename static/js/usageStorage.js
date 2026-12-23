@@ -318,6 +318,7 @@ function onSidebarClick(event) {
 function openUsage() {
   hideSidebarOnPhone();
   closeProjects();
+  document.dispatchEvent(new Event('usage-opened'));
   _body = h('div', { class: 'usage-body', role: 'tabpanel', id: 'usage-body', tabIndex: -1 });
   _view = h('main', { class: 'projects-view usage-view', id: 'usage-view', 'aria-label': 'Usage and storage' },
     h('header', { class: 'projects-head' },
@@ -325,7 +326,7 @@ function openUsage() {
         type: 'button', role: 'tab', class: 'projects-tab', id: `usage-tab-${id}`, 'data-tab': id, 'aria-controls': 'usage-body',
         onclick: () => showTab(id),
       }, label))),
-      iconButton('Close usage and storage', 'close', closeUsage)),
+      iconButton('Close usage and storage', 'close', leaveUsage)),
     _body);
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('usage-open');
@@ -345,15 +346,20 @@ function closeUsage() {
   markButtons();
 }
 
+function leaveUsage() {
+  closeUsage();
+  document.dispatchEvent(new Event('view-left'));
+}
+
 function init() {
   document.head.append(h('link', { rel: 'stylesheet', href: '/static/css/usage-storage.css' }));
   try {
     _choice = { ..._choice, ...JSON.parse(localStorage.getItem(CHOICE_KEY)) };
   } catch { /* a broken value, so the standard choice stays */ }
   if (!PERIODS.some(([id]) => id === _choice.period)) _choice.period = '30';
-  const toggle = () => (_view ? closeUsage() : openUsage());
+  const toggle = () => (_view ? leaveUsage() : openUsage());
   for (const id of BUTTONS) document.getElementById(id)?.addEventListener('click', toggle);
-  document.addEventListener('projects-opened', closeUsage);
+  for (const opened of ['projects-opened', 'dashboard-opened']) document.addEventListener(opened, closeUsage);
 }
 
 init();

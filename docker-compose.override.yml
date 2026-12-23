@@ -106,11 +106,11 @@ services:
       - ./routes/parameter_routes.py:/app/routes/parameter_routes.py:ro
       - ./static/js/parameters.js:/app/static/js/parameters.js:ro
       - ./static/css/parameters.css:/app/static/css/parameters.css:ro
-      # Dashboard, the start page.
+      # Dashboard, in the place of the empty chat.
       - ./core/database.py:/app/core/database.py:ro
       - ./routes/dashboard_routes.py:/app/routes/dashboard_routes.py:ro
-      - ./static/dashboard.html:/app/static/dashboard.html:ro
-      - ./static/js/chatRenderer.js:/app/static/js/chatRenderer.js:ro
+      - ./static/js/dashboard.js:/app/static/js/dashboard.js:ro
+      - ./static/css/dashboard.css:/app/static/css/dashboard.css:ro
 
   thread-commands:
     <<: *thread-commands

@@ -186,6 +186,7 @@ function initRailHoverLabels() {
     'rail-archive': 'Library',
     'rail-memory': 'Memory',
     'rail-notes': 'Notes',
+    'rail-dashboard': 'Dashboard',
     'rail-projects': 'Projects',
     'rail-skills': 'Skills',
     'rail-tasks': 'Tasks',
@@ -1258,15 +1259,6 @@ function initializeEventListeners() {
     '/gallery':  () => document.getElementById('tool-gallery-btn')?.click(),
     '/tasks':    () => document.getElementById('tool-tasks-btn')?.click(),
     '/library':  () => sessionModule && sessionModule.openLibrary && sessionModule.openLibrary(),
-    // The dashboard links to /chat?open=projects, settings or integrations.
-    '/chat':     () => {
-      const wanted = new URLSearchParams(window.location.search).get('open');
-      if (!wanted) return;
-      window.history.replaceState(null, '', window.location.pathname + window.location.hash);
-      if (wanted === 'projects') projectsModule.openProjects();
-      else if (wanted === 'settings') settingsModule.open();
-      else if (wanted === 'integrations') settingsModule.open('integrations');
-    },
   };
   const _opener = _routeOpen[urlPath];
   // Defer the opener — at this point in init, the modules whose handlers we
@@ -3447,6 +3439,14 @@ function initializeEventListeners() {
       await _handleNewChatAction();
     });
   }
+
+  // A question typed on the dashboard goes to a new chat.
+  document.addEventListener('dashboard-ask', async ({ detail }) => {
+    await _handleNewChatAction();
+    el('message').value = detail;
+    el('message').dispatchEvent(new Event('input', { bubbles: true }));
+    _submitChatFormDirect(el('chat-form'));
+  });
 
   // Mobile new chat button — always go to blank welcome screen.
   // The send path at chat.js:354 will auto-create a session using /api/default-chat

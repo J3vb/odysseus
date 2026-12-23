@@ -189,7 +189,7 @@ class UnraidStatus(unittest.TestCase):
         self.assertIn("7.2", _unraid(lambda query: httpx.Response(404))["reason"])
         moved = httpx.Response(302, headers={"location": "https://tower/graphql"})
         self.assertIn("https://tower/graphql", _unraid(lambda query: moved)["reason"])
-        self.assertIn("onverwacht", _unraid(lambda query: httpx.Response(200, text="<html>"))["reason"])
+        self.assertIn("unexpected", _unraid(lambda query: httpx.Response(200, text="<html>"))["reason"])
 
 
 class OwnCertificate(unittest.TestCase):

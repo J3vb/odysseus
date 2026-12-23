@@ -273,7 +273,7 @@ function needsUser(chat) {
   return chat.status === 'stopped' ? 'it has stopped' : 'read its answer';
 }
 
-function ago(seconds) {
+export function ago(seconds) {
   const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
   if (minutes < 1) return 'now';
   if (minutes < 60) return `${minutes}m`;
@@ -2338,7 +2338,7 @@ function buildView() {
       h('header', { class: 'projects-head' },
         h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
         button('New thread', () => show('new-thread'), { symbol: 'plus', 'data-part': 'new-thread' }),
-        iconButton('Close projects', 'close', closeProjects)),
+        iconButton('Close projects', 'close', leaveProjects)),
       h('div', { class: 'projects-note', role: 'status', 'data-part': 'note', hidden: true }),
       h('div', { class: 'projects-body', 'data-part': 'body' })));
 }
@@ -2407,6 +2407,34 @@ export function closeProjects() {
   renderNav();
 }
 
+// Closed by the user, without a choice of what comes next. The dashboard then shows itself when no chat is open.
+function leaveProjects() {
+  closeProjects();
+  document.dispatchEvent(new Event('view-left'));
+}
+
+// The threads of all projects that wait for the user or work, for the dashboard.
+export async function threadsNow() {
+  const { projects } = await api('/projects');
+  const live = projects.filter(project => !project.archived && (project.ready || project.active));
+  const lists = await Promise.all(live.map(async project => {
+    const { chats } = await api(`/projects/${project.id}`);
+    return chats.filter(chat => !chat.resolved).map(chat => ({ project, chat }));
+  }));
+  const row = ({ project, chat }, why) => ({
+    id: chat.id, title: chat.kind === 'thread' ? chat.title : 'Main chat', project: project.name, projectId: project.id,
+    why: capital(why), at: chat.updated_at, dot: dotKind(chat),
+  });
+  const newest = (a, b) => b.at - a.at;
+  const all = lists.flat();
+  return {
+    waiting: all.filter(({ chat }) => isAsking(chat) || isWaiting(chat) || isReady(chat)).map(item => row(item, isAsking(item.chat)
+      ? item.chat.question?.question || 'asks you something'
+      : isWaiting(item.chat) ? waitsFor(item.chat) : PULLS[item.chat.pull?.state]?.why || 'ready to merge')).sort(newest),
+    working: all.filter(({ chat }) => chat.kind === 'thread' && isBusy(chat)).map(item => row(item, STATUS_LABELS[item.chat.status])).sort(newest),
+  };
+}
+
 // A notification from Odysseus Companion links to its thread, see scripts/companion_projects.py.
 async function openLinkedThread() {
   const wanted = new URLSearchParams(window.location.search);
@@ -2423,7 +2451,7 @@ async function openLinkedThread() {
 
 export function initProjects() {
   for (const id of ['tool-projects-btn', 'rail-projects']) {
-    document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
+    document.getElementById(id)?.addEventListener('click', () => (_view ? leaveProjects() : openProjects()));
   }
   initNav();
   initGithubCard();
