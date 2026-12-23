@@ -195,7 +195,8 @@ def clean_suggestions(threads: Any) -> list[dict]:
         task = str(item.get("task") or "").strip()
         if not title or not task:
             raise ToolError("Every thread needs a title and a complete task")
-        result.append({"title": title[:80], "why": why[:_MAX_DETAIL_CHARS], "task": task, "chat_id": ""})
+        result.append({"title": title[:80], "why": why[:_MAX_DETAIL_CHARS], "task": task, "chat_id": "",
+                       "folder": str(item.get("folder") or "")})
     if not 1 <= len(result) <= MAX_SUGGESTIONS:
         raise ToolError(f"Suggest one to {MAX_SUGGESTIONS} threads")
     return result

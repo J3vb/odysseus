@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import context, library, memory, models
+from . import code_folders, context, library, memory, models
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .git_ops import Git, GitError, remove_folder
@@ -275,17 +276,20 @@ class Runner:
 
     def start_thread(self, project: dict, title: str, task: str,
                      endpoint_id: str = "", model: str = "", pictures: Iterable[tuple[str, bytes]] = (),
-                     meta: Optional[dict] = None) -> dict:
+                     meta: Optional[dict] = None, folder: str = "") -> dict:
         title, task = " ".join(title.split())[:80], task.strip()
         if not title or not task:
             raise ToolError("A thread needs a title and a task")
         self._check_archive(project["id"])
+        code = self.store.in_folder(project, folder)
+        if code is None or code["removed_at"]:
+            raise ToolError("This code folder is not in the project any more")
         waiting = [chat for chat in self.store.list_chats(project["id"])
                    if chat["kind"] == "thread" and chat["status"] in ACTIVE_STATUSES]
         if len(waiting) >= MAX_WAITING_THREADS:
             raise ToolError(f"There are already {len(waiting)} threads working or waiting")
         self.check_space()
-        chat = self.store.create_thread(project["id"], title, endpoint_id, model)
+        chat = self.store.create_thread(project["id"], title, endpoint_id, model, folder)
         self.store.update_chat(chat["id"], branch=f"odysseus/{_slug(title)}-{chat['id'][:6]}")
         self.send(chat["id"], task, meta, pictures)
         return self.store.get_chat(chat["id"])
@@ -352,7 +356,7 @@ class Runner:
     async def has_no_code(self, project: dict) -> bool:
         """A project that began without a code folder, and in which nothing was made yet."""
         own = os.path.join(self.store.folder, "repos", project["id"])
-        if project["repo_path"] != own or any(chat["base_commit"] for chat in self.store.list_chats(project["id"])):
+        if project["repo_path"] != own or any(chat["base_commit"] and not chat["folder"] for chat in self.store.list_chats(project["id"])):
             return False
         return await asyncio.to_thread(self.git.is_empty, own)
 
@@ -383,7 +387,9 @@ class Runner:
     async def delete_project(self, project: dict) -> None:
         """Remove a project from Odysseus. The user's code folder and GitHub stay as they are."""
         await self._stop_all(project["id"])
-        async with self.lock(project):
+        async with contextlib.AsyncExitStack() as locks:
+            for path in sorted({folder["repo_path"] for folder in self.store.code_folders(project, also_removed=True)}):
+                await locks.enter_async_context(self.lock({"repo_path": path}))
             empty = await self.has_no_code(project)
             if self._busy_chats(project["id"]):
                 raise Busy("A thread of this project does not stop yet. Try again in a moment.")
@@ -410,7 +416,7 @@ class Runner:
 
     async def _run(self, chat_id: str) -> None:
         chat = self.store.get_chat(chat_id)
-        project = self.store.get_project(chat["project_id"])
+        project = self.store.code_of(chat)
         try:
             if chat["kind"] == "main":
                 await self._work(project, chat)
@@ -424,7 +430,7 @@ class Runner:
                     if question:
                         self._finish(chat, ASKING, question["question"])
                         return
-                    if self.store.get_project(project["id"])["github_repo"]:
+                    if self.store.fresh(project)["github_repo"]:
                         self.live[chat_id].update(activity="sending the work to GitHub", since=time.time())
                         # A stop does not cut this short, else GitHub could have work that is not written down here.
                         await asyncio.shield(self.pulls.publish(project, chat_id))
@@ -522,11 +528,16 @@ class Runner:
             chat["endpoint_id"] or project[f"{kind}_endpoint_id"], chat["model"] or project[f"{kind}_model"])
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
-        files = FileTools(root, self.git, writable=kind == "thread")
+        folders = self.store.code_folders(project)
+        if kind == "main" and len(folders) > 1:
+            files = code_folders.ManyFolders({name: FileTools(folder["repo_path"], self.git, writable=False)
+                                              for name, folder in code_folders.named(folders).items()})
+        else:
+            files = FileTools(root, self.git, writable=kind == "thread")
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
-            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else code_folders.with_folder(MAIN_TOOLS, folders))
         can_run = await self.commands.available(project)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
@@ -540,7 +551,7 @@ class Runner:
         step, last_step, answered = 0, MAX_ROUNDS[kind], False
         while step < last_step:
             step += 1
-            project = self.store.get_project(project["id"])
+            project = self.store.fresh(project)
             calls, open_calls = open_calls, []
             if not calls:
                 if self._empty_inbox(chat_id, during=not answered):
@@ -552,6 +563,9 @@ class Runner:
                 documents = self.store.list_documents(project["id"])
                 if documents:
                     extra.append(library.prompt_part(documents))
+                if len(folders) > 1:
+                    extra.append(code_folders.prompt_main(folders) if kind == "main" else
+                                 code_folders.prompt_thread(folders, chat["folder"]))
                 if can_run:
                     extra += self.commands.home.prompt(project, kind)
                 others = self.messages.others(project) if kind == "main" else []
@@ -629,7 +643,7 @@ class Runner:
                     meta["ask"] = clean_question(arguments.get("question"), arguments.get("options"))
                     asked = True
                 if ok and function["name"] == "suggest_threads":
-                    meta["suggested"] = clean_suggestions(parse_arguments(function["arguments"]).get("threads"))
+                    meta["suggested"] = self._suggestions(project, parse_arguments(function["arguments"]))
                 self.store.add_message(chat_id, "tool", result, meta)
             if await self._commit(chat, f"step {step}"):
                 seen.clear()
@@ -798,6 +812,11 @@ class Runner:
         return [(picture["name"], content) for picture in (asked["meta"].get("pictures", []) if asked else [])
                 if (content := self._picture(picture["id"]))]
 
+    def _suggestions(self, project: dict, arguments: dict) -> list[dict]:
+        folders = self.store.code_folders(project)
+        return [{**item, "folder": code_folders.pick(folders, item["folder"])["folder"]}
+                for item in clean_suggestions(arguments.get("threads"))]
+
     def start_suggested(self, project: dict, message_id: int, index: Optional[int] = None) -> dict:
         """The user starts one thread that the main chat proposed, or all of them. Returns the changed message."""
         main = self.store.main_chat(project["id"])["id"]
@@ -813,7 +832,8 @@ class Runner:
         started = 0
         try:
             for item in chosen:
-                item["chat_id"] = self.start_thread(project, item["title"], item["task"], pictures=pictures)["id"]
+                item["chat_id"] = self.start_thread(project, item["title"], item["task"], pictures=pictures,
+                                                    folder=item.get("folder", ""))["id"]
                 self.messages.suggested(cause, item["chat_id"])
                 started += 1
         except ToolError as exc:
@@ -831,13 +851,14 @@ class Runner:
             return value
 
         if name == "suggest_threads":
-            return suggestions_text(clean_suggestions(arguments.get("threads")))
+            return suggestions_text(self._suggestions(project, arguments))
         main = self.store.main_chat(project["id"])["id"]
         if name == "start_thread":
             if self._last_from_user(main)["meta"].get("from") == "start":
                 raise ToolError("The user has not agreed to anything yet. Propose this with suggest_threads.")
+            folder = code_folders.pick(self.store.code_folders(project), arguments.get("folder"))["folder"]
             pictures = self._pictures_of_user(project)
-            chat = self.start_thread(project, text("title"), text("task"), pictures=pictures)
+            chat = self.start_thread(project, text("title"), text("task"), pictures=pictures, folder=folder)
             self.messages.hand_over(main, chat["id"])
             return (f"Thread started with id {chat['id']}. It reports back when it stops."
                     + (" It also got the pictures of the last message." if pictures else ""))
@@ -856,8 +877,10 @@ class Runner:
                     + ("It goes on with this and reports back when it stops." if now else "It reads this at its next step."))
         if name == "list_threads":
             threads = [chat for chat in self.store.list_chats(project["id"]) if chat["kind"] == "thread"]
+            folders = self.store.code_folders(project, also_removed=True)
+            where = {folder["folder"]: f"in {name}" for name, folder in code_folders.named(folders).items()} if len(folders) > 1 else {}
             return "\n".join(" | ".join(filter(None, (
-                chat["id"], self.display_status(chat), chat["title"], self._pull_text(chat), is_resolved(chat) and "resolved by the user"))) for chat in threads) or "[no threads yet]"
+                chat["id"], self.display_status(chat), chat["title"], where.get(chat["folder"]), self._pull_text(chat), is_resolved(chat) and "resolved by the user"))) for chat in threads) or "[no threads yet]"
         if name == "read_thread":
             chat = self._thread_of(project, text("thread_id"))
             messages = self.store.list_messages(chat["id"])

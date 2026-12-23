@@ -706,7 +706,7 @@ export function styledConfirm(message, { confirmText = 'Confirm', cancelText = '
           '<div class="modal-header"><h4 id="styled-confirm-title">Confirm</h4></div>' +
           '<div class="modal-body"><p id="styled-confirm-msg"></p></div>' +
           '<div class="modal-footer">' +
-            '<button id="styled-confirm-cancel"></button>' +
+            '<button id="styled-confirm-cancel" data-action="close"></button>' +
             '<button id="styled-confirm-alt" style="display:none;"></button>' +
             '<button id="styled-confirm-ok"></button>' +
           '</div>' +
