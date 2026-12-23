@@ -5,6 +5,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import threading
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -36,8 +38,8 @@ case "$1 $2" in
 "run --rm")
   for last; do :; done
   case "$*" in
-  *entrypoint=tar*) for word; do case "$word" in /backups/*) cp data/chats.txt "$BACKUPS/${word#/backups/}";; esac; done;;
-  *) cp "$BACKUPS/$last" data/chats.txt;;
+  *" backup "*) cp data/chats.txt "$BACKUPS/$last";;
+  *" restore "*) cp "$BACKUPS/$last" data/chats.txt;;
   esac;;
 esac
 exit 0
@@ -133,6 +135,48 @@ def test_check_and_install(world):
     calls = world.calls.read_text()
     assert calls.index("pause container") < calls.index("run --rm") < calls.index("unpause")
     assert "--force-recreate" in calls and "restart" not in calls
+
+
+def test_backup_works_while_companion_keeps_writing(tmp_path):
+    if sys.platform != "linux":
+        pytest.skip("runs the commands of the Linux container")
+    data, backups = tmp_path / "data", tmp_path / "backups"
+    for folder in (data / "chats", data / "local", backups):
+        folder.mkdir(parents=True)
+    for number in range(300):
+        (data / "chats" / str(number)).write_bytes(b"x" * 100_000)
+    (data / ".hidden").write_text("kept")
+    (data / "local" / "tool").write_text("not kept")
+    stop = threading.Event()
+
+    def companion():
+        while not stop.is_set():
+            (data / "laptop-meter.json.tmp").write_text("{}")
+            os.replace(data / "laptop-meter.json.tmp", data / "laptop-meter.json")
+
+    def run(script, name):
+        for path, real in (("/data", data), ("/backups", backups), ("/tmp/names", tmp_path / "names")):
+            script = script.replace(path, str(real))
+        return subprocess.run(["sh", "-c", script, "script", name], capture_output=True, text=True)
+
+    writer = threading.Thread(target=companion)
+    writer.start()
+    try:
+        results = [run(odysseus_update.BACK_UP, f"{number}.tar") for number in range(5)]
+    finally:
+        stop.set()
+        writer.join()
+    assert [(result.returncode, result.stderr) for result in results] == [(0, "")] * 5
+    with tarfile.open(backups / "4.tar") as archive:
+        names = archive.getnames()
+    assert {"./.hidden", "./chats/299"} <= set(names)
+    assert not any("laptop-meter" in name or "local" in name for name in names)
+
+    (data / ".hidden").write_text("broken")
+    (data / "app.db-wal").write_text("newer")
+    assert run(odysseus_update.RESTORE, "4.tar").returncode == 0
+    assert (data / ".hidden").read_text() == "kept"
+    assert not (data / "app.db-wal").exists()
 
 
 def test_broken_version_brings_back_the_old_version_and_data(world):
