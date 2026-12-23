@@ -9,6 +9,8 @@ import tempfile
 import time
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 if sys.platform != "linux":
     pytest.skip("Commands of threads run on Linux only", allow_module_level=True)
@@ -432,3 +434,61 @@ async def test_without_a_box_there_is_no_tool(places, repo, monkeypatch):  # noq
     assert "run_command" not in fake.requests[0][2]
     await runner.remove_clone(chat)
     assert os.listdir(f"{places}/gits") == [] and not os.path.exists(f"{places}/threads/{project['id']}/{chat['id']}")
+
+
+# API
+
+@pytest.fixture
+def client(thread, monkeypatch):
+    import routes.project_thread_routes as routes
+    who = {"name": "me"}
+    monkeypatch.setattr(routes, "require_user", lambda request: who["name"])
+    monkeypatch.setattr(routes, "owner_is_admin_or_single_user", lambda owner: True)
+    app = FastAPI()
+    app.include_router(routes.setup_project_thread_routes(runner=thread[0]))
+    with TestClient(app, base_url="http://test/") as api:
+        yield api, who, f"/api/project-threads/projects/{thread[1]['id']}"
+
+
+def until(ready):
+    end = time.monotonic() + 20
+    while not (value := ready()):
+        assert time.monotonic() < end
+        time.sleep(0.05)
+    return value
+
+
+@needs_box
+def test_api_question_and_answer(client, thread):
+    api, who, project = client
+    thread[2].script["thread"] = [[call("run_command", command="touch one.txt")], [{"delta": "Done"}]]
+    chat_id = api.post(f"{project}/threads", json={"title": "Ask", "task": "do it"}).json()["id"]
+    state = lambda: next(chat for chat in api.get(project).json()["chats"] if chat["id"] == chat_id)  # noqa: E731
+    asked = until(lambda: state()["asked"])
+    assert (asked["command"], asked["internet"], asked["always"]) == ("touch one.txt", False, ["touch one.txt"])
+
+    answer = f"/api/project-threads/chats/{chat_id}/command"
+    assert api.post(answer, json={"id": asked["id"], "answer": "yes"}).status_code == 422
+    assert api.post(answer, json={"id": "other", "answer": "once"}).status_code == 409
+    who["name"] = "other"
+    assert api.post(answer, json={"id": asked["id"], "answer": "once"}).status_code == 404
+    who["name"] = "me"
+    assert state()["status"] == "waiting"
+    assert api.post(answer, json={"id": asked["id"], "answer": "once"}).status_code == 200
+    until(lambda: state()["status"] == "done")
+    assert state()["asked"] is None
+    assert api.post(answer, json={"id": asked["id"], "answer": "once"}).status_code == 409
+
+
+@needs_box
+def test_api_rules(client):
+    api, who, project = client
+    assert api.get(f"{project}/commands").json() == {"ready": True, "internet_ready": True}
+    rules = api.get(project).json()["project"]["commands"]
+    assert rules == {"on": True, "ask": True, "always": list(ALWAYS), "never": list(NEVER)}
+    changed = api.patch(f"{project}/commands", json={"ask": False, "always": ["make  check", "make check"]}).json()["commands"]
+    assert changed == {"on": True, "ask": False, "always": ["make check"], "never": list(NEVER)}
+    assert api.patch(f"{project}/commands", json={"always": ["npm test && id"]}).status_code == 400
+    who["name"] = "other"
+    assert api.get(f"{project}/commands").status_code == 404
+    assert api.patch(f"{project}/commands", json={"ask": False}).status_code == 404
