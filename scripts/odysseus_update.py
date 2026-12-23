@@ -25,6 +25,8 @@ SOURCE = "https://github.com/J3vb/odysseus.git"
 BRANCH = "custom"
 FETCHED = "refs/odysseus-update/latest"
 SERVICE = "odysseus"
+# These run the commands of threads in Projects. Odysseus works without them.
+BOXES = ("thread-commands", "thread-commands-online")
 STATE_FILE = "odysseus-update.json"
 LOG_FILE = "odysseus-update.log"
 BACKUPS_KEPT = 3
@@ -86,6 +88,7 @@ class Updater:
         self.health_seconds = health_seconds
         self.pause = pause
         self.log = None
+        self.boxes_stopped = False
         self.state = self.load()
 
     # Files
@@ -206,6 +209,7 @@ class Updater:
             self.state["error"] = str(error)
         self.state["checked_at"] = time.time()
         self.save()
+        self.start_boxes()
 
     # Changing the version
 
@@ -243,6 +247,7 @@ class Updater:
             problem = self.problem()
             if problem:
                 raise UpdateError(problem)
+            self.stop_boxes()
             self.back_up(run)
             self.step(run, FETCH)
             self.move(target)
@@ -332,6 +337,33 @@ class Updater:
                     raise UpdateError("Odysseus does not answer.") from None
         self.note("Odysseus answers.")
 
+    def boxes(self):
+        services = self.compose("config", "--services", quiet=True).splitlines()
+        return [name for name in BOXES if name in services]
+
+    def stop_boxes(self):
+        """A command that goes on during the back-up would change files halfway through the copy."""
+        self.boxes_stopped = True
+        names = self.boxes()
+        if names:
+            self.compose("stop", *names)
+
+    def start_boxes(self, *options):
+        """Start what runs the commands of threads. An update never fails on this, the next check tries again."""
+        try:
+            names = self.boxes()
+            if not names:
+                return
+            # Docker would make a missing folder as root, and then the commands cannot use it.
+            for name in ("", "threads", "run", "run/offline", "run/online"):
+                folder = self.data / "project_threads" / name
+                if folder.is_symlink():
+                    raise UpdateError(f"{folder} is a link.")
+                folder.mkdir(mode=0o700, exist_ok=True)
+            self.compose("up", "-d", "--no-deps", "--pull", "never", *options, *names)
+        except (UpdateError, OSError) as error:
+            self.note(f"The commands of threads did not start: {error}")
+
     def restarts(self):
         container = self.container()
         if not container:
@@ -379,6 +411,9 @@ class Updater:
         self.end(run, "done")
 
     def end(self, run, status):
+        # Their program is mounted from this folder, so after a change they have to start again.
+        if self.boxes_stopped or run["step"] >= RESTART:
+            self.start_boxes("--force-recreate")
         run["status"] = status
         run["finished_at"] = time.time()
         try:

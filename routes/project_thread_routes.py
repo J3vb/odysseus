@@ -12,12 +12,12 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
-from src.project_threads import models
+from src.project_threads import commands, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
-from src.project_threads.store import ACTIVE_STATUSES, Store, redact
+from src.project_threads.store import OPEN_STATUSES, Store, redact
 from src.project_threads.tools import ToolError
 from src.tool_security import owner_is_admin_or_single_user
 
@@ -55,6 +55,18 @@ class MergeRules(BaseModel):
 
 class PullAction(BaseModel):
     action: Literal["retry", "close"]
+
+
+class CommandRules(BaseModel):
+    on: Optional[bool] = None
+    ask: Optional[bool] = None
+    always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+    never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class CommandAnswer(BaseModel):
+    id: str = Field(max_length=64)
+    answer: Literal["once", "always", "no"]
 
 
 class OwnWork(BaseModel):
@@ -123,7 +135,11 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 raise HTTPException(400, "This model is not available on a local model server")
 
     def show_project(project: dict) -> dict:
-        return {**project, "repo_path": shown_folder(project["repo_path"]),
+        always, never = commands.rules_of(project)
+        return {**{key: value for key, value in project.items() if not key.startswith("commands_")},
+                "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
+                             "always": always, "never": never},
+                "repo_path": shown_folder(project["repo_path"]),
                 "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
                 "known_checks": json.loads(project["known_checks"]),
                 "ignored_checks": json.loads(project["ignored_checks"])}
@@ -153,6 +169,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
         shown["pull"] = show_pull(chat)
+        asked = commands.Commands.asked(chat)
+        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
+            if chat["status"] == "waiting" and asked else None
         live = service().live.get(chat["id"])
         shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
         return shown
@@ -359,12 +378,45 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().pulls.wake()
         return show_project(service().store.get_project(project_id))
 
+    @router.get("/projects/{project_id}/commands")
+    async def commands_ready(request: Request, project_id: str):
+        """If commands can run on this computer now, without and with internet."""
+        project_for(request, project_id)
+        boxes = service().commands.boxes
+        return {"ready": await boxes.ready(), "internet_ready": await boxes.ready(internet=True)}
+
+    @router.patch("/projects/{project_id}/commands")
+    async def change_commands(request: Request, project_id: str, body: CommandRules):
+        project_for(request, project_id)
+        fields = {}
+        if body.on is not None:
+            fields["commands_on"] = int(body.on)
+        if body.ask is not None:
+            fields["commands_ask"] = int(body.ask)
+        try:
+            for name in ("always", "never"):
+                if getattr(body, name) is not None:
+                    fields[f"commands_{name}"] = json.dumps(commands.clean_rules(getattr(body, name)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        service().store.update_project(project_id, **fields)
+        return show_project(service().store.get_project(project_id))
+
+    @router.post("/chats/{chat_id}/command")
+    async def answer_command(request: Request, chat_id: str, body: CommandAnswer):
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().commands.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
     @router.post("/chats/{chat_id}/pull-request")
     async def pull_request(request: Request, chat_id: str, body: PullAction):
         project, chat = chat_for(request, chat_id)
         if chat["kind"] != "thread" or not project["github_repo"]:
             raise HTTPException(400, "This thread has no pull request")
-        if chat["status"] in ACTIVE_STATUSES:
+        if chat["status"] in OPEN_STATUSES:
             raise HTTPException(409, "This thread is still working")
         try:
             await getattr(service().pulls, body.action)(project, chat_id)

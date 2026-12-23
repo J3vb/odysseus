@@ -16,6 +16,12 @@ LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
+# Not finished: busy, or waiting for the user's answer about a command. That last one survives a restart.
+OPEN_STATUSES = (*ACTIVE_STATUSES, "waiting")
+
+# The start of the lists of commands that a project always and never allows.
+ALWAYS = ("npm test", "node --check", "node --test", "pytest", "python -m pytest", "git status", "git diff")
+NEVER = ("git push", "sudo")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -100,6 +106,11 @@ _ADDED_COLUMNS = (
     ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "commands_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_ask", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
+    ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
+    ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -245,7 +256,7 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.status = 'waiting' OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",

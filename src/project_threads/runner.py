@@ -12,11 +12,12 @@ import uuid
 from typing import AsyncIterator, Callable, Optional
 
 from . import context, models
-from .git_ops import Git, GitError
+from .commands import RUN_COMMAND, Commands, WaitForUser
+from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
 from .pulls import Busy, PullRequests
-from .store import ACTIVE_STATUSES, Store
+from .store import ACTIVE_STATUSES, OPEN_STATUSES, Store
 from .tools import MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS, FileTools, ToolError, parse_arguments
 
 logger = logging.getLogger(__name__)
@@ -87,13 +88,16 @@ class Runner:
         self.live: dict[str, dict] = {}
         self.pulls = PullRequests(self, connect)
         self.github_login = GithubLogin(store, connect)
+        self.commands = Commands(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
         return self._merge_locks.setdefault(project["repo_path"], asyncio.Lock())
 
     async def remove_clone(self, chat: dict) -> None:
-        await asyncio.to_thread(shutil.rmtree, self.clone_path(chat), ignore_errors=True)
+        clone = self.clone_path(chat)
+        for folder in (os.path.dirname(clone), self.git.git_folder(clone)):
+            await asyncio.to_thread(remove_folder, folder)
 
     def recover(self) -> None:
         for chat in self.store.stop_interrupted_chats():
@@ -114,14 +118,22 @@ class Runner:
 
     def send(self, chat_id: str, text: str, meta: Optional[dict] = None) -> dict:
         chat = self.store.get_chat(chat_id)
-        if chat["status"] in ACTIVE_STATUSES or chat_id in self._tasks:
+        if chat["status"] in ACTIVE_STATUSES or self.is_working(chat_id):
             raise Busy("This chat is still working. Wait until it is done, or stop it first.")
+        self.commands.withdraw(chat, "The user sent a message instead.")
         message = self.store.add_message(chat_id, "user", text, meta)
         if not meta and chat["pr_number"]:
             self.store.update_chat(chat_id, pr_tries=0, pr_approved=0)
         self.store.log(chat["project_id"], chat_id, "message", text=_short(text))
         self._launch(chat)
         return message
+
+    def is_working(self, chat_id: str) -> bool:
+        return chat_id in self._tasks
+
+    def resume(self, chat: dict) -> None:
+        """Go on after the user answered a question about a command."""
+        self._launch(chat)
 
     def start_thread(self, project: dict, title: str, task: str,
                      endpoint_id: str = "", model: str = "") -> dict:
@@ -158,6 +170,10 @@ class Runner:
         if task and not task.done():
             task.cancel()
             await asyncio.wait({task}, timeout=30)
+        chat = self.store.get_chat(chat_id)
+        if chat["status"] == "waiting":
+            self.commands.withdraw(chat, "The user stopped the thread.")
+            self._finish(chat, "stopped", "Stopped. The work so far is kept.")
 
     async def shutdown(self) -> None:
         await self.pulls.shutdown()
@@ -188,6 +204,10 @@ class Runner:
                         await asyncio.shield(self.pulls.publish(project, chat_id))
                     self._finish(chat, "done", answer)
                     self.pulls.wake()
+        except WaitForUser:
+            await self._commit_leftovers(chat, "before a question")
+            command = self.commands.asked(self.store.get_chat(chat_id))["command"]
+            self._finish(chat, "waiting", f"Wants to run a command: {command}")
         except asyncio.CancelledError:
             await asyncio.shield(self._commit_leftovers(chat, "stopped"))
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
@@ -272,30 +292,37 @@ class Runner:
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
         schemas = READ_TOOLS + SHOW_TOOLS + (WRITE_TOOLS if kind == "thread" else MAIN_TOOLS)
+        can_run = kind == "thread" and await self.commands.available(project)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
         seen: dict[str, int] = {}
+        if can_run:
+            schemas = [*schemas, RUN_COMMAND]
+            await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
+        open_calls = self.commands.open_calls(chat)
 
         for step in range(1, MAX_ROUNDS[kind] + 1):
             project = self.store.get_project(project["id"])
-            system = {"role": "system", "content": context.system_prompt(project, kind)}
+            system = {"role": "system", "content": context.system_prompt(project, kind, can_run)}
             history = context.to_model_messages(self.store.list_messages(chat_id))
             history = context.fit(history, budget - context.estimate_tokens([system]))
-            text, calls = await self._ask(project, chat, target, [system, *history], schemas, answer_tokens, step)
+            calls, open_calls = open_calls, []
             if not calls:
-                if not text.strip():
-                    raise RunFailed("The model gave an empty answer. Send a message to try again.")
-                self.store.add_message(chat_id, "assistant", text)
-                return text
-            self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
+                text, calls = await self._ask(project, chat, target, [system, *history], schemas, answer_tokens, step)
+                if not calls:
+                    if not text.strip():
+                        raise RunFailed("The model gave an empty answer. Send a message to try again.")
+                    self.store.add_message(chat_id, "assistant", text)
+                    return text
+                self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
             for call in calls:
                 function = call["function"]
                 signature = function["name"] + function["arguments"]
                 seen[signature] = seen.get(signature, 0) + 1
                 if seen[signature] > _SAME_CALL_LIMIT:
                     raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
-                result, ok = await self._call_tool(project, chat, files, function)
+                result, ok = await self._call_tool(project, chat, files, call)
                 self.store.add_message(chat_id, "tool", result, {
                     "call_id": call["id"], "name": function["name"], "ok": ok})
             if await self._commit(chat, f"step {step}"):
@@ -354,7 +381,8 @@ class Runner:
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
         } for index, call in enumerate(calls)]
 
-    async def _call_tool(self, project: dict, chat: dict, files: FileTools, function: dict) -> tuple[str, bool]:
+    async def _call_tool(self, project: dict, chat: dict, files: FileTools, call: dict) -> tuple[str, bool]:
+        function, ok = call["function"], True
         name = function["name"]
         self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
         started = time.monotonic()
@@ -366,9 +394,10 @@ class Runner:
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif chat["kind"] == "main":
                 result = await self._main_tool(project, name, arguments)
+            elif name == "run_command":
+                result, ok = await self.commands.call(project, chat, call, arguments)
             else:
                 raise ToolError(f"Tool {name} does not exist here")
-            ok = True
         except (ToolError, GitError) as exc:
             result, ok = f"Error: {exc}", False
         self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
@@ -424,7 +453,7 @@ class Runner:
     @staticmethod
     def display_status(chat: dict) -> str:
         merged = chat["merged_commit"] and chat["head_commit"] == chat["base_commit"]
-        return "merged" if merged and chat["status"] not in ACTIVE_STATUSES else chat["status"]
+        return "merged" if merged and chat["status"] not in OPEN_STATUSES else chat["status"]
 
     async def changes(self, chat: dict) -> dict:
         if not chat["base_commit"] or not os.path.isdir(self.clone_path(chat)):
@@ -433,12 +462,12 @@ class Runner:
 
     async def merge(self, project: dict, chat_id: str, expected_head: str) -> str:
         if project["github_repo"]:
-            if self.store.get_chat(chat_id)["status"] in ACTIVE_STATUSES:
+            if self.store.get_chat(chat_id)["status"] in OPEN_STATUSES:
                 raise Busy("This thread is still working")
             return await self.pulls.approve(project, chat_id, expected_head)
         async with self.lock(project):
             chat = self.store.get_chat(chat_id)
-            if chat["status"] in ACTIVE_STATUSES:
+            if chat["status"] in OPEN_STATUSES:
                 raise Busy("This thread is still working")
             if not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
                 raise GitError("There is nothing to merge")

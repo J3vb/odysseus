@@ -1,0 +1,379 @@
+"""Runs the commands of threads, closed off from Odysseus and from each other.
+
+This is the only program in a container of its own, see docker-compose.override.yml. The container
+has no data of Odysseus in it, and the one for normal commands has no network. In there, Landlock
+gives every command only its own copy of the code and its own home folder, so it cannot touch
+another thread. Without Landlock nothing runs.
+
+It uses only the standard library and is never imported by the rest of Odysseus, except by tests.
+
+    python -I box_server.py <threads folder> <folder for the socket>
+"""
+from __future__ import annotations
+
+import codecs
+import ctypes
+import hmac
+import json
+import os
+import re
+import resource
+import secrets
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+SOCKET, KEY = "box.sock", "key"
+MAX_SECONDS = 30 * 60
+MIN_FREE_BYTES = 3 * 1024**3
+MAX_FILE_BYTES = 4 * 1024**3
+MAX_OUTPUT_BYTES = 50 * 1024**2
+MAX_REQUEST_BYTES = 200_000
+_STOP_S = 10
+_FOLDER = re.compile(r"[A-Za-z0-9]+/[A-Za-z0-9]+")
+
+# Landlock, see https://docs.kernel.org/userspace-api/landlock.html
+_CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF = 444, 445, 446
+_NEEDED_VERSION = 3
+_EXECUTE, _WRITE, _READ, _LIST, _TRUNCATE = 1, 2, 4, 8, 1 << 14
+_EVERYTHING = (1 << 15) - 1
+_ON_FILES = _EXECUTE | _WRITE | _READ | _TRUNCATE
+_LOOK = _EXECUTE | _READ | _LIST
+SYSTEM_FOLDERS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/var/lib", "/var/cache")
+_NO_NEW_PRIVILEGES, _CHILD_SUBREAPER = 38, 36
+
+
+class _Ruleset(ctypes.Structure):
+    _fields_ = [("files", ctypes.c_uint64), ("network", ctypes.c_uint64), ("scoped", ctypes.c_uint64)]
+
+
+class _PathRule(ctypes.Structure):
+    _pack_ = 1
+    _layout_ = "ms"
+    _fields_ = [("allowed", ctypes.c_uint64), ("folder", ctypes.c_int32)]
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.syscall.restype = ctypes.c_long
+
+
+def _kernel(*arguments) -> int:
+    result = _libc.syscall(*(ctypes.c_long(value) if isinstance(value, int) else value for value in arguments))
+    if result < 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return result
+
+
+def _process_setting(option: int) -> None:
+    if _libc.prctl(option, ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)):
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def landlock_version() -> int:
+    try:
+        return _kernel(_CREATE_RULESET, None, 0, 1)
+    except OSError:
+        return 0
+
+
+def close_off(own: list[str]) -> None:
+    """From here on this process and its children reach only these folders and the programs of the system."""
+    version = landlock_version()
+    if version < _NEEDED_VERSION:
+        raise RuntimeError("This computer cannot close off commands (Landlock is missing)")
+    rules = _Ruleset(_EVERYTHING, 0, 3 if version >= 6 else 0)
+    size = 24 if version >= 6 else 16 if version >= 4 else 8
+    ruleset = _kernel(_CREATE_RULESET, ctypes.byref(rules), size, 0)
+    allowed = [(folder, _EVERYTHING) for folder in (*own, "/tmp", "/dev/shm")]
+    allowed += [(folder, _LOOK) for folder in SYSTEM_FOLDERS]
+    allowed.append(("/dev", _READ | _LIST | _WRITE | _TRUNCATE))
+    for path, access in allowed:
+        try:
+            folder = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(os.fstat(folder).st_mode):
+            access &= _ON_FILES
+        _kernel(_ADD_RULE, ruleset, 1, ctypes.byref(_PathRule(access, folder)), 0)
+        os.close(folder)
+    _process_setting(_NO_NEW_PRIVILEGES)
+    _kernel(_RESTRICT_SELF, ruleset, 0)
+    os.close(ruleset)
+
+
+def _environment(home: str) -> dict[str, str]:
+    tools = [f"{home}/.local/bin", f"{home}/.npm-global/bin"]
+    system = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+    # Where node lives when it is not in one of the folders above.
+    node = shutil.which("node")
+    return {
+        "PATH": ":".join(dict.fromkeys([*tools, *system, *([os.path.dirname(node)] if node else [])])),
+        "HOME": home, "TMPDIR": f"{home}/tmp", "USER": "odysseus", "LOGNAME": "odysseus",
+        "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1", "CI": "true",
+        "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "NPM_CONFIG_PREFIX": f"{home}/.npm-global", "NPM_CONFIG_UPDATE_NOTIFIER": "false", "NPM_CONFIG_FUND": "false",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Odysseus", "GIT_AUTHOR_EMAIL": "odysseus@localhost",
+        "GIT_COMMITTER_NAME": "Odysseus", "GIT_COMMITTER_EMAIL": "odysseus@localhost",
+    }
+
+
+# Inside one command
+
+def _children() -> list[int]:
+    me, found = os.getpid(), []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as handle:
+                    parent = handle.read().rpartition(")")[2].split()[1]
+            except (OSError, IndexError):
+                continue
+            if int(parent) == me:
+                found.append(int(name))
+    return found
+
+
+def _kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def supervise(repo: str, home: str, command: str) -> int:
+    """Run one command and end everything it started, also what it left behind in the background."""
+    _process_setting(_CHILD_SUBREAPER)
+    ready_to_stop = {signal.SIGTERM, signal.SIGCHLD}
+    signal.pthread_sigmask(signal.SIG_BLOCK, ready_to_stop)
+    child = os.fork()
+    if not child:
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, ready_to_stop)
+            os.setsid()
+            os.nice(5)
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
+            os.chdir(repo)
+            close_off([repo, home])
+            os.execve("/bin/bash", ["bash", "-c", command], _environment(home))
+        except BaseException as exc:
+            os.write(2, f"The command did not start: {exc}\n".encode())
+            os._exit(126)
+    code = 128 + signal.SIGTERM
+    while signal.sigwait(ready_to_stop) == signal.SIGCHLD:
+        done, status = 0, 0
+        while True:
+            try:
+                pid, value = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if not pid:
+                break
+            if pid == child:
+                done, status = pid, value
+        if done:
+            result = os.waitstatus_to_exitcode(status)
+            code = result if result >= 0 else 128 - result
+            break
+    while True:
+        for pid in _children():
+            _kill(pid)
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            return code
+
+
+# The server
+
+class Box:
+    def __init__(self, threads: str, folder: str) -> None:
+        self.threads = os.path.realpath(threads)
+        self.folder = folder
+        self.key = secrets.token_hex(32)
+        self._running: set[int] = set()
+        self._starting = threading.Lock()
+        self._listener: socket.socket | None = None
+
+    def listen(self) -> None:
+        if landlock_version() < _NEEDED_VERSION:
+            raise SystemExit("This computer cannot close off commands (Landlock is missing)")
+        _process_setting(_CHILD_SUBREAPER)
+        address = os.path.join(self.folder, SOCKET)
+        os.umask(0o077)
+        # Commands of threads can reach this socket too, but Landlock keeps the key away from them.
+        with open(os.path.join(self.folder, f"{KEY}.new"), "w", encoding="ascii") as handle:
+            handle.write(self.key)
+        os.replace(handle.name, os.path.join(self.folder, KEY))
+        try:
+            os.unlink(address)
+        except FileNotFoundError:
+            pass
+        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._listener.bind(address)
+        self._listener.listen(32)
+        os.umask(0o022)
+
+    def serve(self) -> None:
+        while True:
+            try:
+                connection, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
+
+    def close(self) -> None:
+        self._listener.close()
+        for pid in list(self._running):
+            _kill(pid)
+        self._kill_strays()
+
+    def _answer(self, connection: socket.socket) -> None:
+        with connection:
+            try:
+                connection.settimeout(30)
+                request = self._read(connection)
+                if not hmac.compare_digest(str(request.get("key", "")).encode(), self.key.encode()):
+                    self._send(connection, {"error": "wrong key"})
+                elif "command" not in request:
+                    self._send(connection, {"ready": True})
+                else:
+                    self._run(connection, request)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                try:
+                    self._send(connection, {"error": str(exc) or exc.__class__.__name__})
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _read(connection: socket.socket) -> dict:
+        data = b""
+        while not data.endswith(b"\n"):
+            part = connection.recv(65536)
+            if not part or len(data) > MAX_REQUEST_BYTES:
+                raise ValueError("The request is not complete")
+            data += part
+        request = json.loads(data)
+        if not isinstance(request, dict):
+            raise ValueError("The request is not valid")
+        return request
+
+    @staticmethod
+    def _send(connection: socket.socket, message: dict) -> None:
+        connection.sendall(json.dumps(message).encode() + b"\n")
+
+    def _places(self, folder: str) -> tuple[str, str]:
+        if not _FOLDER.fullmatch(folder):
+            raise ValueError("The folder is not valid")
+        place = os.path.join(self.threads, folder)
+        repo, home = os.path.join(place, "repo"), os.path.join(place, "home")
+        if os.path.realpath(repo) != repo or not os.path.isdir(repo):
+            raise ValueError("The copy of the code was not found")
+        os.makedirs(os.path.join(home, "tmp"), exist_ok=True)
+        if os.path.realpath(home) != home:
+            raise ValueError("The home folder is not valid")
+        return repo, home
+
+    def _free(self) -> int:
+        return shutil.disk_usage(self.threads).free
+
+    def _run(self, connection: socket.socket, request: dict) -> None:
+        repo, home = self._places(str(request["folder"]))
+        if self._free() < MIN_FREE_BYTES:
+            self._send(connection, {"code": None, "why": "space"})
+            return
+        deadline = time.monotonic() + max(1, min(int(request["seconds"]), MAX_SECONDS))
+        with self._starting:
+            process = subprocess.Popen(
+                [sys.executable, "-I", os.path.abspath(__file__), "--inside", repo, home, str(request["command"])],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True, env={"PATH": os.environ.get("PATH", os.defpath)})
+            self._running.add(process.pid)
+        why, asked_to_stop, seen, looked = "", 0.0, 0, 0.0
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        connected = True
+        try:
+            while True:
+                watched = [process.stdout, connection] if connected and not why else [process.stdout]
+                ready, _, _ = select.select(watched, [], [], 0.5)
+                if process.stdout in ready:
+                    data = os.read(process.stdout.fileno(), 32768)
+                    if not data:
+                        break
+                    seen += len(data)
+                    text = decoder.decode(data)
+                    if text and connected and seen <= MAX_OUTPUT_BYTES:
+                        try:
+                            self._send(connection, {"out": text})
+                        except OSError:
+                            connected = False
+                now, reason = time.monotonic(), ""
+                if connection in ready and not connection.recv(4096):
+                    reason = "stopped"
+                elif not connected:
+                    reason = "stopped"
+                elif now > deadline:
+                    reason = "time"
+                elif seen > MAX_OUTPUT_BYTES:
+                    reason = "output"
+                elif now - looked > 2:
+                    looked = now
+                    if self._free() < MIN_FREE_BYTES:
+                        reason = "space"
+                if reason and not why:
+                    why, asked_to_stop = reason, now
+                    process.terminate()
+                if why and now - asked_to_stop > _STOP_S:
+                    break
+        finally:
+            if process.poll() is None:
+                try:
+                    process.wait(2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            process.stdout.close()
+            with self._starting:
+                self._running.discard(process.pid)
+            self._kill_strays()
+        if connected:
+            self._send(connection, {"code": None if why else process.returncode, "why": why})
+
+    def _kill_strays(self) -> None:
+        """What is left when a command ended its own supervisor."""
+        with self._starting:
+            while strays := [pid for pid in _children() if pid not in self._running]:
+                for pid in strays:
+                    _kill(pid)
+                    try:
+                        os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+
+
+def main(arguments: list[str]) -> int:
+    if arguments[:1] == ["--inside"]:
+        return supervise(*arguments[1:])
+    box = Box(*arguments)
+    box.listen()
+
+    def stop(*_) -> None:
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print("Ready for commands", flush=True)
+    box.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
