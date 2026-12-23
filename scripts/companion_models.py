@@ -24,6 +24,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import companion_gpu
 from companion_downloads import (
     Cancelled,
     DownloadError,
@@ -32,7 +33,6 @@ from companion_downloads import (
     engine_files,
     model_files,
 )
-import companion_gpu
 from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_size, needs, overhead
 from laptop_meter import MemoryStatus
 
