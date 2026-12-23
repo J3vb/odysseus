@@ -36,6 +36,8 @@ _NOT_UP_TO_DATE = "Your code folder is not up to date with GitHub."
 MERGEABLE = ("green", "landing", "held")
 # The user can ask for a new try here.
 RETRY = ("failed", "conflict", "blocked", "closed", "")
+# A thread that the user put aside comes back for these.
+NEEDS_USER = ("green", "held", "failed", "conflict", "blocked")
 
 
 def _quiet(text: str) -> str:
@@ -164,6 +166,8 @@ class PullRequests:
             fields.setdefault("pr_problem", "")
         current = self._store.get_chat(chat["id"])
         fresh = {key: value for key, value in fields.items() if current[key] != value}
+        if fresh.get("pr_state") in NEEDS_USER:
+            fresh["resolved_at"] = 0
         if fresh:
             self._store.update_chat(chat["id"], **fresh)
         if "pr_state" in fresh:

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from typing import Any, Iterable, Optional
 
 LOG_KEEP_DAYS = 30
+RESOLVE_AFTER_S = 7 * 86400
 LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
@@ -105,6 +106,32 @@ CREATE TABLE IF NOT EXISTS notes (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notes_project ON notes(project_id, id);
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE (project_id, name)
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task TEXT NOT NULL,
+    repeat TEXT NOT NULL,
+    at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    target TEXT NOT NULL,
+    is_on INTEGER NOT NULL DEFAULT 1,
+    next_at REAL NOT NULL,
+    last_at REAL NOT NULL DEFAULT 0,
+    last_chat_id TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_project ON schedules(project_id, id);
 CREATE TABLE IF NOT EXISTS github_logins (
     owner TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -128,6 +155,7 @@ _ADDED_COLUMNS = (
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "skills", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
@@ -170,6 +198,18 @@ _CHAT_FIELDS = frozenset({
     "base_commit", "head_commit", "merged_commit", "summary", "change_count",
     *(column for table, column, _ in _ADDED_COLUMNS if table == "chats"),
 })
+
+_SCHEDULE_FIELDS = frozenset({
+    "task", "repeat", "at", "day", "zone", "target", "is_on", "next_at", "last_at", "last_chat_id", "note"})
+
+
+def is_resolved(chat: dict) -> bool:
+    """The user is done with this thread. A quiet one without open work gets there by itself after a week."""
+    if chat["resolved_at"]:
+        return True
+    return (chat["kind"] == "thread" and chat["status"] not in OPEN_STATUSES and chat["head_commit"] == chat["base_commit"]
+            and time.time() - chat["updated_at"] > RESOLVE_AFTER_S)
+
 
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
@@ -278,8 +318,8 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
-                "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
+                "COALESCE(SUM((c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')) AND c.resolved_at = 0), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
@@ -311,18 +351,26 @@ class Store:
     def delete_project(self, project_id: str) -> None:
         """Forget a project with everything that belongs to it, also its log."""
         shown = [item["id"] for item in self.list_shown_files(project_id)]
+        documents = [item["id"] for item in self.list_documents(project_id)]
         with self._db() as db:
             db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM documents WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM schedules WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)", (project_id,))
             db.execute("DELETE FROM chats WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         with self._log_db() as db:
             db.execute("DELETE FROM events WHERE project_id = ?", (project_id,))
-        for file_id in shown:
+        self._remove_files([self.shown_path(file_id) for file_id in shown]
+                           + [self.document_path(item, text) for item in documents for text in (False, True)])
+
+    @staticmethod
+    def _remove_files(paths: Iterable[str]) -> None:
+        for path in paths:
             try:
-                os.remove(self.shown_path(file_id))
+                os.remove(path)
             except OSError:
                 pass
 
@@ -365,16 +413,36 @@ class Store:
     def update_chat(self, chat_id: str, **fields: Any) -> None:
         self._update("chats", _CHAT_FIELDS, chat_id, fields)
 
-    def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict) -> None:
+    def mark_chat(self, chat_id: str, **fields: Any) -> None:
+        """Like update_chat, but this is no news: the chat keeps its place and its time."""
+        self._update("chats", _CHAT_FIELDS, chat_id, fields, news=False)
+
+    def delete_thread(self, chat_id: str) -> None:
+        """Forget a thread with its messages, pictures and log. What it used stays counted, under the main chat."""
+        chat = self.get_chat(chat_id)
+        main = self.main_chat(chat["project_id"])["id"]
+        with self._db() as db:
+            shown = [row["id"] for row in db.execute("SELECT id FROM shown_files WHERE chat_id = ?", (chat_id,))]
+            db.execute("UPDATE usage SET chat_id = ? WHERE chat_id = ?", (main, chat_id))
+            db.execute("UPDATE schedules SET last_chat_id = '' WHERE last_chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM shown_files WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+        with self._log_db() as db:
+            db.execute("DELETE FROM events WHERE chat_id = ?", (chat_id,))
+        self._remove_files(self.shown_path(file_id) for file_id in shown)
+
+    def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict, news: bool = True) -> None:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
         if not fields:
             return
+        if news:
+            fields = {**fields, "updated_at": time.time()}
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self._db() as db:
-            db.execute(f"UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ?",
-                       [*fields.values(), time.time(), row_id])
+            db.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", [*fields.values(), row_id])
 
     def stop_interrupted_chats(self) -> list[dict]:
         """Mark work that was busy when the server went down."""
@@ -495,6 +563,82 @@ class Store:
     def delete_note(self, project_id: str, note_id: int) -> None:
         with self._db() as db:
             db.execute("DELETE FROM notes WHERE id = ? AND project_id = ?", (note_id, project_id))
+
+    # Files that the user adds to a project
+
+    def document_path(self, document_id: str, text: bool = False) -> str:
+        """The file itself sits with the shown pictures, so a model can look at a picture in the same way."""
+        return self.shown_path(document_id) + (".txt" if text else "")
+
+    def add_document(self, project_id: str, name: str, kind: str, content: bytes, text: str = "") -> dict:
+        """Keep a file. One with the same name takes the place of the old one."""
+        document_id, now = uuid.uuid4().hex, time.time()
+        os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
+        with open(self.document_path(document_id), "wb") as handle:
+            handle.write(content)
+        if text:
+            with open(self.document_path(document_id, text=True), "w", encoding="utf-8", errors="replace", newline="") as handle:
+                handle.write(text)
+        with self._db() as db:
+            old = db.execute("SELECT id FROM documents WHERE project_id = ? AND name = ?", (project_id, name)).fetchone()
+            db.execute("DELETE FROM documents WHERE project_id = ? AND name = ?", (project_id, name))
+            db.execute("INSERT INTO documents (id, project_id, name, kind, size, created_at) VALUES (?,?,?,?,?,?)",
+                       (document_id, project_id, name, kind, len(content), now))
+        if old:
+            self._remove_files(self.document_path(old["id"], text) for text in (False, True))
+        return self.get_document(document_id)
+
+    def list_documents(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM documents WHERE project_id = ? ORDER BY name COLLATE NOCASE", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_document(self, document_id: str) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_documents(self, project_id: str, name: str) -> int:
+        """Delete one file, or a folder with everything in it."""
+        gone = [item["id"] for item in self.list_documents(project_id) if item["name"] == name or item["name"].startswith(f"{name}/")]
+        with self._db() as db:
+            db.executemany("DELETE FROM documents WHERE id = ?", [(document_id,) for document_id in gone])
+        self._remove_files(self.document_path(document_id, text) for document_id in gone for text in (False, True))
+        return len(gone)
+
+    # Scheduled tasks
+
+    def list_schedules(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM schedules WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def due_schedules(self, now: float) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM schedules WHERE is_on = 1 AND next_at <= ? ORDER BY next_at", (now,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_schedule(self, schedule_id: int) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+        return dict(row) if row else None
+
+    def save_schedule(self, project_id: str, schedule_id: int, fields: dict) -> dict:
+        if schedule_id:
+            self.update_schedule(schedule_id, **fields)
+            return self.get_schedule(schedule_id)
+        columns = ["project_id", "created_at", *fields]
+        with self._db() as db:
+            cursor = db.execute(f"INSERT INTO schedules ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                                [project_id, time.time(), *fields.values()])
+        return self.get_schedule(cursor.lastrowid)
+
+    def update_schedule(self, schedule_id: int, **fields: Any) -> None:
+        self._update("schedules", _SCHEDULE_FIELDS, schedule_id, fields, news=False)
+
+    def delete_schedule(self, schedule_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
 
     # Usage, kept when the log is cleaned up
 
