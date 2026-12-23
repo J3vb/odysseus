@@ -319,7 +319,7 @@ body.projects-open .chat-container { display: none; }
 .projects-log strong { font-weight: 600; color: inherit; }
 .projects-log-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
-.projects-form { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 480px; }
+.projects-form { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 480px; overflow-wrap: anywhere; }
 .projects-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .projects-field-input {
   width: 100%;

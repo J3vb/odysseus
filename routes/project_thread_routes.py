@@ -15,7 +15,7 @@ from src.auth_helpers import require_user
 from src.project_threads import models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
-from src.project_threads.pulls import MERGEABLE, RETRY
+from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
 from src.project_threads.store import ACTIVE_STATUSES, Store, redact
 from src.project_threads.tools import ToolError
@@ -45,6 +45,7 @@ class ProjectUpdate(BaseModel):
 
 class RepoLink(BaseModel):
     repo: str = Field(max_length=300)
+    branch: str = Field(default="", max_length=200)
 
 
 class MergeRules(BaseModel):
@@ -216,8 +217,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except GitError as exc:
             offline = any(word in str(exc) for word in ("resolve host", "connect to", "timed out", "took longer"))
             raise HTTPException(400, "GitHub could not be reached" if offline else NOT_FOUND) from exc
-        return {"repo": name, "branches": names, "default": first,
-                "folder": shown_folder(os.path.join(projects_folder(), name.split("/")[1]))}
+        folder = os.path.join(projects_folder(), name.split("/")[1])
+        current = await branch_here(folder, name)
+        return {"repo": name, "branches": names, "default": current if current in names else first,
+                "folder": shown_folder(folder), "exists": bool(current)}
+
+    async def branch_here(folder: str, name: str) -> str:
+        """The branch of a folder that already holds this repository, or ''."""
+        try:
+            current = await asyncio.to_thread(service().git.inspect, folder)
+            return current if name.casefold() in {repo.casefold() for repo in await repos_of(folder)} else ""
+        except GitError:
+            return ""
+
+    async def has_no_code(project: dict) -> bool:
+        """A project that began without a code folder, and in which nothing was made yet."""
+        own = os.path.join(service().store.folder, "repos", project["id"])
+        if project["repo_path"] != own or any(chat["base_commit"] for chat in service().store.list_chats(project["id"])):
+            return False
+        return await asyncio.to_thread(service().git.is_empty, own)
 
     def is_link(text: str) -> bool:
         return "github.com/" in text and not os.path.isabs(text.strip())
@@ -227,12 +245,19 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         git, name = service().git, clean_repo(link)
         github = github_for(owner, name)
         names, first = await asyncio.to_thread(git.branches, github.git_url, github.git_config())
-        branch = branch.strip() or first
-        if branch not in names:
-            raise GitError(f"{name} has no branch {branch}")
         parent = projects_folder()
         os.makedirs(parent, exist_ok=True)
         folder = os.path.join(parent, name.split("/")[1])
+        branch = branch.strip() or await branch_here(folder, name) or first
+        if branch not in names:
+            raise GitError(f"{name} has no branch {branch}")
+        if service().store.github_login(owner):
+            try:
+                await service().pulls.about(owner, name, branch)
+            except MakersBranch:
+                raise
+            except GithubError:
+                pass  # code of someone else can still be cloned
         if os.path.lexists(folder) and (not os.path.isdir(folder) or os.listdir(folder)):
             current = await asyncio.to_thread(git.inspect, folder)
             if name.casefold() not in {repo.casefold() for repo in await repos_of(folder)}:
@@ -255,11 +280,24 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                     pass
         return list(dict.fromkeys(found))
 
+    async def same_code(project: dict, repo: str) -> None:
+        """A folder with other code can never send its work to this repository."""
+        git, base = service().git, project["base_branch"]
+        await service().pulls.about(project["owner"], repo, base)
+        github = github_for(project["owner"], repo)
+        if not await asyncio.to_thread(github.branch_head, base):
+            return  # linking tells what is wrong
+        newest = await asyncio.to_thread(git.fetch_commit, project["repo_path"], github.git_url, github.git_config(), base)
+        if not await asyncio.to_thread(git.share_history, project["repo_path"], f"refs/heads/{base}", newest):
+            raise GitError(f"The code folder of this project holds something else than {repo}. "
+                           "Make a new project with the link of the repository.")
+
     @router.get("/projects/{project_id}/github")
     async def repositories_of_project(request: Request, project_id: str):
         project = project_for(request, project_id)
         try:
-            return {"repositories": await repos_of(project["repo_path"], project["base_branch"])}
+            return {"repositories": await repos_of(project["repo_path"], project["base_branch"]),
+                    "no_code": await has_no_code(project)}
         except GitError as exc:
             raise HTTPException(400, redact(str(exc))) from exc
 
@@ -268,9 +306,15 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         try:
             repo = clean_repo(body.repo)
-            await service().pulls.link(project, repo)
-        except GithubError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            if await has_no_code(project):
+                repo, folder, branch = await get_from_github(project["owner"], repo, body.branch)
+                await service().pulls.link({**project, "base_branch": branch}, repo)
+                service().store.move_project(project_id, folder, branch)
+            else:
+                await same_code(project, repo)
+                await service().pulls.link(project, repo)
+        except (GitError, GithubError) as exc:
+            raise HTTPException(400, redact(str(exc))) from exc
         updated = service().store.get_project(project_id)
         if project["github_repo"] and updated["github_repo"] != project["github_repo"]:
             service().store.forget_pulls(project_id)
