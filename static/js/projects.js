@@ -201,7 +201,7 @@ async function attempt(work) {
   }
 }
 
-const commands = commandParts({ h, button, api, attempt });
+const commands = commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current: () => _project });
 const projectMessages = messageParts({ h, api, attempt });
 const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
 
@@ -441,7 +441,7 @@ class ChatPane {
       this.foot = h('div', { class: 'projects-foot' }, this.toNewest, this.activity, this.question,
         this.composer = h('div', { class: 'projects-composer' }, this.tray.node,
           this.plus, this.picker, this.input, this.stopButton, this.sendButton),
-        this.archived));
+        this.archived, this.modeLine = h('div', { class: 'projects-mode-line' })));
     this.tray.listen(this.node, files => this.addFiles(files));
     // Text that is still growing, a picture that loads late and a chat that comes back on the screen all change a size.
     const sizes = new ResizeObserver(() => this.keepPlace());
@@ -1066,9 +1066,35 @@ function renderModelLine() {
   const line = part('model');
   if (!line) return;
   const model = _project?.main_model;
-  line.replaceChildren(statusDot(model ? 'merged' : 'idle'),
-    h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
+  const state = JSON.stringify([_project?.id, model, _project?.commands.on, _project?.commands.mode, isArchived()]);
+  if (line.dataset.state !== state) {
+    line.dataset.state = state;
+    line.replaceChildren(...[statusDot(model ? 'merged' : 'idle'),
+      h('span', { class: 'projects-muted' }, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
+  }
+  const inThread = _tab === 'thread' && _threadPane?.modeLine;
+  if (inThread && inThread.dataset.state !== state) {
+    inThread.dataset.state = state;
+    inThread.replaceChildren(...[modeButton()].filter(Boolean));
+  }
   renderNote();
+}
+
+const modeButton = () => _project && commands.modeButton(_project, project => {
+  if (_project?.id !== project.id) return;
+  _project = project;
+  renderModelLine();
+  if (part('rules')) commandSettings(part('rules'));
+  attempt(refresh); // an open question can be answered by this
+});
+
+function commandSettings(section) {
+  const own = _project.id;
+  commands.settings(section, _project, project => {
+    if (_project?.id !== own) return;
+    _project = project;
+    renderModelLine();
+  });
 }
 
 function renderNote() {
@@ -1771,10 +1797,8 @@ function renderSettings(body) {
     await loadProjects();
   });
   const own = _project.id;
-  const rules = h('section', { class: 'projects-form projects-github' });
-  commands.settings(rules, _project, project => {
-    if (_project?.id === own) _project = project;
-  });
+  const rules = h('section', { class: 'projects-form projects-github', 'data-part': 'rules' });
+  commandSettings(rules);
   const allowed = h('section', { class: 'projects-form projects-github' });
   connections.settings(allowed, own);
   const others = h('section', { class: 'projects-form projects-github' });
@@ -2288,7 +2312,7 @@ function buildView() {
     h('section', { class: 'projects-side is-chat', 'aria-label': 'Project chat' },
       h('header', { class: 'projects-head' }, picker, iconButton('Project settings', 'gear', () => _project && show('settings'))),
       h('div', { class: 'projects-chat', 'data-part': 'chat' }),
-      h('div', { class: 'projects-model projects-muted', 'data-part': 'model' })),
+      h('div', { class: 'projects-model', 'data-part': 'model' })),
     dividerNode(),
     h('section', { class: 'projects-side', 'aria-label': 'Threads and files' },
       h('header', { class: 'projects-head' },

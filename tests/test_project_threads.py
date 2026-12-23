@@ -1177,6 +1177,7 @@ def test_api_create_project_thread_and_merge(client, repo):
     assert api.post(base + "/projects", json={"name": "X", "endpoint_id": "e", "model": "cloud"}).status_code == 400
     assert api.post(base + "/projects", json={"name": "X", "repo_path": "/"}).status_code == 400
     project = api.post(base + "/projects", json={"name": "X", "endpoint_id": "e", "model": "m"}).json()
+    assert project["commands"]["mode"] == "approve"
     fake.script["thread"] = [[call("write_file", path="a.txt", content="hello\n")], [{"delta": "Made a.txt"}]]
     thread = api.post(f"{base}/projects/{project['id']}/threads", json={"title": "A", "task": "make a.txt"}).json()
     for _ in range(200):
