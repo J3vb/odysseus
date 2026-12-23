@@ -413,6 +413,39 @@ async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
     assert runner.store.get_chat(chat["id"])["status"] == "done"
 
 
+PLAN = [{"text": "Look at  the code", "status": "completed"}, {"text": "Change it", "status": "in progress"}, "Explain it"]
+
+
+async def test_a_thread_shows_its_steps(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[call("update_steps", steps=PLAN)], [call("update_steps", steps=[])], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    tools = [m["meta"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"]
+    assert tools[0]["steps"] == [{"text": "Look at the code", "status": "done"}, {"text": "Change it", "status": "doing"},
+                                 {"text": "Explain it", "status": "todo"}]
+    assert (tools[1]["ok"], "steps" in tools[1]) == (False, False)
+    fake.script["main"] = [[call("read_thread", thread_id=chat["id"])], [{"delta": "Fine"}]]
+    main = runner.store.main_chat(project["id"])
+    runner.send(main["id"], "How far is it?")
+    await settle(runner)
+    assert "Step: Change it, doing" in runner.store.list_messages(main["id"])[-2]["content"]
+    assert "update_steps" not in fake.requests[-1][2]
+
+
+async def test_a_thread_is_reminded_of_its_steps(setup):
+    runner, project, fake = setup
+    reads = [[call("search_files", text=f"word{index}")] for index in range(20)]
+    fake.script["thread"] = [*reads[:4], [call("update_steps", steps=PLAN)], *reads[4:11], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    notes = [index for index, (_, messages, _) in enumerate(fake.requests) if "Note from Odysseus" in str(messages[-1]["content"])]
+    assert notes == [3, 11]
+    assert "cannot follow" in fake.requests[3][1][-1]["content"]
+    assert "- Change it: doing" in fake.requests[11][1][-1]["content"]
+    assert "Note from Odysseus" not in str(runner.store.list_messages(chat["id"]))
+
+
 async def test_restart_marks_busy_chats(setup):
     runner, project, _ = setup
     thread = runner.store.create_thread(project["id"], "T")
