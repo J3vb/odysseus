@@ -22,6 +22,7 @@ from .github_login import GithubLogin
 from .pictures import Pictures
 from .project_messages import KIND as PROJECT, SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL, ProjectMessages, is_from_project
 from .pulls import Busy, PullRequests
+from .own_settings import KIND as SETTING, SCHEMAS as SETTING_TOOLS, OwnSettings, prompt as settings_prompt
 from .schedules import Schedules
 from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store, is_resolved
 from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, _cut,
@@ -148,6 +149,7 @@ class Runner:
         self.connections = Connections(self)
         self.messages = ProjectMessages(self)
         self.schedules = Schedules(self)
+        self.settings = OwnSettings(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -471,6 +473,7 @@ class Runner:
             self._finish(chat, WAITING, f"Wants to run a command: {asked['command']}" if asked["command"] else
                          f"Wants to use a connection: {asked['name']}" if asked["kind"] == CONNECTION else
                          f"Wants to send a message to {asked['to_name']}" if asked["kind"] == PROJECT else
+                         f"Asks before a change: {asked['name']}" if asked["kind"] == SETTING else
                          "Waits for free memory to make pictures. It goes on by itself.")
         except asyncio.CancelledError:
             await asyncio.shield(self._commit_leftovers(chat, "stopped"))
@@ -565,7 +568,7 @@ class Runner:
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
-            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else code_folders.with_folder(MAIN_TOOLS, folders))
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else code_folders.with_folder(MAIN_TOOLS, folders)) + SETTING_TOOLS[kind]
         can_run = await self.commands.available(project)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
@@ -587,7 +590,7 @@ class Runner:
                     last_step = step - 1 + MAX_ROUNDS[kind]
                     seen.clear()
                 skills = await asyncio.to_thread(memory.active_skills, project)
-                extra = memory.prompt_parts(self.store.list_notes(project["id"]), skills)
+                extra = [settings_prompt(kind), *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
                 if documents:
                     extra.append(library.prompt_part(documents))
@@ -800,6 +803,9 @@ class Runner:
             elif name == "ask_user":
                 clean_question(arguments.get("question"), arguments.get("options"))
                 result = "The user sees the question. The next message is the answer."
+            elif name in self.settings.names:
+                result, changed = self.settings.call(project, chat, call, arguments)
+                about.update(changed)
             elif chat["kind"] == "main" and name == MESSAGE_TOOL:
                 result, sent = self.messages.call(project, chat, call, arguments)
                 about.update(sent)

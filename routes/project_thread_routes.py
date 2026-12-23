@@ -111,6 +111,11 @@ class CommandAnswer(BaseModel):
     answer: Literal["once", "always", "no"]
 
 
+class SettingAnswer(BaseModel):
+    id: str = Field(max_length=64)
+    answer: Literal["yes", "no"]
+
+
 class ConnectionChoice(BaseModel):
     id: str = Field(max_length=100)
     on: bool
@@ -172,7 +177,7 @@ class Schedule(BaseModel):
     at: str = Field(pattern=r"^\d\d:\d\d$")
     day: str = Field(default="", max_length=10)
     zone: str = Field(max_length=100)
-    target: Literal["thread", "main"]
+    target: str = Field(pattern=r"^(thread|main|chat:[0-9a-f]{32})$")
 
 
 class Switch(BaseModel):
@@ -182,6 +187,7 @@ class Switch(BaseModel):
 class Message(BaseModel):
     text: str = Field(default="", max_length=_MAX_TEXT)
     pictures: Pictures
+    zone: str = Field(default="", max_length=100)
 
 
 class Note(BaseModel):
@@ -325,6 +331,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["memory"] = service().pictures.shown(chat)
         shown["connection"] = service().connections.question(chat)
         shown["outgoing"] = service().messages.question(chat)
+        shown["setting"] = service().settings.question(chat)
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""), "project": item["meta"].get("project"),
                            "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
@@ -633,6 +640,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(409, str(exc)) from exc
         return show_chat(service().store.get_chat(chat_id))
 
+    @router.post("/chats/{chat_id}/setting")
+    async def answer_setting(request: Request, chat_id: str, body: SettingAnswer):
+        """The user decides about a change that the chat wants to make in the settings."""
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().settings.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.post("/chats/{chat_id}/messages/{message_id}/undo")
+    async def undo_setting(request: Request, chat_id: str, message_id: int):
+        """Put back what a chat changed in the settings."""
+        project, chat = chat_for(request, chat_id)
+        try:
+            return service().settings.undo(project, chat, message_id)
+        except GitError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @router.get("/projects/{project_id}/messages")
     def message_rules(request: Request, project_id: str):
         """If this project and the others can write to each other, and which ones never ask any more."""
@@ -841,6 +867,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def save_schedule(project_id: str, body: Schedule, schedule_id: int = 0) -> dict:
         if not body.task.strip():
             raise HTTPException(400, "Write what has to be done")
+        if body.target.startswith(schedules.THREAD):
+            chat = service().store.get_chat(body.target[len(schedules.THREAD):])
+            if chat is None or chat["project_id"] != project_id or chat["kind"] != "thread":
+                raise HTTPException(400, "This thread is not in this project")
         try:
             saved = service().schedules.save(project_id, schedule_id, **{**body.model_dump(), "task": body.task.strip()})
         except ToolError as exc:
@@ -1057,6 +1087,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, "The message is empty")
         pictures = [picture.read() for picture in body.pictures]
         remember_typed(service().store, project["id"], body.text)
+        if body.zone and body.zone != project["zone"] and schedules.is_zone(body.zone):
+            service().store.update_project(project["id"], zone=body.zone)
         try:
             return service().tell(chat_id, body.text.strip(), pictures=pictures) or {"waiting": True}
         except Busy as exc:

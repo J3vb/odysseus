@@ -187,6 +187,7 @@ _ADDED_COLUMNS = (
     ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "zone", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "goal", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "main_thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("projects", "thread_thinking", "TEXT NOT NULL DEFAULT 'on'"),
@@ -538,6 +539,7 @@ class Store:
             db.execute("DELETE FROM shown_files WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+            db.execute("DELETE FROM schedules WHERE target = ?", (f"chat:{chat_id}",))
         with self._log_db() as db:
             db.execute("DELETE FROM events WHERE chat_id = ?", (chat_id,))
         self._remove_files(self.shown_path(file_id) for file_id in shown)
