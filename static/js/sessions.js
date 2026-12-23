@@ -977,6 +977,8 @@ function createSessionItem(s) {
   const folderItem = buildFolderSubmenu(s.id, s.folder, dropdown);
   dropdown.appendChild(copyItem);
   dropdown.appendChild(folderItem);
+  // projectMove.js adds "Move to project".
+  if (!isOpenClaw) document.dispatchEvent(new CustomEvent('session-menu', { detail: { session: s, dropdown, reload: loadSessions } }));
 
   // Separator before destructive actions
   const _sep = document.createElement('div');

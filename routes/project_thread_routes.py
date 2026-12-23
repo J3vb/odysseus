@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import code_folders, commands, home, library, memory, models, schedules
+from src.project_threads import code_folders, commands, home, library, memory, models, normal_chat, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
@@ -151,6 +151,11 @@ class ThreadCreate(BaseModel):
     model: str = Field(default="", max_length=300)
     folder: str = Field(default="", max_length=64)
     pictures: Pictures
+
+
+class MovedChat(BaseModel):
+    session_id: str = Field(min_length=1, max_length=200)
+    folder: str = Field(default="", max_length=64)
 
 
 class ChatUpdate(BaseModel):
@@ -975,6 +980,23 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         try:
             return show_chat(service().start_thread(
                 project, body.title, body.task, body.endpoint_id, body.model, pictures, folder=body.folder))
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/projects/{project_id}/moved")
+    async def move_chat(request: Request, project_id: str, body: MovedChat):
+        """Copy a normal chat to a new thread. The page then puts the chat itself in the archive."""
+        from src import agent_runs
+        project = project_for(request, project_id)
+        owner, session_id = project["owner"], body.session_id
+        title = await asyncio.to_thread(normal_chat.find, session_id, owner)
+        if title is None:
+            raise HTTPException(404, "This chat is not there any more")
+        if agent_runs.is_active(session_id):
+            raise HTTPException(409, "This chat is still answering. Wait until it is done.")
+        messages = normal_chat.read(session_id, owner, getattr(request.app.state, "upload_handler", None))
+        try:
+            return show_chat(await asyncio.to_thread(service().move_here, project, title, messages, body.folder))
         except ToolError as exc:
             raise HTTPException(400, str(exc)) from exc
 

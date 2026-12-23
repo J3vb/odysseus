@@ -76,6 +76,8 @@ services:
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
       - ./static/js/projectMessages.js:/app/static/js/projectMessages.js:ro
+      - ./static/js/projectMove.js:/app/static/js/projectMove.js:ro
+      - ./static/js/sessions.js:/app/static/js/sessions.js:ro
       - ./static/js/projectFiles.js:/app/static/js/projectFiles.js:ro
       - ./static/js/projectSchedules.js:/app/static/js/projectSchedules.js:ro
       - ./static/js/search-chat.js:/app/static/js/search-chat.js:ro
