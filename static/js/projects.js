@@ -940,7 +940,7 @@ function messageNode(message, first) {
 }
 
 function bubble(message) {
-  if (message.meta.answer_to || message.meta.from === 'start') return null; // the question shows it, or nobody wrote it
+  if (message.meta.answer_to || ['start', 'news'].includes(message.meta.from)) return null; // the question shows it, or nobody wrote it
   const pictures = (message.meta.pictures || []).map(({ id, name }) => {
     const file = _files.find(item => item.id === id);
     return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;

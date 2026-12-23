@@ -187,6 +187,7 @@ _ADDED_COLUMNS = (
     ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "news_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "zone", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "goal", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "main_thinking", "TEXT NOT NULL DEFAULT 'on'"),
@@ -517,6 +518,12 @@ class Store:
     def chats_with_inbox(self) -> list[str]:
         with self._db() as db:
             return [row["id"] for row in db.execute("SELECT id FROM chats WHERE inbox != '[]' AND kind = 'main'")]
+
+    def chats_with_news(self, before: float) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
+                "WHERE c.news_at > 0 AND c.news_at <= ? AND p.archived_at = 0", (before,))]
 
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")

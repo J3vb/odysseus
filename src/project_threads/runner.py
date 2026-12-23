@@ -22,6 +22,7 @@ from .github_login import GithubLogin
 from .pictures import Pictures
 from .project_messages import KIND as PROJECT, SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL, ProjectMessages, is_from_project
 from .pulls import Busy, PullRequests
+from .news import FROM as NEWS, ThreadNews
 from .own_settings import KIND as SETTING, SCHEMAS as SETTING_TOOLS, OwnSettings, prompt as settings_prompt
 from .schedules import Schedules
 from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store, is_resolved
@@ -150,6 +151,7 @@ class Runner:
         self.messages = ProjectMessages(self)
         self.schedules = Schedules(self)
         self.settings = OwnSettings(self)
+        self.news = ThreadNews(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -505,6 +507,7 @@ class Runner:
     def report(self, chat: dict, status: str, text: str) -> None:
         self.store.add_message(self.store.main_chat(chat["project_id"])["id"], "report", text,
                                {"chat_id": chat["id"], "title": chat["title"], "status": status})
+        self.news.reported(chat, status)
 
     async def _commit(self, chat: dict, note: str) -> bool:
         clone = self.clone_path(chat)
@@ -622,7 +625,8 @@ class Runner:
                                           room - len(pictures) * context.PICTURE_TOKENS, len(older))
                     if note:
                         history = context.with_note(history, note)
-                    request = (project, chat, target, [system, *history], tools, answer_tokens, step)
+                    asked_by = self._last_from_user(chat_id)["meta"].get("from")
+                    request = ({**project, "main_thinking": "off"} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
                         text, calls = await self._ask(*request)
                         break
@@ -641,6 +645,7 @@ class Runner:
                     self.store.add_message(chat_id, "assistant", text)
                     if kind == "main":
                         self.messages.give(chat_id, text)
+                        self.news.told(chat_id, stored[-1]["id"])
                     if self.store.get_chat(chat_id)["inbox"] != "[]":
                         answered = True
                         continue
@@ -780,6 +785,8 @@ class Runner:
         started = time.monotonic()
         try:
             arguments = parse_arguments(function["arguments"])
+            if chat["kind"] == "main":
+                self.news.check(name, self._last_from_user(chat["id"]))
             if name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
             elif name in added.names:
