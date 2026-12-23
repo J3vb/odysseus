@@ -89,7 +89,7 @@ def fit(size: int, room: int | None, gpu: dict | None) -> str:
     """Compare a model with the memory that is free now and with all the GPU has."""
     if not room or not gpu:
         return "unknown"
-    needed = size * 6 // 5 + OVERHEAD_BYTES
+    needed = size * 13 // 10 + OVERHEAD_BYTES
     if needed <= room:
         return "fits"
     return "later" if needed <= gpu["total_mb"] << 20 else "too_big"

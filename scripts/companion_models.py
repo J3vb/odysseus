@@ -693,10 +693,11 @@ class Models:
             return
         need, extra = self.library.need(name, entry)
         wanted = need["resident"] + extra + overhead(need["resident"])
-        for other in self.server.active():
-            if wanted <= self._measure():
+        for other in [*self._sleepers(), *self.server.active()]:
+            if wanted + sum(self._sleepers().values()) <= self._measure():
                 break
-            self.server.unload(other)
+            if other in self.server.active():
+                self.server.unload(other)
         free = self._memory()
         if wanted > free:
             raise ModelError(
@@ -706,6 +707,15 @@ class Models:
         self.library.set_context(name, entry, self._measure())
         self._renew()
         self.server.load(name)
+
+    def _sleepers(self):
+        """Return the sleeping models with the memory each takes back when it wakes up."""
+        known, states = self.library.ready(), self.server.models() or {}
+        return {
+            name: self.library.memory(name, known[name]) or 0
+            for name, status in states.items()
+            if status.get("value") == "sleeping" and name in known
+        }
 
     def _margin(self, build):
         """Return the MiB of graphics memory that only seems free, or None when unknown.
@@ -717,7 +727,7 @@ class Models:
         free = self.engine.gpu_free(build)
         if free is None:
             return None
-        usable = max(0, self._measure() - 2 * OVERHEAD_BYTES) * 5 // 6
+        usable = max(0, self._measure() - 2 * OVERHEAD_BYTES) * 10 // 13
         return max(0, free - usable // (1 << 20))
 
     def _run_ready(self):

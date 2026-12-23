@@ -56,6 +56,7 @@ class FakeServer:
         self.presets = folder / "presets.ini"
         self.running = False
         self.loaded = []
+        self.asleep = []
         self.calls = []
         self.broken = set()
         self.number = None
@@ -67,10 +68,13 @@ class FakeServer:
         return self.number
 
     def models(self):
-        return {name: {"value": "loaded"} for name in self.loaded} if self.running else None
+        if not self.running:
+            return None
+        asleep = dict.fromkeys(self.asleep, {"value": "sleeping"})
+        return {name: {"value": "loaded"} for name in self.loaded} | asleep
 
     def active(self):
-        return list(self.loaded)
+        return self.loaded + self.asleep
 
     def start(self, build, margin=0):
         self.calls.append(("start", build))
@@ -88,7 +92,7 @@ class FakeServer:
         self.loaded.append(name)
 
     def unload(self, name):
-        self.loaded.remove(name)
+        (self.loaded if name in self.loaded else self.asleep).remove(name)
 
 
 @pytest.fixture
@@ -154,8 +158,8 @@ def test_layers_without_a_conversation_are_not_counted(tmp_path):
 
 
 def test_estimate_is_close_to_what_was_measured(models):
-    measured = {"A": (20_516_000_000, 902_822_144, 11968, 262144, 29.6e9, 31.3e9)}
-    measured["B"] = (639_447_744, 0, 60928, 32768, 3.9e9, 4.5e9)
+    measured = {"A": (20_516_000_000, 902_822_144, 11968, 262144, 31.3e9, 33e9)}
+    measured["B"] = (639_447_744, 0, 60928, 32768, 3.7e9, 4.7e9)
     for name, (resident, extra, per_token, context, low, high) in measured.items():
         need = {"resident": resident, "per_token": per_token}
         files = [{"name": "mmproj-a.gguf", "size": extra}]
@@ -170,7 +174,7 @@ def test_other_files_are_refused(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("room", "size"), [(100 * GB, 131072), (4 * GB, 32768), (0, 8192)]
+    ("room", "size"), [(100 * GB, 131072), (4 * GB, 16384), (0, 8192)]
 )
 def test_conversation_length_follows_the_memory(room, size):
     need = {"resident": GB, "per_token": 40000, "longest": 131072}
@@ -258,7 +262,7 @@ def test_two_models_that_fit_are_loaded_together(models):
     models.handle({"action": "load", "model": "A"})
     models.handle({"action": "load", "model": "B"})
     assert models.server.loaded == ["A", "B"]
-    assert models.server.margin == 110000 - (36 - 3) * 1024 * 5 // 6
+    assert models.server.margin == 110000 - (36 - 3) * 1024 * 10 // 13
 
 
 def test_model_that_does_not_fit_next_to_another_replaces_it(models, monkeypatch):
@@ -270,11 +274,23 @@ def test_model_that_does_not_fit_next_to_another_replaces_it(models, monkeypatch
     assert models.server.loaded == ["B"]
 
 
+def test_sleeping_model_keeps_its_place_only_when_it_can_wake_up(models, monkeypatch):
+    monkeypatch.setattr(gguf, "LAZY_BYTES", 100 * GB)
+    for name, size in (("A", 20), ("B", 2), ("C", 1), ("D", 15)):
+        have(models, name, size * GB)
+    models.handle({"action": "load", "model": "C"})
+    models.server.asleep = ["A"]
+    models.handle({"action": "load", "model": "B"})
+    assert models.server.active() == ["C", "B", "A"]
+    models.handle({"action": "load", "model": "D"})
+    assert models.server.active() == ["C", "B", "D"]
+
+
 def test_model_that_never_fits_says_so(models, monkeypatch):
     monkeypatch.setattr(gguf, "LAZY_BYTES", 100 * GB)
     have(models, "A", 50 * GB)
     models.handle({"action": "load", "model": "A"})
-    assert "needs 62 GB of memory and 40 GB is free" in models.state()["error"]
+    assert "needs 66 GB of memory and 40 GB is free" in models.state()["error"]
     assert not models.server.loaded
 
 
