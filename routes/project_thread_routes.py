@@ -19,8 +19,9 @@ from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
-from src.project_threads.store import ACTIVE_STATUSES, Store, redact
+from src.project_threads.store import ASKING, OPEN_STATUSES, Store, redact
 from src.project_threads.tools import ToolError
+from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
 
 _MAX_TEXT = 100_000
@@ -105,6 +106,11 @@ class Message(BaseModel):
     pictures: Pictures
 
 
+class Answer(BaseModel):
+    message_id: int
+    option: int = Field(ge=0, le=3)
+
+
 class Merge(BaseModel):
     head_commit: str = Field(min_length=40, max_length=64)
 
@@ -181,6 +187,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
         shown["pull"] = show_pull(chat)
+        shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         live = service().live.get(chat["id"])
         shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
         return shown
@@ -385,8 +392,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project, chat = chat_for(request, chat_id)
         if chat["kind"] != "thread" or not project["github_repo"]:
             raise HTTPException(400, "This thread has no pull request")
-        if chat["status"] in ACTIVE_STATUSES:
-            raise HTTPException(409, "This thread is still working")
+        if chat["status"] in OPEN_STATUSES:
+            raise HTTPException(409, "This thread is still working, or waits for your answer")
         try:
             await getattr(service().pulls, body.action)(project, chat_id)
         except (Busy, GitError, GithubError) as exc:
@@ -515,6 +522,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
         pictures = [picture.read() for picture in body.pictures]
+        remember_typed(service().store, project_id, body.task)
         try:
             return show_chat(service().start_thread(
                 project, body.title, body.task, body.endpoint_id, body.model, pictures))
@@ -542,14 +550,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.post("/chats/{chat_id}/messages")
     async def send_message(request: Request, chat_id: str, body: Message):
-        chat_for(request, chat_id)
+        project, _ = chat_for(request, chat_id)
         if not body.text.strip() and not body.pictures:
             raise HTTPException(400, "The message is empty")
         pictures = [picture.read() for picture in body.pictures]
+        remember_typed(service().store, project["id"], body.text)
         try:
             return service().send(chat_id, body.text.strip(), pictures=pictures)
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/answer")
+    async def answer_question(request: Request, chat_id: str, body: Answer):
+        chat_for(request, chat_id)
+        try:
+            return service().answer(chat_id, body.message_id, body.option)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @router.post("/chats/{chat_id}/stop")
     async def stop_chat(request: Request, chat_id: str):

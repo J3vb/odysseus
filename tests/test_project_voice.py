@@ -283,6 +283,49 @@ def test_a_finished_thread_is_told_when_it_needs_the_user(world, news, pull, tol
     asyncio.run(run())
 
 
+def ask(world, chat_id):
+    threads = world.runner.store
+    threads.add_message(chat_id, "assistant", "", {"ask": {"question": "Welke kleur?", "options": [
+        {"label": "Groen", "detail": "", "recommended": True}, {"label": "Rood", "detail": "", "recommended": False}]}})
+    threads.update_chat(chat_id, status="asking")
+
+
+def test_a_question_of_a_thread_is_read_out_and_answered(world):
+    async def run():
+        thread = world.runner.store.create_thread(world.project["id"], "Knop")
+        world.stream.steps = [said("Welke kleur wil je?"), call("answer_thread", title="knop", answer="Groen"), said("Oke.")]
+        talk = world.talk()
+        ask(world, thread["id"])
+        await asyncio.sleep(0.05)
+        await answered(talk)
+        told = content(world.stream.requests[0][0])[-1]
+        assert told == '[News] Thread "Knop" asks the user: Welke kleur? Choices: Groen / Rood'
+        world.now += 5
+        await hear(talk, world, SPEAKS, heard("Groen"), QUIET)
+        await answered(talk)
+        (text, meta), = world.sent
+        assert text == "Groen" and meta["answer_to"] and meta["spoken"]
+        assert talk._answer_thread("Knop", "Rood").startswith("Error")
+        await talk.shutdown()
+    asyncio.run(run())
+
+
+def test_a_question_of_the_main_chat_is_read_out(world):
+    async def run():
+        world.stream.steps = [call("tell_main_chat", message="Knop"), said("Ik geef het door."), said("Welke kleur?")]
+        talk = world.talk()
+        await hear(talk, world, SPEAKS, heard("Knop"), QUIET)
+        await answered(talk)
+        world.now += 5
+        ask(world, world.main)
+        await asyncio.sleep(0.05)
+        await answered(talk)
+        assert content(world.stream.requests[-1][0])[-1] == \
+            "[News] The main chat asks the user: Welke kleur? Choices: Groen / Rood"
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_problems_are_shown_and_the_talk_goes_on(world):
     async def run():
         world.stream.steps = [[{"error": "no memory"}], said("Hallo.")]
