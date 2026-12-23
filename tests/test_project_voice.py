@@ -310,6 +310,18 @@ def test_a_question_of_a_thread_is_read_out_and_answered(world):
     asyncio.run(run())
 
 
+def test_voice_knows_the_memory_of_the_project(world):
+    async def run():
+        world.runner.store.add_note(world.project["id"], "Screen texts are in English.", "you")
+        world.stream.steps = [said("In het Engels.")]
+        talk = world.talk()
+        await hear(talk, world, SPEAKS, heard("In welke taal is het scherm?"), QUIET)
+        await answered(talk)
+        assert "Screen texts are in English." in world.stream.requests[0][0][0]["content"]
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_a_command_is_only_allowed_on_the_screen(world):
     async def run():
         thread = world.runner.store.create_thread(world.project["id"], "Knop")

@@ -273,6 +273,9 @@ class Conversation:
         parts = [PROMPT.format(name=project["name"])]
         if project["overview"].strip():
             parts.append("Project overview:\n" + project["overview"].strip()[:4000])
+        notes = [note["text"] for note in self._runner.store.list_notes(self.project_id)]
+        if notes:
+            parts.append("Memory of this project, only the main chat can change it:\n- " + "\n- ".join(notes))
         lines = []
         for chat in self._threads()[-15:]:
             pull = self._runner._pull_text(chat)
