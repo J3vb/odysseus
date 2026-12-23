@@ -96,12 +96,14 @@ _ADDED_COLUMNS = (
     ("projects", "github_repo", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "github_public", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "github_note", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "github_problem", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "pr_problem", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_head", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_since", "REAL NOT NULL DEFAULT 0"),
     ("chats", "pr_checks", "TEXT NOT NULL DEFAULT '[]'"),
@@ -316,6 +318,8 @@ class Store:
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO github_logins (owner, login, secret, created_at) VALUES (?,?,?,?)",
                        (owner, login, secret, time.time()))
+            db.execute("UPDATE projects SET github_note = '', github_problem = '' "
+                       "WHERE owner = ? AND github_problem = 'login'", (owner,))
 
     def github_login(self, owner: str) -> Optional[dict]:
         with self._db() as db:
@@ -333,7 +337,7 @@ class Store:
     def forget_pulls(self, project_id: str) -> None:
         """The numbers mean nothing in another repository."""
         with self._db() as db:
-            db.execute("UPDATE chats SET pr_number = 0, pr_state = '', pr_note = '', pr_head = '', pr_checks = '[]', "
+            db.execute("UPDATE chats SET pr_number = 0, pr_state = '', pr_note = '', pr_problem = '', pr_head = '', pr_checks = '[]', "
                        "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ?", (project_id,))
 
     def watched_pulls(self) -> list[dict]:

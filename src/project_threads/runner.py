@@ -104,7 +104,7 @@ class Runner:
     def clone_path(self, chat: dict) -> str:
         return os.path.join(self.store.folder, "threads", chat["project_id"], chat["id"], "repo")
 
-    def _check_space(self) -> None:
+    def check_space(self) -> None:
         free = shutil.disk_usage(self.store.folder).free
         if free < MIN_FREE_BYTES:
             raise ToolError(f"The disk is almost full: {free / 1024**3:.1f} GB free. "
@@ -132,7 +132,7 @@ class Runner:
                    if chat["kind"] == "thread" and chat["status"] in ACTIVE_STATUSES]
         if len(waiting) >= MAX_WAITING_THREADS:
             raise ToolError(f"There are already {len(waiting)} threads working or waiting")
-        self._check_space()
+        self.check_space()
         chat = self.store.create_thread(project["id"], title, endpoint_id, model)
         self.store.update_chat(chat["id"], branch=f"odysseus/{_slug(title)}-{chat['id'][:6]}")
         self.send(chat["id"], task)
@@ -239,14 +239,14 @@ class Runner:
         clone = self.clone_path(chat)
         if not os.path.isdir(clone):
             try:
-                self._check_space()
+                self.check_space()
             except ToolError as exc:
                 raise RunFailed(str(exc)) from exc
             self.live[chat["id"]]["activity"] = "copying the code"
             if chat["pr_number"]:
                 # The old branch and its pull request are finished, so new work gets its own.
                 branch = f"{re.sub(r'-n[0-9a-f]{4}$', '', chat['branch'])}-n{uuid.uuid4().hex[:4]}"
-                self.store.update_chat(chat["id"], branch=branch, pr_number=0, pr_state="", pr_note="", pr_head="",
+                self.store.update_chat(chat["id"], branch=branch, pr_number=0, pr_state="", pr_note="", pr_problem="", pr_head="",
                                        pr_checks="[]", pr_failure="", pr_tries=0, pr_turn=0, pr_approved=0)
                 chat = self.store.get_chat(chat["id"])
             await self.pulls.sync_before_copy(project)

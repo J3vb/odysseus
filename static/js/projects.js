@@ -569,9 +569,71 @@ function renderModelLine() {
   const model = _project?.main_model;
   line.replaceChildren(statusDot(model ? 'merged' : 'idle'),
     h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
+  renderNote();
+}
+
+function renderNote() {
   const note = part('note');
-  note.hidden = !_project?.github_note;
-  note.textContent = _project?.github_note ? `GitHub: ${_project.github_note}` : '';
+  const { github_note: text, github_problem: problem } = _project || {};
+  const inThread = _tab === 'thread' && chatById(_threadPane?.chatId)?.pull?.problem === problem;
+  const state = JSON.stringify([_project?.id, text, problem, inThread]);
+  if (note.dataset.state === state) return;
+  note.dataset.state = state;
+  note.hidden = !text;
+  note.replaceChildren(...[
+    text && h('div', { class: 'projects-note-line is-error' }, h('span', {}, `GitHub: ${text}`),
+      problem === 'login' && !inThread && signInButton(),
+      problem === 'folder' && !inThread && button('Solve this', event => {
+        event.currentTarget.remove();
+        note.append(ownWorkPanel());
+      })),
+  ].filter(Boolean));
+}
+
+const signInButton = () => button('Sign in again', () => settingsModule.open('integrations'), { kind: 'is-main' });
+
+// The code folder has work that GitHub does not have. The user chooses what happens with it.
+function ownWorkPanel() {
+  const project = _project;
+  const panel = h('section', { class: 'projects-own', 'aria-label': 'Your code folder and GitHub are out of step' },
+    h('div', { class: 'projects-muted' }, 'Looking at your code folder'));
+  const choice = (title, text, label, send, kind) => h('div', { class: 'projects-own-choice' },
+    h('div', {}, h('strong', {}, title), h('div', { class: 'projects-muted' }, text)),
+    button(label, () => solve(send), { kind }));
+  const solve = async send => {
+    for (const node of panel.querySelectorAll('button')) node.disabled = true;
+    const done = await attempt(() => api(`/projects/${project.id}/own-work`, 'POST', { send }));
+    for (const node of panel.querySelectorAll('button')) node.disabled = false;
+    if (done) uiModule.showToast(done.branch ? `Kept in the branch ${done.branch}` : 'Your code folder is up to date');
+    await attempt(refresh);
+  };
+  const show = ({ commits, files, changed }) => {
+    const waiting = _chats.some(chat => chat.pull?.problem === 'folder');
+    const total = commits.length + (changed.length ? 1 : 0);
+    if (!total) {
+      panel.replaceChildren(h('div', { class: 'projects-own-choice' }, h('div', {}, 'Your code folder has nothing of its own any more.'),
+        button(waiting ? 'Send again' : 'Get the newest code', () => solve(false), { kind: 'is-main' })));
+      return;
+    }
+    const rows = [
+      ...(changed.length ? [[`Not committed: ${changed.length === 1 ? changed[0] : `${changed.length} files`}`, 'now']] : []),
+      ...commits.map(item => [item.title, ago(item.when)]),
+    ];
+    const list = h('ul', {});
+    const fill = all => list.replaceChildren(...rows.slice(0, all ? undefined : 4).map(([title, when]) => h('li', {}, h('span', {}, title), h('span', { class: 'projects-muted' }, when))),
+      ...(!all && rows.length > 4 ? [h('li', {}, h('button', { type: 'button', class: 'projects-own-more', onclick: () => fill(true) }, `Show ${rows.length - 4} more`))] : []));
+    fill(false);
+    panel.replaceChildren(
+      h('h3', {}, 'Your code folder and GitHub are out of step'),
+      h('p', {}, 'Your folder has work that is not on GitHub. A pull request can only start from code that GitHub knows.'),
+      h('div', {}, h('div', { class: 'projects-muted' }, `Only in your folder: ${total} ${total === 1 ? 'change' : 'changes'}, ${files} ${files === 1 ? 'file' : 'files'}`), list),
+      choice('Set it aside', `Nothing is lost. It stays on this computer in a branch of its own. Your folder gets the newest code from GitHub${waiting ? ', and the waiting thread is sent' : ''}.`,
+        waiting ? 'Set aside and send' : 'Set aside', false, 'is-main'),
+      choice('Send it to GitHub too', `Also opens a pull request with this work.${_project.github_public ? ' The repository is public, so everyone can see it.' : ''}`,
+        'Open a pull request', true, ''));
+  };
+  api(`/projects/${project.id}/own-work`).then(show, error => panel.replaceChildren(h('div', { class: 'is-error', role: 'alert' }, error.message)));
+  return panel;
 }
 
 function toggleGroup(name) {
@@ -721,7 +783,8 @@ function renderThreadHead() {
   });
   const onChanges = _threadPane.view === 'changes';
   const canMerge = chat.has_changes && !isBusy(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
-  const retry = !isBusy(chat) && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
+  const problem = !isBusy(chat) && chat.pull?.problem;
+  const retry = !isBusy(chat) && problem !== 'folder' && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
   const canClose = !isBusy(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
   head.replaceChildren(...[
     h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
@@ -738,8 +801,10 @@ function renderThreadHead() {
       chat.pull?.number > 0 && h('span', {}, `into ${_project.base_branch}`),
       chat.has_changes && h('span', {}, changeText(chat)), select),
     pullPanel(chat),
+    problem === 'folder' && ownWorkPanel(),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
-      retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge ? '' : 'is-main' }),
+      problem === 'login' && signInButton(),
+      retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge || problem === 'login' ? '' : 'is-main' }),
       canClose && button('Close the pull request', () => closePull(chat))),
   ].filter(Boolean));
 }
@@ -747,7 +812,7 @@ function renderThreadHead() {
 function pullPanel(chat) {
   const { pull } = chat;
   if (!pull || pull.state === 'merged') return null;
-  const note = pull.note && pull.note !== 'Tests are green' && h('div', { class: 'projects-pull-note' }, pull.note);
+  const note = pull.note && pull.note !== 'Tests are green' && pull.problem !== 'folder' && h('div', { class: 'projects-pull-note' }, pull.note);
   const order = check => (check.counts ? { red: 0, wait: 1 }[check.state] ?? 2 : 3);
   const checks = [...pull.checks].sort((a, b) => order(a) - order(b));
   const counted = checks.filter(check => check.counts);
@@ -1312,7 +1377,7 @@ function buildView() {
         h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
         button('New thread', () => show('new-thread'), { symbol: 'plus', 'data-part': 'new-thread' }),
         iconButton('Close projects', 'close', closeProjects)),
-      h('div', { class: 'projects-note is-error', role: 'status', 'data-part': 'note', hidden: true }),
+      h('div', { class: 'projects-note', role: 'status', 'data-part': 'note', hidden: true }),
       h('div', { class: 'projects-body', 'data-part': 'body' })));
 }
 
