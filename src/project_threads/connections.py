@@ -107,7 +107,7 @@ class Connections:
             self._store.mark_chat(chat["id"], connections=chosen)
         else:
             self._store.update_project(chat["project_id"], connections=chosen)
-        self._store.log(chat["project_id"], chat["id"], KIND, text=f"The user turned a connection {'on' if on else 'off'}: {server_id}")
+        self._store.log(chat["project_id"], chat["id"], KIND, text=f"Turned a connection {'on' if on else 'off'}: {server_id}")
         return self.shown(self._store.get_chat(chat["id"]))
 
     def always(self, project: dict) -> list[dict]:

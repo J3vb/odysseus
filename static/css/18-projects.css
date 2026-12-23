@@ -267,6 +267,14 @@ body.projects-open .chat-container { display: none; }
 .is-failed > .projects-steps-mark { color: var(--color-error-light); }
 .projects-steps.is-auto .projects-step > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
 .projects-steps.is-auto .projects-step small { margin: 0; }
+.projects-changed { padding: 0 14px; border: 1px solid var(--projects-line); border-radius: 8px; }
+.projects-changed-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 0; }
+.projects-changed-row + .projects-changed-row { border-top: 1px solid var(--projects-line); }
+.projects-changed-row > div { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+.projects-changed-buttons { display: flex; gap: 8px; margin-left: auto; }
+.projects-changed-row strong { color: inherit; font-weight: 600; }
+.projects-changed-row small { display: block; margin-top: 2px; font-size: 12.5px; opacity: 0.75; }
+.projects-changed-row.is-undone > div { opacity: 0.7; }
 .projects-command { display: grid; gap: 12px; margin-bottom: 10px; padding: 14px 16px; border: 1px solid var(--warn); border-radius: 10px; }
 .projects-command h3 { margin: 0; font-size: 15px; font-weight: 600; opacity: 1; }
 .projects-command pre {
