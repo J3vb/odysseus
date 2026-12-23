@@ -30,7 +30,7 @@ LOOK_SECONDS = 1.0
 # The page sends sound all the time, also silence. Without it the page is closed.
 GONE_SECONDS = 20.0
 NEEDS_USER = ("green", "held", "failed", "conflict", "blocked", "closed")
-_SENTENCE = re.compile(r"(.+?[.!?:](?=\s)|.+?\n)", re.S)
+_SENTENCE = re.compile(r"(.+?[.!?](?=\s)|.+?\n)", re.S)
 
 PROMPT = """You are the voice of the project "{name}" in Odysseus. You have a spoken conversation with the user. What you write is read out loud, and what the user says reaches you through speech recognition, so a word can be wrong.
 - Answer in the language of the user, usually Dutch from Belgium. Use one to three short sentences, like in a normal conversation.
@@ -95,9 +95,7 @@ class Conversation:
         self._runner = runner
         self._store = store
         self._laptop = laptop
-        self._voice = voice
-        self._pause = PAUSES[pause]
-        self._tell_news = tell_news
+        self.change(voice, pause, tell_news)
         self._stream = stream or free_stream
         self._clock = clock
         main = runner.store.main_chat(self.project_id)
@@ -121,6 +119,9 @@ class Conversation:
         self._known = self._thread_states()
         self._hearing = asyncio.Lock()
         self._watcher = asyncio.create_task(self._watch())
+
+    def change(self, voice: str, pause: str, tell_news: bool) -> None:
+        self._voice, self._pause, self._tell_news = voice, PAUSES[pause], tell_news
 
     def _emit(self, kind: str, **content) -> None:
         if not self.ended:

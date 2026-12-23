@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from core.atomic_io import atomic_write_json
@@ -24,6 +24,7 @@ from src.tool_security import owner_is_admin_or_single_user
 # The page sends a quarter of a second at a time; this leaves room to catch up after a hiccup.
 MOST_SOUND_BYTES = 16_000 * 2 * 30
 PING_SECONDS = 10
+SAMPLE = "Dag, ik ben de stem van Odysseus. Zo klink ik als wij over je project praten."
 
 
 class VoiceRequest(BaseModel):
@@ -87,6 +88,11 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
             raise HTTPException(404, "This conversation has ended")
         return talk
 
+    def chosen() -> tuple[str, str, bool]:
+        wanted, voices = settings.read(), laptop.state()["voices"]
+        voice = wanted["voice"] if wanted["voice"] in voices else next(iter(voices), "")
+        return voice, wanted["pause"], wanted["news"]
+
     async def end(talk: Conversation) -> None:
         await talk.end()
         current.pop(talk.id, None)
@@ -116,7 +122,19 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
         if "voice" in values and values["voice"] not in laptop.state()["voices"]:
             raise HTTPException(422, "This voice is not on the laptop")
         settings.change(**values)
+        for talk in current.values():
+            talk.change(*chosen())
         return get_state(request)
+
+    @router.post("/voices/{voice}")
+    async def let_hear(request: Request, voice: str) -> Response:
+        user(request)
+        if voice not in laptop.state()["voices"]:
+            raise HTTPException(404, "This voice is not on the laptop")
+        try:
+            return Response(await laptop.speak(SAMPLE, voice), media_type="audio/wav")
+        except VoiceError as error:
+            raise HTTPException(502, str(error)) from error
 
     @router.get("/projects/{project_id}")
     def list_conversations(request: Request, project_id: str) -> dict:
@@ -126,10 +144,9 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
     @router.post("/projects/{project_id}")
     async def begin(request: Request, project_id: str) -> dict:
         project = project_for(request, project_id)
-        chosen, state = settings.read(), laptop.state()
+        state = laptop.state()
         if state["status"] != "running" or not state["voices"]:
             raise HTTPException(409, "Voice is not running on the laptop")
-        voice = chosen["voice"] if chosen["voice"] in state["voices"] else state["voices"][0]
         # The laptop hears one conversation at a time.
         async with starting:
             for talk in list(current.values()):
@@ -139,7 +156,7 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
             except VoiceError as error:
                 raise HTTPException(502, str(error)) from error
             store().forget_deleted(service().store.get_project)
-            talk = Conversation(project, service(), store(), laptop, voice, chosen["pause"], chosen["news"], **options)
+            talk = Conversation(project, service(), store(), laptop, *chosen(), **options)
             current[talk.id] = talk
         return {"id": talk.id}
 

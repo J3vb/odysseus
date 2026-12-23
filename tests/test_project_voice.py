@@ -309,6 +309,18 @@ def test_a_closed_page_or_a_deleted_project_ends_the_talk(world):
     asyncio.run(run())
 
 
+def test_settings_also_change_a_talk_that_goes_on(world):
+    async def run():
+        world.stream.steps = [said("Ja.")]
+        talk = world.talk()
+        talk.change("rdh", "quick", False)
+        await hear(talk, world, SPEAKS, heard("Dag", quiet=0.8))
+        await answered(talk)
+        assert world.laptop.spoken == ["Ja."]
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_what_is_read_out_loud():
     assert voice.speakable("# Kop\n- **Klaar**, zie [de knop](http://x/y) `a_b`") == "Kop Klaar, zie de knop ab"
     assert voice.speakable("Kijk:\n```py\nx = 1\n```\nklaar") == "Kijk: klaar"
@@ -420,6 +432,9 @@ def test_settings_requests_and_a_laptop_that_fails(world, api):
     assert world.laptop.asked == ("install", {"voice": "rdh"})
     project = f"{base}/projects/{world.project['id']}"
     talk = client.post(project).json()["id"]
+    assert client.patch(f"{base}/settings", json={"voice": "nathalie", "pause": "quick"}).status_code == 200
+    assert client.post(f"{base}/voices/nathalie").content[:4] == b"RIFF"
+    assert client.post(f"{base}/voices/other").status_code == 404
     assert client.post(f"{base}/talks/{talk}/sound", content=b"\0" * (16_000 * 61)).status_code == 413
     world.laptop.fails = "it stopped"
     assert client.post(f"{base}/talks/{talk}/sound", content=b"\0\0").status_code == 502
