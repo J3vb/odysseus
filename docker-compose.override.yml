@@ -73,6 +73,7 @@ services:
       - ./static/sw.js:/app/static/sw.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
+      - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
       - ./static/js/projectFiles.js:/app/static/js/projectFiles.js:ro
       - ./static/js/projectSchedules.js:/app/static/js/projectSchedules.js:ro
       - ./static/js/search-chat.js:/app/static/js/search-chat.js:ro

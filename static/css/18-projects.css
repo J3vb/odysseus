@@ -200,6 +200,53 @@ body.projects-open .chat-container { display: none; }
 .projects-ask-option em { font-style: normal; font-size: 12px; color: var(--red); white-space: nowrap; }
 .projects-ask-option small, .projects-ask.is-answered small { display: block; margin-top: 2px; }
 .projects-ask.is-answered { flex-direction: row; align-items: flex-start; }
+.projects-foot > div > .projects-ask { margin-bottom: 10px; }
+.projects-ask-what { max-height: 32vh; overflow-y: auto; font-size: 13px; }
+.projects-ask-what strong { color: inherit; font-weight: 600; }
+.projects-ask-what dl { display: grid; grid-template-columns: fit-content(40%) 1fr; gap: 4px 12px; margin: 6px 0 0; }
+.projects-ask-what dt { opacity: 0.7; overflow-wrap: anywhere; }
+.projects-ask-what dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.projects-suggested { overflow: hidden; border: 1px solid var(--projects-line); border-radius: 10px; }
+.projects-suggested h4 { margin: 0; padding: 12px 14px 4px; font-size: 13px; font-weight: 600; opacity: 0.75; }
+.projects-suggested > div { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+.projects-suggested > div + div, .projects-suggested footer { border-top: 1px solid var(--projects-line); }
+.projects-suggested > div > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.projects-suggested strong { display: block; color: inherit; font-weight: 600; }
+.projects-suggested > div > span small { display: block; margin-top: 2px; font-size: 13px; line-height: 1.4; opacity: 0.7; }
+.projects-suggested-start { border: 1px solid var(--projects-line); }
+.projects-suggested footer { display: flex; justify-content: flex-end; padding: 10px 14px; }
+
+/* The menu behind the + of a chat */
+.projects-plus {
+  position: absolute;
+  z-index: 9;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: min(330px, 100%);
+  max-height: min(420px, 60vh);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 6px;
+  border: 1px solid var(--projects-line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 10px 30px color-mix(in srgb, black 50%, transparent);
+}
+.projects-plus-file { width: 100%; min-height: 38px; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
+.projects-plus-file:hover { background: var(--projects-raise); }
+.projects-plus h4 { margin: 4px 0 0; padding: 10px 10px 4px; border-top: 1px solid var(--projects-line); font-size: 12px; font-weight: 600; opacity: 0.75; }
+.projects-plus-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; }
+.projects-plus-row > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.projects-plus small { font-size: 12px; line-height: 1.4; opacity: 0.75; }
+.projects-plus-row small { display: block; margin-top: 1px; }
+.projects-plus-list > small { display: block; padding: 6px 10px 10px; }
+.projects-plus small button { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+
+.projects-foot.is-archived > :not(.projects-archived, .projects-newest) { display: none; }
+.projects-archived { margin-bottom: 10px; }
+.projects-archived .projects-btn { align-self: flex-start; }
+.projects-view.is-archived .projects-more { display: none; }
 
 .projects-steps { padding: 12px 14px; border: 1px solid var(--projects-line); border-radius: 10px; }
 .projects-steps > [role=list] { display: flex; flex-direction: column; gap: 9px; }
@@ -253,6 +300,7 @@ body.projects-open .chat-container { display: none; }
 .projects-plain { white-space: pre-wrap; }
 .projects-activity { min-height: 18px; margin-bottom: 6px; font-size: 12px; opacity: 0.75; }
 .projects-composer {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
@@ -272,6 +320,7 @@ body.projects-open .chat-container { display: none; }
   resize: none;
   outline: none !important;
 }
+.projects-input:hover { background: transparent; }
 .projects-input::placeholder { color: var(--fg); opacity: 0.6; }
 .projects-tray { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; padding: 2px; }
 .projects-tray:empty { display: none; }
@@ -660,6 +709,10 @@ textarea.projects-field-input { resize: vertical; }
   cursor: pointer;
 }
 .projects-nav-more:hover { background: transparent; opacity: 1; }
+.projects-nav-archive { display: flex; align-items: center; justify-content: space-between; }
+.projects-nav-archive.is-folded svg { transform: rotate(-90deg); }
+#projects-nav-list .list-item.is-archived { padding-left: 22px; opacity: 0.65; }
+#projects-nav-list .list-item.is-archived:is(:hover, .active, :focus-within) { opacity: 1; }
 #rail-projects.has-ready { opacity: 0.8; }
 #rail-projects.has-ready::before {
   content: '';

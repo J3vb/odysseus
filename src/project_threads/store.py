@@ -169,6 +169,10 @@ _ADDED_COLUMNS = (
     ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "skills", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
+    ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -393,9 +397,9 @@ class Store:
         now = time.time()
         with self._db() as db:
             db.execute(
-                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (chat_id, project_id, "thread", title, endpoint_id, model, now, now))
+                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, connections, created_at, updated_at) "
+                "SELECT ?, id, 'thread', ?, ?, ?, connections, ?, ? FROM projects WHERE id = ?",
+                (chat_id, title, endpoint_id, model, now, now, project_id))
         return self.get_chat(chat_id)
 
     def list_chats(self, project_id: str) -> list[dict]:
@@ -416,12 +420,13 @@ class Store:
             rows = db.execute(
                 "SELECT c.*, p.name AS project_name, COALESCE((SELECT m.id FROM messages m WHERE m.chat_id = c.id "
                 "AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS turn "
-                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread'").fetchall()
+                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread' AND p.archived_at = 0").fetchall()
         return [dict(row) for row in rows]
 
     def waiting_chats(self) -> list[dict]:
         with self._db() as db:
-            rows = db.execute("SELECT * FROM chats WHERE status = ?", (WAITING,)).fetchall()
+            rows = db.execute("SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
+                              "WHERE c.status = ? AND p.archived_at = 0", (WAITING,)).fetchall()
         return [dict(row) for row in rows]
 
     def main_chat(self, project_id: str) -> dict:
@@ -531,7 +536,7 @@ class Store:
         """Threads with a pull request to look at, oldest first."""
         with self._db() as db:
             rows = db.execute(
-                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.github_repo != '' "
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.github_repo != '' AND p.archived_at = 0 "
                 f"AND c.pr_number > 0 AND c.pr_state IN ({', '.join('?' * len(WATCHED))}) ORDER BY c.pr_number",
                 WATCHED).fetchall()
         return [dict(row) for row in rows]
@@ -546,6 +551,15 @@ class Store:
                 (chat_id, role, content, json.dumps(meta or {}), now))
         return {"id": cursor.lastrowid, "chat_id": chat_id, "role": role, "content": content,
                 "meta": meta or {}, "created_at": now}
+
+    def get_message(self, chat_id: str, message_id: int) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM messages WHERE id = ? AND chat_id = ?", (message_id, chat_id)).fetchone()
+        return {**dict(row), "meta": json.loads(row["meta"])} if row else None
+
+    def change_message(self, message_id: int, content: str, meta: dict) -> None:
+        with self._db() as db:
+            db.execute("UPDATE messages SET content = ?, meta = ? WHERE id = ?", (content, json.dumps(meta), message_id))
 
     def list_messages(self, chat_id: str, after: int = 0) -> list[dict]:
         with self._db() as db:
@@ -661,7 +675,8 @@ class Store:
 
     def due_schedules(self, now: float) -> list[dict]:
         with self._db() as db:
-            rows = db.execute("SELECT * FROM schedules WHERE is_on = 1 AND next_at <= ? ORDER BY next_at", (now,)).fetchall()
+            rows = db.execute("SELECT s.* FROM schedules s JOIN projects p ON p.id = s.project_id "
+                              "WHERE s.is_on = 1 AND s.next_at <= ? AND p.archived_at = 0 ORDER BY s.next_at", (now,)).fetchall()
         return [dict(row) for row in rows]
 
     def get_schedule(self, schedule_id: int) -> Optional[dict]:
