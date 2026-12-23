@@ -838,6 +838,10 @@ from routes.calendar_routes import setup_calendar_routes
 calendar_router = setup_calendar_routes(upload_handler=upload_handler)
 app.include_router(calendar_router)
 
+# Dashboard (meldingen API + Unraid/netwerk status)
+from routes.dashboard_routes import setup_dashboard_routes
+app.include_router(setup_dashboard_routes())
+
 # Shell (user-facing command execution)
 from routes.shell_routes import setup_shell_routes
 app.include_router(setup_shell_routes())
@@ -967,7 +971,17 @@ app.include_router(setup_companion_routes())
 # ========= ROUTES (kept in app.py) =========
 
 @app.get("/")
-async def serve_index(request: Request):
+async def serve_dashboard(request: Request):
+    """Default startpagina: het dashboard. De oude chat-startpagina (index.html)
+    blijft bereikbaar via /chat."""
+    static_path = abs_join(BASE_DIR, "static/dashboard.html")
+    if os.path.exists(static_path):
+        return serve_html_with_nonce(request, static_path)
+    # Dashboard-template ontbreekt (oudere deploy) — val terug op de chat-SPA.
+    return await serve_chat(request)
+
+@app.get("/chat")
+async def serve_chat(request: Request):
     static_path = abs_join(BASE_DIR, "static/index.html")
     if os.path.exists(static_path):
         return serve_html_with_nonce(request, static_path)
@@ -980,11 +994,11 @@ async def serve_index(request: Request):
 
 @app.get("/notes")
 async def serve_notes(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/calendar")
 async def serve_calendar(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 # Per-tool deep-link routes — all serve the same SPA, the JS auto-opens
 # the matching modal based on window.location.pathname. Each route also
@@ -992,27 +1006,27 @@ async def serve_calendar(request: Request):
 # bookmarks render with tool-specific icons.
 @app.get("/cookbook")
 async def serve_cookbook(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/email")
 async def serve_email(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/memory")
 async def serve_memory(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/gallery")
 async def serve_gallery(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/tasks")
 async def serve_tasks(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/library")
 async def serve_library(request: Request):
-    return await serve_index(request)
+    return await serve_chat(request)
 
 @app.get("/backgrounds")
 async def serve_backgrounds(request: Request):

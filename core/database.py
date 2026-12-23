@@ -890,6 +890,25 @@ class NotificationLog(Base):
     )
 
 
+class DashboardAlert(Base):
+    """Dashboard meldingen — threads/monitors post alerts here, the dashboard
+    page (static/dashboard.html) lists them newest-first with a read flag."""
+    __tablename__ = "dashboard_alerts"
+
+    id         = Column(String, primary_key=True, index=True)
+    owner      = Column(String, nullable=True, index=True)
+    source     = Column(String, nullable=False, default="")   # where the alert came from (thread, monitor, ...)
+    title      = Column(String, nullable=False, default="")
+    body       = Column(Text, nullable=True)
+    level      = Column(String, nullable=False, default="info")  # "info" | "warn" | "error"
+    read       = Column(Boolean, nullable=False, default=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow_naive, index=True)
+
+    __table_args__ = (
+        Index('ix_dashboard_alerts_owner_time', 'owner', 'created_at'),
+    )
+
+
 class Memory(Base):
     """
     SQLAlchemy model for Memory table.

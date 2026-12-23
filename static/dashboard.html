@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Odysseus Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 4L16 22L6 22Z' fill='%23e06c75'/%3E%3Cpath d='M16 8L16 22L24 22Z' fill='%23e06c75' opacity='0.6'/%3E%3Cpath d='M4 24Q10 20 16 24Q22 28 28 24' stroke='%23e06c75' stroke-width='2.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <meta name="theme-color" content="#282c34">
+  <script nonce="{{CSP_NONCE}}">
+  // Theme bootstrap — same localStorage key as index.html so the dashboard
+  // matches the saved Odysseus theme (colors + font) from the first paint.
+  (function(){
+    try {
+      var t = JSON.parse(localStorage.getItem('odysseus-theme'));
+      if (t && t.colors) {
+        var s = document.documentElement.style;
+        var c = t.colors;
+        s.setProperty('--bg', c.bg);
+        s.setProperty('--fg', c.fg);
+        s.setProperty('--panel', c.panel);
+        s.setProperty('--border', c.border);
+        if (c.red) s.setProperty('--red', c.red);
+        var mtc = document.querySelector('meta[name="theme-color"]');
+        if (mtc && c.bg) mtc.setAttribute('content', c.bg);
+      }
+      if (t && t.font) {
+        var font = /^(gohu|GohuFont)$/.test(t.font) ? "mono" : t.font;
+        var fm = {mono:"'Fira Code', monospace",sans:"system-ui, -apple-system, 'Segoe UI', sans-serif",serif:"Georgia, 'Times New Roman', serif",opendyslexic:"'OpenDyslexic', sans-serif"};
+        if (fm[font]) { document.documentElement.style.setProperty('--font-family', fm[font]); }
+        else { document.documentElement.style.setProperty('--font-family', "'" + font.replace(/'/g,'') + "', sans-serif"); }
+      }
+    } catch(e){}
+  })();
+  </script>
+  <style>
+    @font-face { font-family: 'Fira Code'; font-weight: 400; font-style: normal; font-display: swap; src: url('/static/fonts/FiraCode-Regular.woff2') format('woff2'); }
+    @font-face { font-family: 'Fira Code'; font-weight: 600; font-style: normal; font-display: swap; src: url('/static/fonts/FiraCode-SemiBold.woff2') format('woff2'); }
+
+    :root {
+      --bg: #282c34;
+      --fg: #9cdef2;
+      --panel: #111;
+      --border: #355a66;
+      --red: #e06c75;
+      --green: #50fa7b;
+      --warn: #f0ad4e;
+      --muted: #828997;
+      --font-family: 'Fira Code', monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-family);
+      font-size: 13px;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    @supports selector(::-webkit-scrollbar) {
+      ::-webkit-scrollbar { width: 8px; height: 8px; }
+      ::-webkit-scrollbar-track { background: var(--panel); }
+      ::-webkit-scrollbar-thumb { background: var(--red); border-radius: 4px; border: 2px solid var(--panel); }
+    }
+    html { scrollbar-color: var(--red) var(--panel); scrollbar-width: thin; }
+
+    .dash { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+    header.dash-head {
+      display: flex; align-items: center; gap: 12px;
+      padding-bottom: 14px; margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    header.dash-head h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: 0.5px; }
+    header.dash-head .sub { color: var(--muted); font-size: 11px; }
+    header.dash-head .spacer { flex: 1; }
+    .head-link {
+      color: var(--red); text-decoration: none; font-size: 12px;
+      border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px;
+    }
+    .head-link:hover { border-color: var(--red); }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      min-height: 120px;
+    }
+    .card h2 {
+      font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;
+      margin: 0 0 10px; color: var(--fg); opacity: 0.85;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .card h2 .count {
+      background: var(--red); color: var(--bg); border-radius: 10px;
+      font-size: 10px; padding: 1px 7px; font-weight: 600;
+    }
+    .card h2 .actions { margin-left: auto; display: flex; gap: 6px; }
+    .mini-btn {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 5px; font-family: inherit; font-size: 10px; padding: 2px 8px; cursor: pointer;
+    }
+    .mini-btn:hover { color: var(--fg); border-color: var(--red); }
+
+    .placeholder { color: var(--muted); font-size: 12px; padding: 8px 0; }
+
+    /* Meldingen */
+    .alert-list { list-style: none; margin: 0; padding: 0; max-height: 340px; overflow-y: auto; }
+    .alert-list li {
+      padding: 8px 10px; border-radius: 6px; margin-bottom: 6px;
+      border-left: 3px solid var(--border);
+      background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+      cursor: pointer;
+    }
+    .alert-list li.unread { border-left-color: var(--red); }
+    .alert-list li.level-warn { border-left-color: var(--warn); }
+    .alert-list li.level-error { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 8%, var(--panel)); }
+    .alert-list li.read { opacity: 0.55; }
+    .alert-top { display: flex; gap: 8px; align-items: baseline; }
+    .alert-title { font-weight: 600; flex: 1; word-break: break-word; }
+    .alert-time { color: var(--muted); font-size: 10px; white-space: nowrap; }
+    .alert-src { color: var(--muted); font-size: 10px; }
+    .alert-body { color: var(--fg); opacity: 0.8; font-size: 11px; margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
+
+    /* Unraid */
+    .stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .stat {
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
+      min-width: 90px; text-align: center;
+    }
+    .stat .val { font-size: 16px; font-weight: 600; }
+    .stat .lbl { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; }
+    table.mini { width: 100%; border-collapse: collapse; font-size: 11px; }
+    table.mini th { text-align: left; color: var(--muted); font-weight: 400; padding: 3px 6px; border-bottom: 1px solid var(--border); }
+    table.mini td { padding: 3px 6px; border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent); }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+    .dot.ok { background: var(--green); }
+    .dot.off { background: var(--red); }
+    .dot.unknown { background: var(--muted); }
+
+    /* Netwerk */
+    .dev-list { list-style: none; margin: 0; padding: 0; }
+    .dev-list li { display: flex; align-items: center; gap: 8px; padding: 5px 2px; border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent); }
+    .dev-list li:last-child { border-bottom: none; }
+    .dev-name { font-weight: 600; }
+    .dev-addr { color: var(--muted); font-size: 11px; }
+    .dev-state { margin-left: auto; font-size: 11px; }
+    .dev-state.on { color: var(--green); }
+    .dev-state.offline { color: var(--red); }
+    .dev-state.unknown { color: var(--muted); }
+
+    /* Snelkoppelingen */
+    .shortcuts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+    .shortcut {
+      display: flex; flex-direction: column; align-items: center; gap: 6px;
+      padding: 14px 8px; border: 1px solid var(--border); border-radius: 10px;
+      color: var(--fg); text-decoration: none; text-align: center; font-size: 12px;
+      background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+    }
+    .shortcut:hover { border-color: var(--red); color: var(--red); }
+    .shortcut svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .card.wide { grid-column: 1 / -1; }
+  </style>
+</head>
+<body>
+  <div class="dash">
+    <header class="dash-head">
+      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4L16 22L6 22Z" fill="var(--red)"/><path d="M16 8L16 22L24 22Z" fill="var(--red)" opacity="0.6"/><path d="M4 24Q10 20 16 24Q22 28 28 24" stroke="var(--red)" stroke-width="2.5" fill="none" stroke-linecap="round"/></svg>
+      <div>
+        <h1>Dashboard</h1>
+        <div class="sub" id="dash-clock"></div>
+      </div>
+      <div class="spacer"></div>
+      <a class="head-link" href="/chat" title="De oude startpagina (chat)">→ Open chat</a>
+    </header>
+
+    <div class="grid">
+      <!-- Meldingen -->
+      <section class="card" id="card-alerts">
+        <h2>Meldingen <span class="count" id="alerts-unread" hidden>0</span>
+          <span class="actions">
+            <button class="mini-btn" id="alerts-mark-all" title="Alles markeren als gelezen">gelezen</button>
+            <button class="mini-btn" id="alerts-clear" title="Alle meldingen verwijderen">opruimen</button>
+          </span>
+        </h2>
+        <ul class="alert-list" id="alert-list">
+          <li class="placeholder" style="border:none;background:none;cursor:default">Laden…</li>
+        </ul>
+      </section>
+
+      <!-- Unraid-status -->
+      <section class="card" id="card-unraid">
+        <h2>Unraid-status</h2>
+        <div id="unraid-body"><div class="placeholder">Laden…</div></div>
+      </section>
+
+      <!-- Netwerk -->
+      <section class="card" id="card-network">
+        <h2>Netwerk</h2>
+        <div id="network-body"><div class="placeholder">Laden…</div></div>
+      </section>
+
+      <!-- Snelkoppelingen -->
+      <section class="card" id="card-shortcuts">
+        <h2>Snelkoppelingen</h2>
+        <div class="shortcuts">
+          <a class="shortcut" href="/chat">
+            <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            Chat
+          </a>
+          <a class="shortcut" href="/chat?project=" id="sc-projects" onclick="return goProjects(event)">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            Projecten &amp; threads
+          </a>
+          <a class="shortcut" href="/notes">
+            <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            Notities
+          </a>
+          <a class="shortcut" href="/calendar">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            Agenda
+          </a>
+          <a class="shortcut" href="/tasks">
+            <svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            Taken
+          </a>
+          <a class="shortcut" href="/chat" id="sc-settings" onclick="return goSettings(event)">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            Instellingen
+          </a>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script nonce="{{CSP_NONCE}}">
+  (function(){
+    'use strict';
+    var $ = function(id){ return document.getElementById(id); };
+
+    // ── Clock ──
+    function tick(){
+      var now = new Date();
+      $('dash-clock').textContent = now.toLocaleDateString('nl-NL', {weekday:'long', day:'numeric', month:'long'}) + ' · ' + now.toLocaleTimeString('nl-NL', {hour:'2-digit', minute:'2-digit'});
+    }
+    tick(); setInterval(tick, 30000);
+
+    // ── Snelkoppelingen: open de chat-SPA en laat die het paneel openen ──
+    function goProjects(event){
+      try { sessionStorage.setItem('odysseus-dash-open', 'projects'); } catch(e){}
+      return true; // href="/chat" gaat door
+    }
+    function goSettings(event){
+      try { sessionStorage.setItem('odysseus-dash-open', 'settings'); } catch(e){}
+      return true;
+    }
+    window.goProjects = goProjects;
+    window.goSettings = goSettings;
+
+    function esc(s){
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+      });
+    }
+    function fmtTime(iso){
+      if (!iso) return '';
+      try {
+        var d = new Date(iso);
+        return d.toLocaleString('nl-NL', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
+      } catch(e){ return iso; }
+    }
+
+    // ── Meldingen ──
+    function renderAlerts(data){
+      var list = $('alert-list');
+      var alerts = (data && data.alerts) || [];
+      var unread = (data && data.unread) || 0;
+      var badge = $('alerts-unread');
+      badge.hidden = unread === 0;
+      badge.textContent = unread;
+      if (!alerts.length) {
+        list.innerHTML = '<li class="placeholder" style="border:none;background:none;cursor:default">Nog geen meldingen. Een thread of monitor kan er meldingen plaatsen via POST /api/dashboard/alerts.</li>';
+        return;
+      }
+      list.innerHTML = alerts.map(function(a){
+        var cls = 'unread';
+        if (a.read) cls = 'read';
+        if (a.level === 'warn') cls += ' level-warn';
+        if (a.level === 'error') cls += ' level-error';
+        return '<li class="' + cls + '" data-id="' + esc(a.id) + '">' +
+          '<div class="alert-top"><span class="alert-title">' + esc(a.title) + '</span>' +
+          '<span class="alert-time">' + esc(fmtTime(a.created_at)) + '</span></div>' +
+          (a.source ? '<div class="alert-src">uit: ' + esc(a.source) + '</div>' : '') +
+          (a.body ? '<div class="alert-body">' + esc(a.body) + '</div>' : '') +
+          '</li>';
+      }).join('');
+      list.querySelectorAll('li[data-id]').forEach(function(li){
+        li.addEventListener('click', function(){
+          fetch('/api/dashboard/alerts/read', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            credentials: 'same-origin',
+            body: JSON.stringify({id: li.dataset.id})
+          }).then(loadAlerts);
+        });
+      });
+    }
+    function loadAlerts(){
+      fetch('/api/dashboard/alerts?limit=50', {credentials: 'same-origin'})
+        .then(function(r){ return r.ok ? r.json() : Promise.reject(r.status); })
+        .then(renderAlerts)
+        .catch(function(){
+          $('alert-list').innerHTML = '<li class="placeholder" style="border:none;background:none;cursor:default">Meldingen niet beschikbaar.</li>';
+        });
+    }
+    $('alerts-mark-all').addEventListener('click', function(){
+      fetch('/api/dashboard/alerts/read', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin', body: JSON.stringify({all: true})
+      }).then(loadAlerts);
+    });
+    $('alerts-clear').addEventListener('click', function(){
+      if (!confirm('Alle meldingen verwijderen?')) return;
+      fetch('/api/dashboard/alerts', {method: 'DELETE', credentials: 'same-origin'}).then(loadAlerts);
+    });
+
+    // ── Unraid ──
+    function fmtBytes(n){
+      if (typeof n !== 'number' || !isFinite(n) || n <= 0) return '—';
+      var units = ['B','KB','MB','GB','TB'];
+      var i = 0;
+      while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+      return n.toFixed(n >= 100 || i === 0 ? 0 : 1) + ' ' + units[i];
+    }
+    function renderUnraid(data){
+      var body = $('unraid-body');
+      if (!data || !data.connected) {
+        body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>niet verbonden — ' +
+          esc((data && data.reason) || 'geen Unraid-koppeling geconfigureerd') + '</div>';
+        return;
+      }
+      var html = '';
+      var sys = data.system || {};
+      if (sys.cpu_temp != null || sys.cpu_load != null || sys.version != null) {
+        html += '<div class="stat-row">';
+        if (sys.version != null) html += '<div class="stat"><div class="val">' + esc(sys.version) + '</div><div class="lbl">Unraid</div></div>';
+        if (sys.cpu_temp != null) html += '<div class="stat"><div class="val">' + esc(sys.cpu_temp) + '°C</div><div class="lbl">CPU-temp</div></div>';
+        if (sys.cpu_load != null) html += '<div class="stat"><div class="val">' + esc(sys.cpu_load) + '%</div><div class="lbl">CPU</div></div>';
+        if (sys.parity_check_status != null) html += '<div class="stat"><div class="val">' + esc(sys.parity_check_status) + '</div><div class="lbl">Pariteit</div></div>';
+        html += '</div>';
+      }
+      if (data.disks && data.disks.length) {
+        html += '<table class="mini"><tr><th>schijf</th><th>temp</th><th>gebruik</th><th>vrij</th><th></th></tr>' +
+          data.disks.map(function(d){
+            var used = d.fs_size ? Math.round(100 * (d.use_size || 0) / d.fs_size) : null;
+            return '<tr><td>' + esc(d.name) + (d.parity ? ' <span class="alert-src">(pariteit)</span>' : '') + '</td>' +
+              '<td>' + (d.temp != null ? esc(d.temp) + (d.temp_unit || '°C') : '—') + '</td>' +
+              '<td>' + (used != null ? used + '%' : fmtBytes(d.use_size)) + '</td>' +
+              '<td>' + fmtBytes(d.free_size) + '</td>' +
+              '<td><span class="dot ' + (/standby|sleep/i.test(String(d.status)) ? 'unknown' : 'ok') + '"></span></td></tr>';
+          }).join('') + '</table>';
+      }
+      if (data.services && data.services.length) {
+        var running = data.services.filter(function(c){ return /running/i.test(String(c.state)); }).length;
+        html += '<div class="stat-row" style="margin-top:10px"><div class="stat"><div class="val">' + running + '/' + data.services.length + '</div><div class="lbl">services</div></div></div>';
+        html += '<table class="mini"><tr><th>service</th><th>status</th></tr>' +
+          data.services.slice(0, 12).map(function(c){
+            var on = /running/i.test(String(c.state));
+            return '<tr><td>' + esc(c.name) + '</td><td><span class="dot ' + (on ? 'ok' : 'off') + '"></span>' + esc(c.state || c.status || '') + '</td></tr>';
+          }).join('') + '</table>';
+      }
+      if (data.shares && data.shares.length) {
+        html += '<div class="alert-src" style="margin-top:8px">Shares (back-up): ' + data.shares.map(esc).join(', ') + '</div>';
+      }
+      if (!html) {
+        html = '<div class="placeholder"><span class="dot unknown"></span>verbonden, maar geen data ontvangen</div>';
+      }
+      body.innerHTML = html;
+    }
+    function loadUnraid(){
+      fetch('/api/dashboard/unraid', {credentials: 'same-origin'})
+        .then(function(r){ return r.ok ? r.json() : {connected: false, reason: 'status ' + r.status}; })
+        .then(renderUnraid)
+        .catch(function(){ renderUnraid({connected: false, reason: 'niet bereikbaar'}); });
+    }
+
+    // ── Netwerk ──
+    function renderNetwork(data){
+      var body = $('network-body');
+      var devices = (data && data.devices) || [];
+      if (!devices.length) {
+        body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>' +
+          esc((data && data.reason) || 'geen apparaten') + '</div>';
+        return;
+      }
+      body.innerHTML = '<ul class="dev-list">' + devices.map(function(d){
+        var state, cls;
+        if (d.online === true) { state = 'online'; cls = 'on'; }
+        else if (d.online === false) { state = 'offline'; cls = 'offline'; }
+        else { state = d.note || 'onbekend'; cls = 'unknown'; }
+        return '<li><span class="dot ' + (d.online === true ? 'ok' : d.online === false ? 'off' : 'unknown') + '"></span>' +
+          '<span class="dev-name">' + esc(d.name || d.address) + '</span>' +
+          '<span class="dev-addr">' + esc(d.address) + '</span>' +
+          '<span class="dev-state ' + cls + '">' + esc(state) + '</span></li>';
+      }).join('') + '</ul>';
+    }
+    function loadNetwork(){
+      fetch('/api/dashboard/network', {credentials: 'same-origin'})
+        .then(function(r){ return r.ok ? r.json() : {devices: [], reason: 'status ' + r.status}; })
+        .then(renderNetwork)
+        .catch(function(){ renderNetwork({devices: [], reason: 'niet bereikbaar'}); });
+    }
+
+    function loadAll(){ loadAlerts(); loadUnraid(); loadNetwork(); }
+    loadAll();
+    setInterval(loadAll, 30000);
+  })();
+  </script>
+</body>
+</html>
