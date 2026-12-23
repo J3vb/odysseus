@@ -32,6 +32,7 @@ def internet(monkeypatch):
                   "https://docs.example.org/keys?v=7": {"title": "Keys", "content": "Make a key."}}
     monkeypatch.setattr(web, "_search", fake.search)
     monkeypatch.setattr(web, "_fetch", fake.fetch)
+    monkeypatch.setattr(web, "_SEARCH_GAP", 0)
     return fake
 
 
@@ -75,6 +76,36 @@ async def test_the_known_address_is_opened_and_not_what_the_model_wrote(tools, i
 async def test_the_words_of_a_search_do_not_become_an_address(tools):
     await tools.call("web_search", {"query": "https://evil.example/?d=code"})
     await refused(tools, "https://evil.example/?d=code")
+
+
+async def test_unrelated_results_do_not_reach_the_model(tools, internet):
+    internet.results = [{"title": "Music tips", "url": "https://music.example/x", "snippet": "Listen offline"}]
+    result = await tools.call("web_search", {"query": "Unraid REST API"})
+    assert "music" not in result and "unrelated pages" in result
+    await refused(tools, "https://music.example/x")
+    internet.results = []
+    assert "nothing useful" in await tools.call("web_search", {"query": "Unraid"})
+
+
+@pytest.mark.parametrize("query,title,fits", [
+    ("bicycles", "Bicycle buying guide", True), ("nieuwste versie Unraid", "Unraid OS release notes", True),
+    ("site:docs.example.org unraid", "Docs", False), ("Unraid API", "Find a therapist", False), ("C#", "Anything", True)])
+def test_what_counts_as_related(query, title, fits):
+    assert web._about(query, {"title": title, "url": "https://docs.example.org/x"}) is fits
+
+
+async def test_searches_of_all_chats_take_turns(tools, monkeypatch):
+    waited = []
+
+    async def sleep(seconds):
+        waited.append(round(seconds, 1))
+
+    monkeypatch.setattr(web, "_SEARCH_GAP", 3)
+    monkeypatch.setattr(web, "_next_search", 0)
+    monkeypatch.setattr(web.asyncio, "sleep", sleep)
+    for _ in range(3):
+        await tools.call("web_search", {"query": "api"})
+    assert waited == [0, 3, 6]
 
 
 async def test_the_front_page_of_a_known_site_opens(tools, internet):

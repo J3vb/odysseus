@@ -31,6 +31,7 @@ _MAX_ADDRESSES = 1_000
 _SNIPPET_CHARS = 400
 _RESULTS = 8
 _TIMEOUT = 45
+_SEARCH_GAP = 3.0
 
 WEB_TOOLS = [
     _schema("web_search", "Search the internet. Gives titles, addresses and short texts. "
@@ -129,6 +130,25 @@ def remember_typed(store: Store, project_id: str, text: str) -> None:
     remember(store, project_id, addresses_in(text, typed=True))
 
 
+_next_search = 0.0
+
+
+async def _wait_for_turn() -> None:
+    """Search engines block a computer that sends many searches at once, so all chats together take turns."""
+    global _next_search
+    now = time.monotonic()
+    start = max(now, _next_search)
+    _next_search = start + _SEARCH_GAP
+    await asyncio.sleep(start - now)
+
+
+def _about(query: str, item: dict) -> bool:
+    """Does a result hold any word of the search? A search engine that blocks us can answer with unrelated pages."""
+    words = [word[:6] for word in re.findall(r"\w{3,}", re.sub(r"\S+:\S*", " ", query.lower()))]
+    text = " ".join(str(item.get(key) or "") for key in ("title", "snippet", "url")).lower()
+    return not words or any(re.search(rf"(?<![^\W_]){word}", text) for word in words)
+
+
 def _search(query: str) -> list[dict]:
     from src.search import get_search_config, searxng_search_results
     if get_search_config().get("active_provider") == "disabled":
@@ -190,9 +210,12 @@ class WebTools:
             raise ToolError(f"Use a few search words, at most {_MAX_QUERY_CHARS} characters")
         if find_secret(query, self._store.known_secrets):
             raise ToolError("This search holds a password or key, so it was not sent")
+        await _wait_for_turn()
         found = [item for item in await self._in_time(_search, query) if _split(str(item.get("url") or ""))[0]]
-        if not found:
-            return "[nothing found, try other words]"
+        if not any(_about(query, item) for item in found):
+            return ("[nothing useful found. Try other words once, or open the start of the official site with read_page"
+                    + (". The search engines answered with unrelated pages, they may be blocking searches now]"
+                       if found else "]"))
         remember(self._store, self._project_id, (item["url"] for item in found))
         return _guard("\n\n".join(
             f"{_line(item.get('title'), 200)}\n{item['url']}\n{_line(item.get('snippet'), _SNIPPET_CHARS)}"
