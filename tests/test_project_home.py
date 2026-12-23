@@ -11,6 +11,7 @@ from src.project_threads import home_gate
 from src.project_threads.box_server import has_way_out
 from src.project_threads.home import clean_addresses
 from src.project_threads.home_gate import Gate, read_routes
+from src.project_threads.commands import MODE_NUMBERS
 from tests.test_project_commands import box, client, needs_box, places, results, run, thread  # noqa: F401
 from tests.test_project_threads import call, repo, settle  # noqa: F401
 
@@ -87,7 +88,7 @@ async def test_thread_reaches_home_with_a_key(thread, box, places):  # noqa: F81
     assert key not in str(runner.store.project_keys(project["id"])) and key in runner.known_secrets()
 
     # Switched off: no key, and nothing about it in the prompt.
-    runner.store.update_project(project["id"], commands_ask=0)
+    runner.store.update_project(project["id"], commands_ask=MODE_NUMBERS["full"])
     ask = [call("run_command", command="echo key=$UNRAID_API_KEY")]
     fake.script["thread"] = [ask, [{"delta": "Done"}], ask, [{"delta": "Done"}]]
     first = runner.start_thread(project, "Off", "do it")

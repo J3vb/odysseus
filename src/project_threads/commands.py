@@ -30,6 +30,10 @@ _HEAD_CHARS, _TAIL_CHARS = 3_000, 11_000
 _CONNECT_S = 3
 _LINE_LIMIT = 1024 * 1024
 OFFLINE, AT_HOME, ONLINE = BOXES = ("offline", "home", "online")
+# When the user gets a question, from strict to wide. The numbers are what projects.commands_ask holds: it began as
+# a switch, so 1 still means asking, and a version of Odysseus from before "full" reads that as asking too.
+ASK, APPROVE, FULL = MODES = ("ask", "approve", "full")
+MODE_NUMBERS = {ASK: 1, APPROVE: 0, FULL: 2}
 
 # Looking around in its own copy is something a thread may always do.
 _LOOKING = frozenset({"cd", "ls", "cat", "head", "tail", "grep", "wc", "pwd", "echo", "true"})
@@ -52,7 +56,7 @@ RUN_COMMAND = {"type": "function", "function": {
     "parameters": {"type": "object", "required": ["command"], "properties": {
         "command": {"type": "string", "description": "The command, as simple as possible"},
         "internet": {"type": "boolean", "description": "Only for installing packages, or to reach a device on the home network of the user "
-                                    "that you cannot reach without it. Waits for the user every time."},
+                                    "that you cannot reach without it. The user mostly has to say yes first."},
         "minutes": {"type": "integer",
                     "description": f"Time limit, at most {MAX_SECONDS // 60}. Normally {_DEFAULT_MINUTES}."}}}}}
 
@@ -141,6 +145,31 @@ def clean_rules(rules: list[str]) -> list[str]:
 
 def rules_of(project: dict) -> tuple[list[str], list[str]]:
     return json.loads(project["commands_always"]), json.loads(project["commands_never"])
+
+
+def mode_of(project: dict) -> str:
+    return next((mode for mode, number in MODE_NUMBERS.items() if number == project["commands_ask"]), ASK)
+
+
+def needs_yes(mode: str, box: str, known: bool, has_keys: bool) -> bool:
+    """If the user has to say yes first. Not a guess about the command, but about what its box can reach."""
+    if box == ONLINE:
+        # An earlier command at home can have put a key in a file, and this one could send that away.
+        return mode != FULL or has_keys
+    if known:
+        return False
+    return mode == ASK or (box == AT_HOME and mode != FULL)
+
+
+def is_wider(project: dict, change: dict) -> bool:
+    """If this change of on, mode, home, always or never lets commands do more. Then only the user can make it."""
+    always, never = rules_of(project)
+    return bool(
+        (change.get("on") and not project["commands_on"])
+        or (change.get("mode") is not None and MODES.index(change["mode"]) > MODES.index(mode_of(project)))
+        or (change.get("home") and not project["commands_home"])
+        or (change.get("always") is not None and set(clean_rules(change["always"])) - set(always))
+        or (change.get("never") is not None and set(never) - set(clean_rules(change["never"]))))
 
 
 # The output
@@ -261,11 +290,18 @@ class Commands:
             self._store.update_chat(chat["id"], asked="")
         if answer == "no":
             raise ToolError("The user does not want this command to run. Go on without it, or say why you need it.")
-        if not answer and (internet or (project["commands_ask"] and not is_known(command, always))):
+        if not answer and self._needs_yes(project, command, internet):
             self._ask(project, chat, call["id"], command, internet, always)
             raise WaitForUser()
-        box = ONLINE if internet else AT_HOME if self.home.places(project) else OFFLINE
+        box = self._box(project, internet)
         return await self._run(chat, command, box, minutes)
+
+    def _box(self, project: dict, internet: bool) -> str:
+        return ONLINE if internet else AT_HOME if self.home.places(project) else OFFLINE
+
+    def _needs_yes(self, project: dict, command: str, internet: bool) -> bool:
+        return needs_yes(mode_of(project), self._box(project, internet), is_known(command, rules_of(project)[0]),
+                         bool(self._store.project_keys(project["id"])))
 
     @staticmethod
     def _read(arguments: dict) -> tuple[str, bool, int]:
@@ -326,6 +362,17 @@ class Commands:
         self._store.update_chat(chat_id, asked=json.dumps({**asked, "answer": answer}))
         self._store.log(project["id"], chat_id, "command", text=f"The user said {answer}: {asked['command']}")
         self._runner.resume(chat)
+
+    def ask_again(self, project_id: str) -> None:
+        """The user changed the rules. A question that is not needed any more is answered by that."""
+        project = self._store.get_project(project_id)
+        never = rules_of(project)[1]
+        for chat in self._store.list_chats(project_id):
+            asked = self.asked(chat)
+            if chat["status"] != WAITING or asked.get("kind") or asked.get("answer") or self._runner.is_working(chat["id"]):
+                continue
+            if not is_refused(asked["command"], never) and not self._needs_yes(project, asked["command"], asked["internet"]):
+                self.answer(project, chat["id"], asked["id"], "once")
 
     def open_calls(self, chat: dict) -> list[dict]:
         """The calls of the last model answer that have no result yet, when the user just answered."""
