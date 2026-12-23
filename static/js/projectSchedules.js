@@ -4,6 +4,7 @@
 // fixed time. The clock itself is in src/project_threads/schedules.py.
 
 const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const THREAD = 'chat:'; // with the id of a thread behind it: go on with that thread
 const REPEATS = [['daily', 'Every day'], ['weekdays', 'Every weekday'], ...WEEK.map((name, index) => [String(index), `Every ${name}`]), ['once', 'Once']];
 
 const dateText = (seconds, options) => new Date(seconds * 1000).toLocaleDateString('en-GB', options);
@@ -13,11 +14,12 @@ export function whenText({ repeat, at, day }) {
   return `Once, on ${new Date(`${day}T12:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })} at ${at}`;
 }
 
-export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmLines, toggle, stateOf, openChat }) {
+export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmLines, toggle, stateOf, titleOf, openChat }) {
   let editing = null; // a schedule, or {} for a new one
 
   function stateText(item) {
     if (item.note) return item.note;
+    if (item.target.startsWith(THREAD) && item.is_on) return `in the thread ${titleOf(item.target.slice(THREAD.length))}`;
     const last = item.target === 'thread' && stateOf(item.last_chat_id);
     if (last) return `last time: ${last}`;
     if (!item.is_on) return item.last_at && item.repeat === 'once' ? `started on ${dateText(item.last_at, { day: 'numeric', month: 'long' })}` : 'switched off';
@@ -35,7 +37,8 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
     const now = new Date();
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     const day = input({ type: 'date', value: item.day || today, min: today, 'aria-label': 'Day' });
-    const target = choice('Where', item.target || 'thread', [['thread', 'New thread'], ['main', 'Main chat']]);
+    const target = choice('Where', item.target || 'thread', [['thread', 'New thread'], ['main', 'Main chat'],
+      ...(item.target?.startsWith(THREAD) ? [[item.target, `The thread ${titleOf(item.target.slice(THREAD.length))}`]] : [])]);
     const fit = () => { day.hidden = repeat.value !== 'once'; };
     repeat.addEventListener('change', fit);
     fit();
@@ -86,9 +89,10 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
         type: 'button', class: 'projects-more', title: 'Actions', 'aria-label': `Actions for ${title}`, 'aria-haspopup': 'menu',
         onclick: event => popMenu(event, [
           item.target === 'thread' && stateOf(item.last_chat_id) && ['Open the last thread', () => openChat(item.last_chat_id)],
+          item.target.startsWith(THREAD) && ['Open the thread', () => openChat(item.target.slice(THREAD.length))],
           ['Start now', async () => {
             const started = await act('/run', 'POST');
-            if (started && item.target === 'thread') openChat(started.chat_id);
+            if (started && item.target !== 'main') openChat(started.chat_id);
           }],
           ['Change', () => edit(item)],
           ['Delete', remove, true],
@@ -97,7 +101,7 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
   }
 
   function render(body, projectId, items, changed, onlyWhenNew = false) {
-    const key = JSON.stringify([projectId, items, items.map(item => stateOf(item.last_chat_id))]);
+    const key = JSON.stringify([projectId, items, items.map(item => [stateOf(item.last_chat_id), titleOf(item.target.slice(THREAD.length))])]);
     if (onlyWhenNew && body.dataset.plans === key) return;
     if (editing && editing.projectId !== projectId) editing = null;
     const redraw = () => render(body, projectId, body._plans, changed);

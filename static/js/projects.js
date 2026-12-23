@@ -11,6 +11,7 @@ import { commandParts } from './projectCommands.js';
 import { connectionParts } from './projectConnections.js';
 import { messageParts } from './projectMessages.js';
 import { initProjectMove } from './projectMove.js';
+import { CHANGES, ownSettingParts } from './projectOwnSettings.js';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { ProjectVoice } from './projectVoice.js';
 import { fileParts } from './projectFiles.js';
@@ -74,7 +75,7 @@ const ACTIONS = {
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project'];
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project', 'read_settings', ...CHANGES];
 const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
 const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
@@ -201,8 +202,9 @@ async function attempt(work) {
   }
 }
 
-const commands = commandParts({ h, button, api, attempt });
+const commands = commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current: () => _project });
 const projectMessages = messageParts({ h, api, attempt });
+const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
 const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
 
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
@@ -212,7 +214,7 @@ const isAsking = chat => chat?.status === 'asking';
 // The thread stopped halfway with a question about a command.
 const isWaiting = chat => chat?.status === 'waiting';
 const waitsFor = chat => (chat.memory ? 'waits for free memory' : chat.connection ? `wants to use ${chat.connection.server}`
-  : chat.outgoing ? 'waits for your answer' : 'wants to run a command');
+  : chat.outgoing || chat.setting ? 'waits for your answer' : 'wants to run a command');
 const isArchived = () => Boolean(_project?.archived_at);
 const isOpen = chat => isBusy(chat) || isAsking(chat) || isWaiting(chat);
 const madeFiles = () => _files.filter(file => file.kind !== 'sent');
@@ -441,7 +443,7 @@ class ChatPane {
       this.foot = h('div', { class: 'projects-foot' }, this.toNewest, this.activity, this.question,
         this.composer = h('div', { class: 'projects-composer' }, this.tray.node,
           this.plus, this.picker, this.input, this.stopButton, this.sendButton),
-        this.archived));
+        this.archived, this.modeLine = h('div', { class: 'projects-mode-line' })));
     this.tray.listen(this.node, files => this.addFiles(files));
     // Text that is still growing, a picture that loads late and a chat that comes back on the screen all change a size.
     const sizes = new ResizeObserver(() => this.keepPlace());
@@ -582,6 +584,16 @@ class ChatPane {
       return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
     });
     if (shown) result.push(shown);
+    if (message.meta.changed) {
+      const changes = turn.tools.filter(item => item.meta.changed);
+      if (changes[0] === message) {
+        result.push(this.keep(`changed-${message.id}`, changes.map(item => [item.id, item.meta.changed.undone]),
+          () => ownSettings.box(changes, this.chatId, async () => {
+            await attempt(refresh);
+            this.render();
+          })));
+      }
+    }
     const { suggested } = message.meta;
     if (suggested) {
       const started = suggested.map(item => chatById(item.chat_id)).map(chat => chat && [chat.title, chat.status, dotKind(chat)]);
@@ -642,7 +654,7 @@ class ChatPane {
   }
 
   renderQuestion(chat) {
-    const id = isWaiting(chat) ? (chat.asked || chat.memory || chat.connection || chat.outgoing)?.id || '' : '';
+    const id = isWaiting(chat) ? (chat.asked || chat.memory || chat.connection || chat.outgoing || chat.setting)?.id || '' : '';
     if ((this.question.dataset.id || '') === id) {
       if (id && chat.memory) this.question.querySelector('small').textContent = memoryText(chat.memory);
       return;
@@ -652,8 +664,9 @@ class ChatPane {
     const done = () => attempt(refresh);
     this.question.replaceChildren(...(id ? [chat.memory ? memoryNode(chat)
       : chat.connection ? connections.question(chat, done)
-        : chat.outgoing ? projectMessages.question(chat, done) : commands.question(chat, done)] : []));
-    this.input.placeholder = id ? (chat.outgoing ? 'Or say what has to change' : 'Or tell this thread what to do instead') : this.placeholder;
+        : chat.setting ? ownSettings.question(chat, done)
+          : chat.outgoing ? projectMessages.question(chat, done) : commands.question(chat, done)] : []));
+    this.input.placeholder = id ? (chat.outgoing || chat.setting ? 'Or say what has to change' : 'Or tell this thread what to do instead') : this.placeholder;
     this.input.setAttribute('aria-label', this.input.placeholder);
   }
 
@@ -662,7 +675,9 @@ class ChatPane {
     const pictures = this.tray.sent();
     if ((!text && !pictures.length) || this.sending) return;
     this.sending = true;
-    const done = await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text, pictures }));
+    const done = await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', {
+      text, pictures, zone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+    }));
     this.sending = false;
     if (!done) return;
     _drafts[this.chatId] = '';
@@ -736,6 +751,11 @@ function actionLines(tools, calls) {
     if (message.meta.connection) {
       const text = connections.what(message.meta.connection);
       if (groups[groups.length - 1]?.line?.text !== text) groups.push({ line: { text, status: ok ? 'done' : 'failed' } });
+      continue;
+    }
+    if (CHANGES.includes(name) && !ok) {
+      const refused = message.content.includes('does not want this change');
+      groups.push({ line: { text: refused ? 'Not changed, because you said no' : 'A change in the settings did not work', status: 'failed' } });
       continue;
     }
     if (name === 'message_project' && !ok) {
@@ -920,7 +940,7 @@ function messageNode(message, first) {
 }
 
 function bubble(message) {
-  if (message.meta.answer_to || message.meta.from === 'start') return null; // the question shows it, or nobody wrote it
+  if (message.meta.answer_to || ['start', 'news'].includes(message.meta.from)) return null; // the question shows it, or nobody wrote it
   const pictures = (message.meta.pictures || []).map(({ id, name }) => {
     const file = _files.find(item => item.id === id);
     return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
@@ -1066,9 +1086,35 @@ function renderModelLine() {
   const line = part('model');
   if (!line) return;
   const model = _project?.main_model;
-  line.replaceChildren(statusDot(model ? 'merged' : 'idle'),
-    h('span', {}, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'));
+  const state = JSON.stringify([_project?.id, model, _project?.commands.on, _project?.commands.mode, isArchived()]);
+  if (line.dataset.state !== state) {
+    line.dataset.state = state;
+    line.replaceChildren(...[statusDot(model ? 'merged' : 'idle'),
+      h('span', { class: 'projects-muted' }, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
+  }
+  const inThread = _tab === 'thread' && _threadPane?.modeLine;
+  if (inThread && inThread.dataset.state !== state) {
+    inThread.dataset.state = state;
+    inThread.replaceChildren(...[modeButton()].filter(Boolean));
+  }
   renderNote();
+}
+
+const modeButton = () => _project && commands.modeButton(_project, project => {
+  if (_project?.id !== project.id) return;
+  _project = project;
+  renderModelLine();
+  if (part('rules')) commandSettings(part('rules'));
+  attempt(refresh); // an open question can be answered by this
+});
+
+function commandSettings(section) {
+  const own = _project.id;
+  commands.settings(section, _project, project => {
+    if (_project?.id !== own) return;
+    _project = project;
+    renderModelLine();
+  });
 }
 
 function renderNote() {
@@ -1771,10 +1817,8 @@ function renderSettings(body) {
     await loadProjects();
   });
   const own = _project.id;
-  const rules = h('section', { class: 'projects-form projects-github' });
-  commands.settings(rules, _project, project => {
-    if (_project?.id === own) _project = project;
-  });
+  const rules = h('section', { class: 'projects-form projects-github', 'data-part': 'rules' });
+  commandSettings(rules);
   const allowed = h('section', { class: 'projects-form projects-github' });
   connections.settings(allowed, own);
   const others = h('section', { class: 'projects-form projects-github' });
@@ -2219,7 +2263,7 @@ const added = fileParts({
 });
 const plans = scheduleParts({
   h, icon, button, api, attempt, popMenu, confirmLines, toggle,
-  stateOf: id => chatById(id) && stateText(chatById(id)), openChat: id => attempt(() => openThread(id)),
+  stateOf: id => chatById(id) && stateText(chatById(id)), titleOf: id => chatById(id)?.title || '', openChat: id => attempt(() => openThread(id)),
 });
 
 export function hideSidebarOnPhone() {
@@ -2288,7 +2332,7 @@ function buildView() {
     h('section', { class: 'projects-side is-chat', 'aria-label': 'Project chat' },
       h('header', { class: 'projects-head' }, picker, iconButton('Project settings', 'gear', () => _project && show('settings'))),
       h('div', { class: 'projects-chat', 'data-part': 'chat' }),
-      h('div', { class: 'projects-model projects-muted', 'data-part': 'model' })),
+      h('div', { class: 'projects-model', 'data-part': 'model' })),
     dividerNode(),
     h('section', { class: 'projects-side', 'aria-label': 'Threads and files' },
       h('header', { class: 'projects-head' },

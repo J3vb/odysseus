@@ -82,7 +82,7 @@ class PullAction(BaseModel):
 
 class CommandRules(BaseModel):
     on: Optional[bool] = None
-    ask: Optional[bool] = None
+    mode: Optional[Literal["ask", "approve", "full"]] = None
     home: Optional[bool] = None
     always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
     never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
@@ -109,6 +109,11 @@ class WithoutPictures(BaseModel):
 class CommandAnswer(BaseModel):
     id: str = Field(max_length=64)
     answer: Literal["once", "always", "no"]
+
+
+class SettingAnswer(BaseModel):
+    id: str = Field(max_length=64)
+    answer: Literal["yes", "no"]
 
 
 class ConnectionChoice(BaseModel):
@@ -172,7 +177,7 @@ class Schedule(BaseModel):
     at: str = Field(pattern=r"^\d\d:\d\d$")
     day: str = Field(default="", max_length=10)
     zone: str = Field(max_length=100)
-    target: Literal["thread", "main"]
+    target: str = Field(pattern=r"^(thread|main|chat:[0-9a-f]{32})$")
 
 
 class Switch(BaseModel):
@@ -182,6 +187,7 @@ class Switch(BaseModel):
 class Message(BaseModel):
     text: str = Field(default="", max_length=_MAX_TEXT)
     pictures: Pictures
+    zone: str = Field(default="", max_length=100)
 
 
 class Note(BaseModel):
@@ -287,7 +293,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown = [show_code(name, code) for name, code in folders.items()]
         return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections", "messages_"))},
                 **{key: shown[0][key] for key in CODE_FIELDS}, "folders": shown,
-                "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
+                "commands": {"on": bool(project["commands_on"]), "mode": commands.mode_of(project),
                              "always": always, "never": never, "home": bool(project["commands_home"]),
                              "addresses": service().store.home_addresses(),
                              "keys": list(service().store.project_keys(project["id"]))},
@@ -325,6 +331,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["memory"] = service().pictures.shown(chat)
         shown["connection"] = service().connections.question(chat)
         shown["outgoing"] = service().messages.question(chat)
+        shown["setting"] = service().settings.question(chat)
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""), "project": item["meta"].get("project"),
                            "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
@@ -541,8 +548,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         fields = {}
         if body.on is not None:
             fields["commands_on"] = int(body.on)
-        if body.ask is not None:
-            fields["commands_ask"] = int(body.ask)
+        if body.mode is not None:
+            fields["commands_ask"] = commands.MODE_NUMBERS[body.mode]
         if body.home is not None:
             fields["commands_home"] = int(body.home)
         try:
@@ -552,6 +559,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         service().store.update_project(project_id, **fields)
+        service().commands.ask_again(project_id)
         return show_project(service().store.get_project(project_id))
 
     @router.put("/projects/{project_id}/home")
@@ -631,6 +639,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except (Busy, GitError) as exc:
             raise HTTPException(409, str(exc)) from exc
         return show_chat(service().store.get_chat(chat_id))
+
+    @router.post("/chats/{chat_id}/setting")
+    async def answer_setting(request: Request, chat_id: str, body: SettingAnswer):
+        """The user decides about a change that the chat wants to make in the settings."""
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().settings.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.post("/chats/{chat_id}/messages/{message_id}/undo")
+    async def undo_setting(request: Request, chat_id: str, message_id: int):
+        """Put back what a chat changed in the settings."""
+        project, chat = chat_for(request, chat_id)
+        try:
+            return service().settings.undo(project, chat, message_id)
+        except GitError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.get("/projects/{project_id}/messages")
     def message_rules(request: Request, project_id: str):
@@ -774,6 +801,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, redact(str(exc))) from exc
         project = service().store.create_project(
             owner, name, repo, branch, project_id, goal=body.goal.strip(),
+            commands_ask=commands.MODE_NUMBERS[commands.APPROVE],
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
         await link_itself(project, linked)
@@ -839,6 +867,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def save_schedule(project_id: str, body: Schedule, schedule_id: int = 0) -> dict:
         if not body.task.strip():
             raise HTTPException(400, "Write what has to be done")
+        if body.target.startswith(schedules.THREAD):
+            chat = service().store.get_chat(body.target[len(schedules.THREAD):])
+            if chat is None or chat["project_id"] != project_id or chat["kind"] != "thread":
+                raise HTTPException(400, "This thread is not in this project")
         try:
             saved = service().schedules.save(project_id, schedule_id, **{**body.model_dump(), "task": body.task.strip()})
         except ToolError as exc:
@@ -1055,6 +1087,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, "The message is empty")
         pictures = [picture.read() for picture in body.pictures]
         remember_typed(service().store, project["id"], body.text)
+        if body.zone and body.zone != project["zone"] and schedules.is_zone(body.zone):
+            service().store.update_project(project["id"], zone=body.zone)
         try:
             return service().tell(chat_id, body.text.strip(), pictures=pictures) or {"waiting": True}
         except Busy as exc:

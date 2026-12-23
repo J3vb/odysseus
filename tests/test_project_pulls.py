@@ -27,7 +27,7 @@ class FakeGithub:
     def __init__(self, folder):
         self.folder, self.pulls, self.results, self.mergeable = str(folder), {}, {}, True
         self.default, self.login_error = ["Python tests", "gitleaks"], None
-        self.unknown = set()
+        self.unknown, self.comments = set(), []
         self.about = {"full_name": "me/code", "private": False, "fork": True, "default_branch": "dev",
                       "permissions": {"push": True}}
 
@@ -55,6 +55,9 @@ class FakeGithub:
             def pull(self, number):
                 item = fake.pulls[number]
                 return {**item, "head": {"sha": fake.head(item["branch"])}, "mergeable": fake.mergeable}
+
+            def comments(self, number, after):
+                return [item for item in fake.comments if item["at"] > after]
 
             def open_pull(self, branch, base, title, body):
                 number = len(fake.pulls) + 1
@@ -191,6 +194,43 @@ async def test_red_tests_go_back_to_the_thread_two_times(world):
     # A test that was only unlucky and is green later still counts.
     github.results[chat["pr_head"]] = {}
     assert (await look(world, chat))["pr_state"] == "merged"
+
+
+async def test_comments_on_github_go_to_the_thread_before_it_merges(world):
+    runner, _, fake, github, _ = world
+    project = await linked(world)
+    chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
+    github.comments = [{"at": f"2026-12-23T10:00:{second:02}Z", "author": "me", "where": "a.txt line 1" if second == 1 else "",
+                        "text": f"Remark {second}, not {KEY}"} for second in range(1, 12)]
+    fake.script["thread"] += [[call("write_file", path="a.txt", content="2\n")], [{"delta": "Fixed"}]]
+    await look(world, chat)
+    await settle(runner)
+    order = runner.store.list_messages(chat["id"])[-4]
+    assert order["meta"]["title"] == "Comment on GitHub by me" and "me, about a.txt line 1:\nRemark 1, not" in order["content"]
+    assert "Remark 10," in order["content"] and "Remark 11," not in order["content"] and KEY not in order["content"]
+    chat = runner.store.get_chat(chat["id"])
+    assert chat["pr_state"] == "testing" and not github.pulls[1]["merged"]
+
+    # The rest comes next. Without a change the pull request goes on.
+    fake.script["thread"] += [[{"delta": "Because of that."}]]
+    await look(world, chat)
+    await settle(runner)
+    assert "Remark 11," in runner.store.list_messages(chat["id"])[-2]["content"]
+    assert (await look(world, chat))["pr_state"] == "merged"
+
+
+def test_client_reads_only_comments_of_people_of_the_repository():
+    def item(login, at, association="OWNER", kind="User", moment="created_at", **more):
+        return {"user": {"login": login, "type": kind}, "author_association": association, "body": login, moment: at, **more}
+
+    answers = {
+        "/repos/me/code/issues/7/comments": [item("late", "3"), item("stranger", "3", "NONE"), item("robot", "3", kind="Bot")],
+        "/repos/me/code/pulls/7/comments": [item("line", "2", path="a.py", line=None, original_line=4), item("old", "1")],
+        "/repos/me/code/pulls/7/reviews": [item("review", "4", "COLLABORATOR", moment="submitted_at"),
+                                           {**item("empty", "4", moment="submitted_at"), "body": ""}]}
+    client = Github(KEY, "me/code", transport=httpx.MockTransport(lambda request: httpx.Response(200, json=answers[request.url.path])))
+    assert [(found["author"], found["where"]) for found in client.comments(7, "1")] == [
+        ("line", "a.py line 4"), ("late", ""), ("review", "")]
 
 
 async def test_a_thread_that_repairs_nothing_asks_the_user(world):

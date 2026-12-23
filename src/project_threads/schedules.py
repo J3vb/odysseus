@@ -1,4 +1,4 @@
-"""Tasks that start by themselves at a fixed time. Only the user makes them."""
+"""Tasks that start by themselves at a fixed time. The user makes them, or a chat when the user asks for it."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .git_ops import GitError
 from .pulls import Busy
-from .store import OPEN_STATUSES, is_resolved
+from .store import ASKING, OPEN_STATUSES, WAITING, is_resolved
 from .tools import ToolError
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 LOOK_SECONDS = 20
 MAX_SCHEDULES = 30
 _WEEKDAYS = {"daily": range(7), "weekdays": range(5), **{str(day): (day,) for day in range(7)}}
+THREAD = "chat:"  # with the id of a thread behind it: go on with that thread
 REPEATS = (*_WEEKDAYS, "once")
 
 
@@ -42,6 +43,13 @@ def next_run(repeat: str, at: str, day: str, zone: str, after: float) -> Optiona
     return None
 
 
+def is_zone(name: str) -> bool:
+    try:
+        return bool(ZoneInfo(name))
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return False
+
+
 def title_of(task: str) -> str:
     line = " ".join(task.strip().split("\n")[0].split())
     return line if len(line) <= 60 else line[:60].rsplit(" ", 1)[0] + "…"
@@ -54,12 +62,20 @@ class Schedules:
         self._now = now
 
     def save(self, project_id: str, schedule_id: int = 0, **fields) -> dict:
+        upcoming = self.check(fields)
         if not schedule_id and len(self._store.list_schedules(project_id)) >= MAX_SCHEDULES:
             raise ToolError(f"A project can have {MAX_SCHEDULES} scheduled tasks at most")
+        return self._store.save_schedule(project_id, schedule_id, {**fields, "next_at": upcoming, "is_on": 1, "note": ""})
+
+    def now(self) -> float:
+        return self._now()
+
+    def check(self, fields: dict) -> float:
+        """The first time that this task would start."""
         upcoming = next_run(fields["repeat"], fields["at"], fields["day"], fields["zone"], self._now())
         if upcoming is None:
             raise ToolError("This moment is already over")
-        return self._store.save_schedule(project_id, schedule_id, {**fields, "next_at": upcoming, "is_on": 1, "note": ""})
+        return upcoming
 
     def switch(self, schedule: dict, on: bool) -> dict:
         upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now()) if on else None
@@ -95,6 +111,14 @@ class Schedules:
         if schedule["target"] == "main":
             chat_id = store.main_chat(project["id"])["id"]
             runner.tell(chat_id, schedule["task"], meta)
+        elif schedule["target"].startswith(THREAD):
+            chat_id = schedule["target"][len(THREAD):]
+            chat = store.get_chat(chat_id)
+            if chat is None:
+                raise ToolError("the thread does not exist any more")
+            if chat["status"] in (ASKING, WAITING):
+                raise ToolError("the thread waits for your answer")
+            runner.tell(chat_id, schedule["task"], meta)
         else:
             last = store.get_chat(schedule["last_chat_id"]) if schedule["last_chat_id"] else None
             if last and last["status"] in OPEN_STATUSES and not is_resolved(last):
@@ -113,9 +137,11 @@ async def watch(runner: Callable[[], Optional[object]]) -> None:
         try:
             current = runner()
             if current is not None:
+                current.go_on()
                 current.schedules.look()
                 current.pictures.look()
                 current.messages.look()
+                current.news.look()
         except Exception:
             logger.warning("Could not look at the scheduled tasks", exc_info=True)
         await asyncio.sleep(LOOK_SECONDS)

@@ -6,8 +6,13 @@
 
 const DOUBLE_CLICK_MS = 700;
 const LAPTOP = 'laptop';
+const MODES = {
+  ask: ['Ask for approval', 'Asks before every command that is not in your list'],
+  approve: ['Approve for me', 'Only asks when a command can reach something outside its own copy of the code'],
+  full: ['Full access', 'Does not ask. Commands can use the internet and your whole home network'],
+};
 
-export function commandParts({ h, button, api, attempt }) {
+export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current }) {
   const code = text => h('code', {}, text);
 
   // "[failed, exit code 1, 14 s]" is the first line that the thread got back.
@@ -65,7 +70,8 @@ export function commandParts({ h, button, api, attempt }) {
       h('h3', {}, asked.internet ? 'Run this command with internet?' : 'Run this command?'),
       h('pre', { tabIndex: 0 }, asked.command),
       asked.internet
-        ? h('div', { class: 'projects-command-risk' }, 'With internet, a command can also send your code to someone else.')
+        ? h('div', { class: 'projects-command-risk' }, 'With internet, a command can also send your code to someone else.',
+          current()?.commands.mode === 'full' && ' Full access still asks this, because the project has a key.')
         : h('div', { class: 'projects-muted' }, asked.home.length
           ? `In its own copy of the code. It can reach ${asked.home.join(' and ')}. No internet.`
           : 'In its own copy of the code. No internet.'),
@@ -126,9 +132,37 @@ export function commandParts({ h, button, api, attempt }) {
       }, input, h('button', { type: 'submit', class: 'projects-btn' }, 'Add')));
   }
 
+  // Gives the changed project, or nothing when the user said no or it went wrong.
+  async function setMode(project, mode) {
+    if (mode === project.commands.mode) return null;
+    if (mode === 'full' && !await confirmLines([
+      'Threads then run every command without asking, also with internet. A command can send your code to someone else and reach every device on your home network.',
+      'Your "Never allowed" list still counts. With a key in this project, internet still asks.',
+    ], { title: 'Turn on full access for this project?', confirmText: 'Turn on' })) return null;
+    return attempt(() => api(`/projects/${project.id}/commands`, 'PATCH', { mode }));
+  }
+
+  // The button under the text field. Nothing when the threads of this project run no commands.
+  function modeButton(project, changed) {
+    const { on, mode } = project.commands;
+    if (!on) return null;
+    const choose = async value => {
+      const fresh = await setMode(project, value);
+      if (fresh) changed(fresh);
+    };
+    return h('button', {
+      type: 'button', class: `projects-field-input projects-mode${mode === 'full' ? ' is-full' : ''}`, 'aria-haspopup': 'menu',
+      title: 'When a command of a thread asks you first', disabled: project.archived_at > 0,
+      onclick: event => popMenu(event, Object.entries(MODES).map(([value, [label, detail]]) => [
+        h('span', { class: `projects-mode-option${value === mode ? ' is-chosen' : ''}${value === 'full' ? ' is-full' : ''}` },
+          h('span', {}, label, h('small', {}, detail)), value === mode && icon('check', 14)),
+        () => choose(value)])),
+    }, MODES[mode][0], icon('down', 14));
+  }
+
   // The part "Commands" of the project settings. Every change is saved at once.
   function settings(section, project, changed) {
-    const { on, ask, always, never, home: atHome } = project.commands;
+    const { on, mode, always, never, home: atHome } = project.commands;
     const send = async (path, method, change, focus = '') => {
       const fresh = await attempt(() => api(`/projects/${project.id}${path}`, method, change));
       if (fresh) changed(fresh);
@@ -146,6 +180,17 @@ export function commandParts({ h, button, api, attempt }) {
         onchange: event => save({ [name]: event.target.checked }),
       }));
     const ready = h('div', { class: 'is-error', 'aria-live': 'polite', hidden: true });
+    const pickMode = async value => {
+      const fresh = await setMode(project, value);
+      if (fresh) changed(fresh);
+      if (!section.isConnected) return;
+      settings(section, fresh || project, changed);
+      section.querySelector('input[type="radio"]:checked')?.focus();
+    };
+    const modes = h('fieldset', { class: 'projects-modes' }, h('legend', {}, 'When to ask you'),
+      Object.entries(MODES).map(([value, [label, detail]]) => h('label', { class: value === 'full' ? 'is-full' : '' },
+        h('input', { type: 'radio', name: 'projects-mode', value, checked: value === mode, onchange: () => pickMode(value) }),
+        h('span', {}, h('strong', {}, label), h('span', { class: 'projects-field' }, detail)))));
     const always_ = list('Always allowed', 'Also with more words behind it, such as npm test -- meter. Looking at files in the copy is always allowed.', 'always', always, save);
     const never_ = list('Never allowed', 'The thread hears that it may not do this, and you get no question.', 'never', never, save);
     always_.dataset.rules = 'always';
@@ -154,12 +199,11 @@ export function commandParts({ h, button, api, attempt }) {
       h('h2', {}, 'Commands'), ready,
       choice('Let threads run commands', "Tests, checks and builds, only in the thread's own copy of the code.", on, 'on'),
       ...(on ? [
-        choice('Ask before a command that is not in a list',
-          'Off: every command without internet runs by itself, except what you never allow.', ask, 'ask'),
+        modes,
+        h('div', { class: 'projects-muted' }, 'A command that needs internet asks every time. Only with Full access it does not, unless this project has a key.'),
         always_, never_,
-        h('div', { class: 'projects-muted' }, 'A command that needs internet always asks you first.'),
         choice('Let commands reach my home network',
-          'Only the addresses in the list, and still no internet. The question before a command stays as you set it above.', atHome, 'home'),
+          'Only the addresses in the list, and still no internet. A command then asks first, unless it is in your list or you chose Full access.', atHome, 'home'),
         ...(atHome ? home(project, send) : []),
       ] : []),
     ]);
@@ -174,5 +218,5 @@ export function commandParts({ h, button, api, attempt }) {
     }
   }
 
-  return { line, row, question, settings, wants: chat => (chat.asked ? sentence('Wants to run', chat.asked.command).text : ['Wants to run a command']) };
+  return { line, row, question, settings, modeButton, wants: chat => (chat.asked ? sentence('Wants to run', chat.asked.command).text : ['Wants to run a command']) };
 }

@@ -187,6 +187,8 @@ _ADDED_COLUMNS = (
     ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "news_at", "REAL NOT NULL DEFAULT 0"),
+    ("projects", "zone", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "goal", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "main_thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("projects", "thread_thinking", "TEXT NOT NULL DEFAULT 'on'"),
@@ -195,6 +197,7 @@ _ADDED_COLUMNS = (
     ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "restarts", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "recap", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "recap_until", "INTEGER NOT NULL DEFAULT 0"),
@@ -210,6 +213,7 @@ _ADDED_COLUMNS = (
     ("chats", "pr_tries", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "pr_heard", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
@@ -520,6 +524,12 @@ class Store:
         with self._db() as db:
             return [row["id"] for row in db.execute("SELECT id FROM chats WHERE inbox != '[]' AND kind = 'main'")]
 
+    def chats_with_news(self, before: float) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
+                "WHERE c.news_at > 0 AND c.news_at <= ? AND p.archived_at = 0", (before,))]
+
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
 
@@ -541,6 +551,7 @@ class Store:
             db.execute("DELETE FROM shown_files WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+            db.execute("DELETE FROM schedules WHERE target = ?", (f"chat:{chat_id}",))
         with self._log_db() as db:
             db.execute("DELETE FROM events WHERE chat_id = ?", (chat_id,))
         self._remove_files(self.shown_path(file_id) for file_id in shown)
@@ -557,14 +568,21 @@ class Store:
         with self._db() as db:
             db.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", [*fields.values(), row_id])
 
-    def stop_interrupted_chats(self) -> list[dict]:
-        """Mark work that was busy when the server went down."""
+    def mark_interrupted_chats(self, max_restarts: int) -> list[dict]:
+        """Mark work that was busy when the server went down. A thread waits to go on, the rest is stopped.
+
+        A thread that was busy at each of the last restarts can be their cause, so that one is stopped too."""
+        found = []
         with self._db() as db:
-            rows = db.execute("SELECT * FROM chats WHERE status IN ('queued', 'running')").fetchall()
-            db.execute(
-                "UPDATE chats SET status = 'stopped', error = ? WHERE status IN ('queued', 'running')",
-                ("Odysseus restarted. Send a message to continue.",))
-        return [dict(row) for row in rows]
+            for chat in db.execute("SELECT * FROM chats WHERE status IN ('queued', 'running')").fetchall():
+                goes_on = chat["kind"] == "thread" and chat["restarts"] < max_restarts
+                if goes_on:
+                    db.execute("UPDATE chats SET status = 'queued', restarts = restarts + 1 WHERE id = ?", (chat["id"],))
+                else:
+                    db.execute("UPDATE chats SET status = 'stopped', error = ? WHERE id = ?",
+                               ("Odysseus restarted. Send a message to continue.", chat["id"]))
+                found.append({**dict(chat), "goes_on": goes_on})
+        return found
 
     # GitHub
 
