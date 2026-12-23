@@ -6,7 +6,9 @@ import base64
 import binascii
 import json
 import os
+import threading
 import uuid
+from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,9 +16,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
+from src.constants import DATA_DIR, PROJECT_THREADS_DIR
 from src.project_threads import commands, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
+from src.project_threads.laptop import LaptopNews
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
 from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, redact
@@ -131,17 +135,26 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
     pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
+    creating = threading.Lock()
 
     def service() -> Runner:
-        if "runner" not in created:
-            from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-            from src.storage_overview import disk_space
-            target = folder or PROJECT_THREADS_DIR
-            created["runner"] = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
-            created["runner"].store.prune_log()
-            created["runner"].recover()
-            created["runner"].github_login.clean_up()
-        return created["runner"]
+        with creating:
+            if "runner" not in created:
+                from src.storage_overview import disk_space
+                target = folder or PROJECT_THREADS_DIR
+                new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
+                new.store.prune_log()
+                new.recover()
+                new.github_login.clean_up()
+                created["runner"] = new
+            return created["runner"]
+
+    def used_store() -> Optional[Store]:
+        """The projects, or None when nobody has used them yet."""
+        used = "runner" in created or os.path.exists(os.path.join(folder or PROJECT_THREADS_DIR, "projects.db"))
+        return service().store if used else None
+
+    laptop_news = LaptopNews(used_store, Path(folder or DATA_DIR))
 
     def user(request: Request) -> str:
         owner = require_user(request)
@@ -597,6 +610,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.get("/chats/{chat_id}/messages")
     async def get_messages(request: Request, chat_id: str, after: int = 0):
         _, chat = chat_for(request, chat_id)
+        if chat["kind"] == "thread":
+            laptop_news.looked_at(chat_id)
         live = service().live.get(chat_id)
         return {"messages": service().store.list_messages(chat_id, after), "chat": show_chat(chat),
                 "text": live["text"] if live else ""}
@@ -658,4 +673,5 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.include_router(pages)
     both.stop_running_work = stop_running_work
     both.runner = service
+    both.laptop_news = laptop_news
     return both

@@ -98,8 +98,9 @@ def release_single_instance(handle):
 class Tray:
     """Hidden window that owns the icon. Create and run it on one thread."""
 
-    def __init__(self, url):
+    def __init__(self, url, note=lambda: ""):
         self._url = url
+        self._note = note
         self._stats = None
         self._icon = None
         self._added = False
@@ -272,6 +273,8 @@ class Tray:
         if self._stats:
             for line in tooltip(self._stats).splitlines()[1:]:
                 self._user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, line)
+            if note := self._note():
+                self._user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, note)
             self._user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         self._user32.AppendMenuW(menu, MF_STRING, MENU_OPEN, "Open Odysseus")
         self._user32.AppendMenuW(menu, MF_STRING, MENU_STOP, f"Stop {APP_NAME}")
