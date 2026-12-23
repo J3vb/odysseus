@@ -11,6 +11,7 @@ import httpx
 API = "https://api.github.com"
 _TIMEOUT_S = 30
 _MAX_LOG_BYTES = 20_000_000
+_MERGED_TO_CHECK = 10
 _GOOD = frozenset({"success", "neutral", "skipped"})
 _REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 _ORDER = ("red", "wait", "ok", "skip")
@@ -126,12 +127,13 @@ class Github:
         return self._json("PUT", f"/repos/{self.repo}/pulls/{number}/merge",
                           json={"sha": head, "merge_method": "merge", "commit_title": title})["sha"]
 
-    def last_merged_head(self, base: str) -> str:
-        """The commit of the pull request that was merged last."""
+    def merged_heads(self, base: str) -> list[str]:
+        """The commits of the pull requests that were merged last, newest first."""
         pulls = self._json("GET", f"/repos/{self.repo}/pulls", params={
             "state": "closed", "base": base, "sort": "updated", "direction": "desc", "per_page": 20})
         merged = [item for item in pulls if item.get("merged_at")]
-        return max(merged, key=lambda item: item["merged_at"])["head"]["sha"] if merged else ""
+        merged.sort(key=lambda item: item["merged_at"], reverse=True)
+        return [item["head"]["sha"] for item in merged[:_MERGED_TO_CHECK]]
 
     def checks(self, head: str, known_jobs: Optional[dict] = None) -> list[dict]:
         """Every test of one commit, as {name, state, note, jobs}. A matrix counts as one test."""

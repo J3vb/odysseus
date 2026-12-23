@@ -70,10 +70,12 @@ class FakeGithub:
                 item.update(state="closed", merged=True, merge_commit_sha=commit)
                 return commit
 
-            def last_merged_head(self, base):
-                return "before"
+            def merged_heads(self, base):
+                return ["without tests", "before"]
 
             def checks(self, head, known_jobs=None):
+                if head == "without tests":
+                    return []
                 states = fake.results.get(head, {})
                 return [{"name": name, "state": states.get(name, "red" if name == "gitleaks" else "ok"), "note": "",
                          "jobs": [1]} for name in fake.default]
@@ -346,6 +348,13 @@ async def test_the_watcher_merges_by_itself_and_stops(world, monkeypatch):
 
 
 # The client
+
+def test_merged_pull_requests_come_newest_first():
+    pulls_there = [{"merged_at": merged, "head": {"sha": sha}} for sha, merged in
+                   (("old", "2026-12-21T10:00:00Z"), ("closed", None), ("new", "2026-12-22T10:00:00Z"))]
+    github = Github(KEY, "me/code", transport=httpx.MockTransport(lambda request: httpx.Response(200, json=pulls_there)))
+    assert github.merged_heads("custom") == ["new", "old"]
+
 
 def test_client_groups_tests_and_uses_the_newest_run():
     def answer(request):
