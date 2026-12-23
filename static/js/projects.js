@@ -41,6 +41,19 @@ const PULLS = {
   closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', why: 'its pull request was closed', retry: 'Open a new pull request' },
   merged: { dot: 'merged', now: 'Merged' },
 };
+const STEP_MARKS = { done: ['check', 'done'], doing: ['busy', 'working on it'], todo: ['open', 'not done'] };
+const ACTIONS = {
+  list_files: [name => (name ? `Looked in ${name}` : 'Looked at the files'), count => `Looked in ${count} folders`],
+  read_file: [name => `Read ${name}`, count => `Read ${count} files`],
+  search_files: [text => `Searched the code for "${text}"`, count => `Searched the code for ${count} words`],
+  write_file: [name => `Wrote ${name}`, count => `Wrote ${count} files`],
+  edit_file: [name => `Changed ${name}`, count => `Changed ${count} files`],
+  delete_file: [name => `Deleted ${name}`, count => `Deleted ${count} files`],
+  list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
+  read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
+};
+// These show something in the chat themselves, so they need no line in the list.
+const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps'];
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
   ['Needs you', chat => isReady(chat)],
@@ -64,6 +77,9 @@ const ICONS = {
   down: '<path d="m6 9 6 6 6-6"/>',
   right: '<path d="m9 6 6 6-6 6"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+  check: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m7 12.5 3.5 3.5L17 9"/>',
+  open: '<circle cx="12" cy="12" r="9.5"/>',
+  busy: '<circle cx="12" cy="12" r="9.5" stroke-width="3" stroke-dasharray="3 4.46"/>',
   merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
 };
 
@@ -243,6 +259,7 @@ class ChatPane {
     this.chatId = chatId;
     this.messages = [];
     this.nodes = new Map();
+    this.unfolded = new Set();
     this.liveText = '';
     this.following = true;
     this.position = 0;
@@ -345,18 +362,20 @@ class ChatPane {
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
     const reports = new Map(this.messages.filter(message => message.role === 'report')
       .map(message => [message.meta.chat_id, message.id]));
+    const turns = splitTurns(this.messages);
     // Messages do not change, so a node is only made again when the files or threads it shows did.
-    const nodes = this.messages.map(message => {
+    const nodes = this.messages.flatMap(message => {
+      if (message.role === 'tool') return this.toolNodes(message, calls, turns);
       const thread = message.role === 'report' && reports.get(message.meta.chat_id) === message.id
         ? chatById(message.meta.chat_id) : null;
       const why = needsUser(thread);
       const shows = message.role === 'report'
         ? [why, why && thread.title, why && _files.filter(file => file.chat_id === thread.id).map(file => file.id)]
-        : [message.meta.name === 'show_file' && _files.map(file => file.id)];
+        : [];
       const key = JSON.stringify(shows);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, calls, this.chatId);
+      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message);
       this.nodes.set(message.id, { key, node });
       return node;
     }).filter(Boolean);
@@ -371,6 +390,58 @@ class ChatPane {
     while (this.box.children.length > nodes.length) this.box.lastElementChild.remove();
     if (forceScroll) this.following = true;
     if (this.following) this.keepPlace();
+  }
+
+  // The tools of one turn become one list of steps, at the place of the first tool.
+  toolNodes(message, calls, turns) {
+    const turn = turns.find(item => item.tools.includes(message));
+    const result = [];
+    if (turn.tools[0] === message) {
+      const busy = turn === turns[turns.length - 1] && isBusy(chatById(this.chatId));
+      const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, turn.answered, this.unfolded.has(message.id)],
+        () => this.stepsNode(turn, calls, busy));
+      if (card) result.push(card);
+    }
+    const thread = startedThread(message);
+    const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
+    const shown = this.keep(message.id, [file?.id, thread && [thread.title, thread.status, dotKind(thread)]], () => {
+      if (thread) return startedRow(thread);
+      if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+      return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
+    });
+    if (shown) result.push(shown);
+    return result;
+  }
+
+  keep(id, shows, make) {
+    const key = JSON.stringify(shows);
+    if (this.nodes.get(id)?.key !== key) this.nodes.set(id, { key, node: make() });
+    return this.nodes.get(id).node;
+  }
+
+  stepsNode(turn, calls, busy) {
+    const first = turn.tools[0].id;
+    const unfolded = this.unfolded.has(first);
+    const { steps, actions } = turnSteps(turn, busy);
+    const done = turn.tools.filter(message => message.meta.name !== 'update_steps');
+    if (!steps.length && !actions.length && !done.length) return null;
+    const quiet = done.every(message => message.meta.ok && OWN_PLACE.includes(message.meta.name));
+    if (!steps.length && quiet) return null;
+    const raw = messages => unfolded && messages.length > 0 && h('div', { class: 'projects-steps-raw' },
+      messages.map(message => this.keep(`raw-${message.id}`, [], () => toolRow(message, calls.get(message.meta.call_id)))));
+    const rows = steps.length
+      ? steps.map(step => stepRow(step, raw(step.tools)))
+      : [...actions.map(text => stepRow({ text, status: 'done' })), busy && stepRow({ text: 'Working', status: 'doing' }), raw(done)];
+    return h('div', { class: `projects-steps ${steps.length ? '' : 'is-auto'}`, 'data-steps': first },
+      h('div', { role: 'list' }, rows),
+      done.length > 0 && h('button', {
+        type: 'button', class: 'projects-steps-more', 'aria-expanded': String(unfolded),
+        onclick: () => {
+          this.unfolded[unfolded ? 'delete' : 'add'](first);
+          this.render();
+          this.box.querySelector(`[data-steps="${first}"] .projects-steps-more`)?.focus();
+        },
+      }, unfolded ? 'Hide details' : 'Show details'));
   }
 
   renderActivity() {
@@ -404,6 +475,75 @@ class ChatPane {
   }
 }
 
+// ── What a chat did, as a list of steps ──
+
+function splitTurns(messages) {
+  const turns = [];
+  for (const message of messages) {
+    if (message.role === 'user' || !turns.length) turns.push({ tools: [], calls: new Map() });
+    const turn = turns[turns.length - 1];
+    if (message.role === 'tool') turn.tools.push(message);
+    for (const call of message.meta.tool_calls || []) turn.calls.set(call.id, call);
+    if (message.role === 'assistant') turn.answered = !message.meta.tool_calls && !message.meta.stopped;
+  }
+  return turns;
+}
+
+// The plan of the model. Without one the actions that really happened, in plain words.
+function turnSteps(turn, busy) {
+  const plan = turn.tools.filter(message => message.meta.steps).pop()?.meta.steps;
+  if (!plan) return { steps: [], actions: actionLines(turn.tools, turn.calls) };
+  const steps = plan.map(step => ({ ...step, tools: [] }));
+  let now = 0;
+  for (const message of turn.tools) {
+    const sent = message.meta.steps;
+    if (sent) {
+      const doing = sent.findIndex(step => step.status === 'doing');
+      const open = doing >= 0 ? doing : sent.findIndex(step => step.status === 'todo');
+      now = open >= 0 ? open : sent.length - 1;
+    } else if (message.meta.name !== 'update_steps') steps[Math.min(now, steps.length - 1)].tools.push(message);
+  }
+  for (const step of steps.filter(item => item.status === 'doing')) {
+    // The answer itself is often the last step, and a model does not tick it off after that.
+    if (!busy) step.status = turn.answered ? 'done' : 'todo';
+    else step.note = actionLines(step.tools, turn.calls).pop();
+  }
+  return { steps, actions: [] };
+}
+
+function actionLines(tools, calls) {
+  const groups = [];
+  for (const message of tools) {
+    const { name, ok } = message.meta;
+    if (!ok || OWN_PLACE.includes(name)) continue;
+    const detail = toolDetail(calls.get(message.meta.call_id));
+    const last = groups[groups.length - 1];
+    if (last?.name === name) last.details.add(detail);
+    else groups.push({ name, details: new Set([detail]) });
+  }
+  return groups.map(({ name, details }) => {
+    const [one, many] = ACTIONS[name] || [() => `Used ${name}`, () => `Used ${name}`];
+    return details.size === 1 ? one([...details][0]) : many(details.size);
+  });
+}
+
+function stepRow({ text, status, note }, raw) {
+  const mark = h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': STEP_MARKS[status][1] }, icon(STEP_MARKS[status][0], 18));
+  return h('div', { class: `projects-step is-${status}`, role: 'listitem' }, mark,
+    h('div', {}, h('span', { class: 'projects-step-text' }, text), note && h('small', {}, note), raw));
+}
+
+function startedThread(message) {
+  if (message.meta.name !== 'start_thread' || !message.meta.ok) return null;
+  return chatById(message.content.match(/ with id (\w+)/)?.[1]);
+}
+
+function startedRow(chat) {
+  return h('button', { type: 'button', class: 'projects-needs-open is-started', onclick: () => attempt(() => openThread(chat.id)) },
+    statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title)),
+    h('small', {}, isReady(chat) ? 'ready' : STATUS_LABELS[chat.status]), icon('right', 14));
+}
+
 function shownBy(message, call, chatId) {
   if (message.meta.name !== 'show_file' || !message.meta.ok) return null;
   try {
@@ -414,17 +554,18 @@ function shownBy(message, call, chatId) {
   }
 }
 
-function toolRow(message, calls, chatId) {
-  const call = calls.get(message.meta.call_id);
-  let detail = '';
+function toolDetail(call) {
   try {
     const values = JSON.parse(call?.function.arguments || '{}');
-    detail = values.path || values.name || values.title || values.text || '';
-  } catch { /* the model sent broken arguments, the output says so */ }
-  const file = shownBy(message, call, chatId);
-  if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+    return String(values.path || values.name || values.title || values.text || '');
+  } catch {
+    return ''; // the model sent broken arguments, the output says so
+  }
+}
+
+function toolRow(message, call) {
   return h('details', { class: message.meta.ok ? '' : 'is-failed' },
-    h('summary', {}, `${message.meta.name} ${detail}`),
+    h('summary', {}, `${message.meta.name} ${toolDetail(call)}`),
     h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
 }
 
@@ -441,8 +582,7 @@ function needsLine(chat, why) {
     h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
 }
 
-function messageNode(message, calls, chatId) {
-  if (message.role === 'tool') return toolRow(message, calls, chatId);
+function messageNode(message) {
   if (!message.content) return null;
   if (message.meta.from === 'github') {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
