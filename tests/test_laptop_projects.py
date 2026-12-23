@@ -57,6 +57,7 @@ def start(store, project, title="Dark mode"):
     ({"status": "done"}, "Finished, read its answer"),
     ({"status": "done", "head_commit": "b"}, "Ready to merge"),
     ({"status": "error", "error": "The model gave an empty answer"}, "Stopped with an error"),
+    ({"status": "asking", "summary": "Which database?"}, "Asks you: Which database?"),
     ({"status": "stopped", "error": "Odysseus restarted. Send a message to continue."}, "Stopped, because Odysseus restarted"),
     ({"status": "done", "head_commit": "b", "pr_state": "green"}, "Tests are green, ready to merge"),
     ({"status": "done", "head_commit": "b", "pr_state": "conflict"}, "In conflict with newer code, you have to choose"),

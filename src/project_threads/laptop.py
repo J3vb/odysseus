@@ -47,6 +47,8 @@ def news_of(chat: dict) -> str:
     """Why this thread needs the user, or '' when it does not. What the user did is no news."""
     if chat["status"] == "error":
         return "Stopped with an error"
+    if chat["status"] == "asking":
+        return f"Asks you: {chat['summary']}" if chat["summary"] else "Has a question for you"
     if chat["status"] == "stopped":
         return "Stopped, because Odysseus restarted" if chat["error"].startswith("Odysseus restarted") else ""
     if chat["status"] != "done":
