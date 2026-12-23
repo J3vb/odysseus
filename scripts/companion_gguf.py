@@ -79,9 +79,9 @@ def read_header(path):
 def overhead(resident):
     """Return what llama.cpp takes on top of the model and the conversation.
 
-    Measured on an RTX Spark: 1.3 GB for a model of 0.6 GB, 4 to 5 GB for one of 20 GB.
+    Measured on an RTX Spark: up to 2 GB for a model of 0.6 GB, 8 GB for one of 20 GB.
     """
-    return OVERHEAD_BYTES + resident // 5
+    return OVERHEAD_BYTES + resident * 3 // 10
 
 
 def needs(files):
