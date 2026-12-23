@@ -680,10 +680,16 @@ class Runner:
             messages = context.with_note(messages, _LOOP_NOTE)
         started, text, calls, usage = time.monotonic(), "", [], {}
         error = ""
+
+        def reading(read: int, total: int) -> None:
+            if total > 0:
+                live["activity"] = f"reading the chat, {min(100, read * 100 // total)}%"
+
         try:
             async for event in _events(stream(
                     target.url, target.model, messages, temperature=0.2, max_tokens=answer_tokens,
                     headers=target.headers, tools=schemas, session_id=f"project-{chat['id']}",
+                    on_prompt_progress=reading,
                     thinking_mode=chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"])):
                 if isinstance(event.get("delta"), str):
                     if event.get("thinking"):

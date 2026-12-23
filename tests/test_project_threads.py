@@ -506,6 +506,23 @@ async def test_a_model_that_repeats_itself_gets_one_new_try(setup):
     assert stored[-1] == "Found it" and not any("word_1" in text or "Note from Odysseus" in text for text in stored)
 
 
+async def test_the_user_sees_how_far_the_model_is_with_reading(setup):
+    runner, project, _ = setup
+    seen = []
+
+    async def slow(url, model, messages, on_prompt_progress, **kwargs):
+        for read in (0, 500, 1000):
+            on_prompt_progress(read, 1000)
+            seen.append(runner.live[chat["id"]]["activity"])
+            yield 'data: {"type": "nothing"}\n\n'
+        yield 'data: {"delta": "Done"}\n\n'
+
+    runner._stream = slow
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert seen == ["reading the chat, 0%", "reading the chat, 50%", "reading the chat, 100%"]
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+
 async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
     runner, project, fake = setup
     fake.script["thread"] = [looped(), looped()]
