@@ -12,6 +12,7 @@ _KEEP_RECENT = 6
 _SHORT = 300
 PICTURE_TOKENS = 2_100
 MAX_PICTURES = 4
+_WHERE_FROM = {"read_project_file": "[From the project files.]", "make_pictures": "[What you just made. This is not a message from the user.]"}
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
 - Answer questions yourself. Use the read tools to look in the code when that helps.
@@ -118,7 +119,7 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
                 open_calls.remove(meta["call_id"])
                 result.append({"role": "tool", "tool_call_id": meta["call_id"], "content": message["content"]})
                 if meta.get("pictures"):
-                    waiting.append({"role": "user", "content": with_pictures({"content": "[From the project files.]", "meta": meta}, show)})
+                    waiting.append({"role": "user", "content": with_pictures({"content": _WHERE_FROM.get(meta.get("name"), ""), "meta": meta}, show)})
                 if not open_calls:
                     close_calls()
         elif role == "report":

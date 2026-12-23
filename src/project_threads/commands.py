@@ -300,7 +300,7 @@ class Commands:
         """The user pressed a button. The thread goes on where it stopped."""
         chat = self._store.get_chat(chat_id)
         asked = self.asked(chat)
-        if chat["status"] != WAITING or asked["id"] != question or asked.get("answer"):
+        if chat["status"] != WAITING or asked.get("kind") or asked["id"] != question or asked.get("answer"):
             raise GitError("This question is already answered")
         if self._runner.is_working(chat_id):
             raise Busy("This thread is still busy. Try again.")
@@ -331,7 +331,7 @@ class Commands:
         asked = self.asked(chat)
         if asked and not asked.get("answer"):
             self._store.add_message(chat["id"], "tool", f"[not run. {why}]", {
-                "call_id": asked["call_id"], "name": "run_command", "ok": False})
-            self._store.log(chat["project_id"], chat["id"], "command", text=f"Not run: {asked['command']}")
+                "call_id": asked["call_id"], "name": asked.get("name", "run_command"), "ok": False})
+            self._store.log(chat["project_id"], chat["id"], "command", text=f"Not run: {asked['command'] or asked['name']}")
         if asked:
             self._store.update_chat(chat["id"], asked="")

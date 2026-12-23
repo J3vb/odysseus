@@ -407,6 +407,11 @@ class Store:
                 "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread'").fetchall()
         return [dict(row) for row in rows]
 
+    def waiting_chats(self) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM chats WHERE status = ?", (WAITING,)).fetchall()
+        return [dict(row) for row in rows]
+
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
 
@@ -686,7 +691,10 @@ class Store:
                     pass
 
     def add_sent_picture(self, project_id: str, chat_id: str, name: str, content: bytes) -> dict:
-        """Keep a picture of the user. Pasted screenshots often have the same name, so it can get a number."""
+        return self.add_picture(project_id, chat_id, name, content, "sent")
+
+    def add_picture(self, project_id: str, chat_id: str, name: str, content: bytes, kind: str) -> dict:
+        """Keep a picture next to the older ones. Pasted screenshots often have the same name, so it can get a number."""
         stem, extension = os.path.splitext(name)
         with self._lock:
             with self._db() as db:
@@ -695,7 +703,7 @@ class Store:
             while name in taken:
                 count += 1
                 name = f"{stem} {count}{extension}"
-            self.show_file(project_id, chat_id, name, "sent", content)
+            self.show_file(project_id, chat_id, name, kind, content)
             with self._db() as db:
                 row = db.execute("SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
         return {"id": row["id"], "name": name}

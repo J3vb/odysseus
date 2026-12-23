@@ -6,8 +6,8 @@ the GPU. This helper runs on Windows itself and needs nothing but Python and
 nvidia-smi. It also shows an icon next to the Windows clock. Start it with
 scripts/install-laptop-meter.ps1. While the icon shows, it also looks for updates of
 Odysseus (companion_updates.py), runs the local models (companion_models.py) and voice
-(companion_voice.py), shows notifications about threads and keeps the laptop awake while
-they work (companion_projects.py).
+(companion_voice.py), makes pictures (companion_pictures.py), shows notifications about
+threads and keeps the laptop awake while they work (companion_projects.py).
 """
 
 import argparse
@@ -209,6 +209,7 @@ def main():
     args = parser.parse_args()
 
     from companion_models import Models
+    from companion_pictures import Pictures
     from companion_projects import Projects
     from companion_updates import Updates
     from companion_voice import Voice
@@ -235,7 +236,7 @@ def main():
         tray.close()
 
     Updates(Path(__file__).resolve().parent, args.output.parent, make_way).start()
-    for part in (Models, Voice):
+    for part in (Models, Voice, Pictures):
         try:
             part(args.output.parent).run()
         except OSError:
