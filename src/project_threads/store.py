@@ -89,6 +89,12 @@ CREATE TABLE IF NOT EXISTS shown_files (
     created_at REAL NOT NULL,
     UNIQUE (chat_id, name)
 );
+CREATE TABLE IF NOT EXISTS web_addresses (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    address TEXT NOT NULL,
+    url TEXT NOT NULL,
+    PRIMARY KEY (project_id, address)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS github_logins (
     owner TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -410,6 +416,19 @@ class Store:
             rows = db.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND id > ? ORDER BY id", (chat_id, after)).fetchall()
         return [{**dict(row), "meta": json.loads(row["meta"])} for row in rows]
+
+    # Addresses on the internet that the chats of a project may open
+
+    def add_web_addresses(self, project_id: str, addresses: dict[str, str]) -> None:
+        with self._db() as db:
+            db.executemany("INSERT OR IGNORE INTO web_addresses (project_id, address, url) VALUES (?,?,?)",
+                           [(project_id, address, url) for address, url in addresses.items()])
+
+    def web_address(self, project_id: str, address: str) -> str:
+        with self._db() as db:
+            row = db.execute("SELECT url FROM web_addresses WHERE project_id = ? AND address = ?",
+                             (project_id, address)).fetchone()
+        return row["url"] if row else ""
 
     # Usage, kept when the log is cleaned up
 

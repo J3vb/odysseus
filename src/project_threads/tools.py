@@ -1,4 +1,6 @@
-"""The only tools a project chat has. Commands are in commands.py. There is no network, mail or settings tool here."""
+"""The only tools a project chat has. There is no mail or settings tool here.
+
+Commands are in commands.py, the internet is in web.py."""
 from __future__ import annotations
 
 import json
