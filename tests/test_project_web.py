@@ -8,7 +8,7 @@ from src.project_threads.tools import ToolError
 from src.project_threads.web import WebTools, addresses_in, remember_typed
 from tests.test_project_threads import call, client, repo, settle, setup  # noqa: F401
 
-DOCS = "https://docs.example.org/api"
+DOCS = "https://docs.example.org/guide/api"
 
 
 class FakeWeb:
@@ -56,7 +56,9 @@ async def test_search_then_read_then_follow_a_link(tools, internet):
 
 @pytest.mark.parametrize("url", [
     DOCS + "?d=code", DOCS + "/code", "https://docs.example.org/code", "https://code.docs.example.org/",
-    "https://code@docs.example.org/api", "https://docs.example.org:8443/api", "https://evil.example/", "file:///etc/passwd"])
+    "https://code@docs.example.org/guide/api", "https://docs.example.org:8443/guide/api", "https://code.evil.example/",
+    "https://evil.example/code", "https://evil.example/?d=code", "https://docs.code.evil.example/", "https://10.0.0.1/",
+    "https://docs.example/code/sitemap.xml", "https://code_1.example/", "file:///etc/passwd"])
 async def test_a_model_cannot_make_an_address(tools, internet, url):
     await tools.call("web_search", {"query": "api"})
     await refused(tools, url)
@@ -65,7 +67,7 @@ async def test_a_model_cannot_make_an_address(tools, internet, url):
 
 async def test_the_known_address_is_opened_and_not_what_the_model_wrote(tools, internet):
     await tools.call("web_search", {"query": "api"})
-    for url in (DOCS + "#my-secret-code", "http://DOCS.example.org/api/", "docs.example.org/api"):
+    for url in (DOCS + "#my-secret-code", "http://DOCS.example.org/guide/api/", "docs.example.org/guide/api"):
         await tools.call("read_page", {"url": url})
     assert internet.opened == [DOCS] * 3
 
@@ -79,6 +81,15 @@ async def test_the_front_page_of_a_known_site_opens(tools, internet):
     internet.pages["https://docs.example.org/"] = {"content": "Welcome"}
     await tools.call("web_search", {"query": "api"})
     assert "Welcome" in await tools.call("read_page", {"url": "https://docs.example.org"})
+
+
+@pytest.mark.parametrize("url,opened", [
+    ("https://docs.unraid.net", "https://docs.unraid.net/"), ("http://docs.unraid.net/#code", "https://docs.unraid.net/"),
+    ("docs.unraid.net/API/", "https://docs.unraid.net/API"), ("unraid.net/llms.txt", "https://unraid.net/llms.txt")])
+async def test_the_start_of_a_site_opens_without_a_search(tools, internet, url, opened):
+    internet.pages[opened] = {"content": "Welcome"}
+    assert "Welcome" in await tools.call("read_page", {"url": url})
+    assert internet.opened == [opened]
 
 
 async def test_no_secrets_and_no_code_in_a_search(tools, internet):
@@ -200,7 +211,7 @@ def test_api_remembers_what_the_user_types(client, setup, internet):
     base = "/api/project-threads"
     fake.script["main"] = [[{"delta": "ok"}]]
     fake.script["thread"] = [[{"delta": "ok"}]]
-    api.post(f"{base}/chats/{runner.store.main_chat(project['id'])['id']}/messages", json={"text": "see docs.example.org/api"})
+    api.post(f"{base}/chats/{runner.store.main_chat(project['id'])['id']}/messages", json={"text": "see docs.example.org/guide/api"})
     api.post(f"{base}/projects/{project['id']}/threads", json={"title": "T", "task": "read https://two.example/x"})
-    assert runner.store.web_address(project["id"], "docs.example.org/api") == DOCS
+    assert runner.store.web_address(project["id"], "docs.example.org/guide/api") == DOCS
     assert runner.store.web_address(project["id"], "two.example/x") == "https://two.example/x"
