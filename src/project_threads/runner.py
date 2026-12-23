@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, code_rules, context, library, memory, models
+from . import code_folders, code_rules, context, library, memory, models, recap
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .git_ops import Git, GitError, remove_folder
@@ -150,6 +150,9 @@ class Runner:
         self._context_window = context_window
         self._free_space = free_space or (lambda: shutil.disk_usage(store.folder).free)
         self._tasks: dict[str, asyncio.Task] = {}
+        self._tidying: dict[str, asyncio.Task] = {}
+        self._prompts: dict[str, tuple[str, str]] = {}
+        self._changed_own_prompt: set[str] = set()
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._merge_locks: dict[str, asyncio.Lock] = {}
         self._blind: dict[tuple[str, str], float] = {}
@@ -358,6 +361,8 @@ class Runner:
     def _launch(self, chat: dict, again: bool = False) -> None:
         self.store.update_chat(chat["id"], status="queued" if chat["kind"] == "thread" else "running", error="", resolved_at=0)
         self.live[chat["id"]] = {"activity": "waiting", "text": "", "since": time.time()}
+        if chat["id"] in self._tidying:
+            self._tidying.pop(chat["id"]).cancel()
         task = asyncio.create_task(self._run(chat["id"], again))
         self._tasks[chat["id"]] = task
 
@@ -380,8 +385,62 @@ class Runner:
                 self._empty_inbox(chat["id"], only_own=True)
                 if go_on:
                     self._launch(current)
+            elif current and current["kind"] == "main" and current["status"] == "idle" and not self._closing:
+                self._tidying[chat["id"]] = asyncio.create_task(self._tidy_quietly(current))
 
         task.add_done_callback(finished)
+
+    async def _tidy_quietly(self, chat: dict) -> None:
+        """Make the main chat short while nobody waits. A new message stops this, then it happens after the next answer."""
+        try:
+            project = self.store.get_project(chat["project_id"])
+            target = await asyncio.to_thread(self._target, project, chat)
+            await self._tidy(project, chat, target, recap.QUIET_TOKENS)
+        except Exception as exc:
+            if not isinstance(exc, (RunFailed, models.ModelUnavailable)):
+                logger.exception("Could not shorten project chat %s", chat["id"])
+        finally:
+            if self._tidying.get(chat["id"]) is asyncio.current_task():
+                del self._tidying[chat["id"]]
+
+    async def _tidy(self, project: dict, chat: dict, target: models.ModelTarget, limit: int) -> None:
+        """Replace the older part of the main chat by a summary, only for the model. See recap.py."""
+        plan = recap.plan(chat, self.store.list_messages(chat["id"]), min(limit, await self._window(target) // 2))
+        if plan is None:
+            return
+        if plan.older and chat["id"] in self.live:
+            self.live[chat["id"]].update(activity="summarizing the older messages", since=time.time())
+        started, text, error, usage = time.monotonic(), recap.summary_of(chat), "", {}
+        try:
+            for part in recap.requests(plan.older):
+                new = ""
+                stream = self._stream
+                if stream is None:
+                    from src.llm_core import stream_llm as stream
+                async for event in _events(stream(
+                        target.url, target.model, recap.question(text, part), temperature=0.2, max_tokens=recap.ANSWER_TOKENS,
+                        headers=target.headers, tools=[], session_id=f"recap-{chat['id']}", thinking_mode="off")):
+                    if isinstance(event.get("delta"), str) and not event.get("thinking"):
+                        new += event["delta"]
+                    elif event.get("type") == "usage":
+                        usage = event.get("data") or {}
+                        self.store.add_usage(project["id"], chat["id"], target.model, True, 0,
+                                             usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
+                if not new.strip():
+                    raise RunFailed("The model gave no summary")
+                text = new
+            changed = {"recap": recap.text(text, self.store.list_chats(project["id"]))} if plan.older else {}
+            self.store.mark_chat(chat["id"], recap_until=plan.until, short_until=plan.shorten, **changed)
+            self._prompts.pop(chat["id"], None)
+        except RunFailed as exc:
+            error = str(exc)
+            raise
+        except asyncio.CancelledError:
+            error = "stopped, a new message came first"
+            raise
+        finally:
+            self.store.log(project["id"], chat["id"], "recap", ok=not error, messages=len(plan.older),
+                           seconds=round(time.monotonic() - started, 1), text=_short(text), error=error)
 
     async def stop(self, chat_id: str) -> None:
         task = self._tasks.get(chat_id)
@@ -430,6 +489,10 @@ class Runner:
         return [chat["id"] for chat in self.store.list_chats(project_id) if chat["id"] in self._tasks]
 
     async def _stop_all(self, project_id: str) -> None:
+        tidying = self._tidying.get(self.store.main_chat(project_id)["id"])
+        if tidying:
+            tidying.cancel()
+            await asyncio.wait({tidying}, timeout=10)
         for _ in range(3):  # the main chat can start a thread while it is stopped
             for chat_id in self._busy_chats(project_id):
                 await self.stop(chat_id)
@@ -472,7 +535,7 @@ class Runner:
         self._closing = True
         await self.pulls.shutdown()
         await self.github_login.shutdown()
-        tasks = list(self._tasks.values())
+        tasks = [*self._tasks.values(), *self._tidying.values()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -601,6 +664,20 @@ class Runner:
         length, known = await asyncio.to_thread(get_context_length_known, target.url, target.model)
         return length if known else _UNKNOWN_CONTEXT
 
+    def _target(self, project: dict, chat: dict) -> models.ModelTarget:
+        return self._resolve_model(project["owner"], chat["endpoint_id"] or project[f"{chat['kind']}_endpoint_id"],
+                                   chat["model"] or project[f"{chat['kind']}_model"])
+
+    def _steady_prompt(self, chat_id: str, current: str) -> str:
+        """The system text for this step. When it changes, a local model reads the whole chat again, because it stands in
+        front. A note or overview that the chat saved itself is in its messages already, so that can wait for a better moment."""
+        shown, known = self._prompts.get(chat_id, (current, current))
+        if chat_id not in self._changed_own_prompt and current != known:
+            shown = current
+        self._changed_own_prompt.discard(chat_id)
+        self._prompts[chat_id] = (shown, current)
+        return shown
+
     async def _sizes(self, target: models.ModelTarget) -> tuple[int, int, int]:
         """The context window, the room for an answer and the room for everything else."""
         window = await self._window(target)
@@ -613,9 +690,7 @@ class Runner:
 
     async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
         kind, chat_id = chat["kind"], chat["id"]
-        target = await asyncio.to_thread(
-            self._resolve_model, project["owner"],
-            chat["endpoint_id"] or project[f"{kind}_endpoint_id"], chat["model"] or project[f"{kind}_model"])
+        target = await asyncio.to_thread(self._target, project, chat)
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         folders = self.store.code_folders(project)
@@ -627,7 +702,7 @@ class Runner:
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
-            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else code_folders.with_folder(MAIN_TOOLS, folders)) + SETTING_TOOLS[kind]
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else [*code_folders.with_folder(MAIN_TOOLS, folders), recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         can_run = await self.commands.available(project)
         window, answer_tokens, budget = await self._sizes(target)
         rules = await asyncio.to_thread(
@@ -639,6 +714,10 @@ class Runner:
             schemas = [*schemas, RUN_COMMAND]
             await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
         open_calls, text = self.commands.open_calls(chat), ""
+        if kind == "main" and not open_calls:
+            with contextlib.suppress(RunFailed):  # without a summary the model reads the whole chat, as before
+                await self._tidy(project, chat, target, recap.FULL_TOKENS)
+            chat = self.store.get_chat(chat_id)
 
         step, last_step, answered = 0, MAX_ROUNDS[kind], False
         while step < last_step:
@@ -673,16 +752,20 @@ class Runner:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
                     tools = [*tools, *offer.schemas]
                     extra.append(offer.prompt())
-                system = {"role": "system", "content": context.system_prompt(project, kind, can_run, filter(None, extra))}
+                system = {"role": "system", "content": self._steady_prompt(
+                    chat_id, context.system_prompt(project, kind, can_run, filter(None, extra)))}
                 stored = self.store.list_messages(chat_id)
+                seen_by_model, summary = stored, []
+                if kind == "main":
+                    seen_by_model, summary = recap.view(chat, stored), recap.opening(chat)
                 note = "\n\n".join(filter(None, [*notes, _plan_note(stored) if kind == "thread" else ""]))
                 room = budget - context.estimate_tokens([system]) - (offer.tokens if offer else 0)
-                pictures = await self._pictures(stored, room, target)
+                pictures = await self._pictures(seen_by_model, room, target)
                 away = False
                 while True:
-                    moved, own = context.split_moved(stored)
+                    moved, own = context.split_moved(seen_by_model)
                     older = context.to_model_messages(moved, pictures.get)
-                    history = context.fit([*older, *context.to_model_messages(own, pictures.get)],
+                    history = context.fit([*older, *summary, *context.to_model_messages(own, pictures.get)],
                                           room - len(pictures) * context.PICTURE_TOKENS, len(older))
                     if note:
                         history = context.with_note(history, note)
@@ -886,6 +969,8 @@ class Runner:
             elif name == "ask_user":
                 clean_question(arguments.get("question"), arguments.get("options"))
                 result = "The user sees the question. The next message is the answer."
+            elif chat["kind"] == "main" and name == recap.SEARCH_TOOL:
+                result = await asyncio.to_thread(recap.search, self.store, chat["id"], arguments)
             elif name in self.settings.names:
                 result, changed = self.settings.call(project, chat, call, arguments)
                 about.update(changed)
@@ -902,6 +987,9 @@ class Runner:
                 raise ToolError(f"Tool {name} does not exist here")
         except (ToolError, GitError) as exc:
             result, ok = f"Error: {exc}", False
+        # A note that replaces another one does change the text at once, else the model keeps seeing both.
+        if ok and (name == "update_overview" or name == "remember" and not arguments.get("replaces")):
+            self._changed_own_prompt.add(chat["id"])
         self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
                        arguments=_short(function["arguments"]), output=_short(result),
                        seconds=round(time.monotonic() - started, 1))
@@ -1017,7 +1105,7 @@ class Runner:
             if len(overview) > MAX_OVERVIEW_CHARS:
                 raise ToolError(f"The overview can have {MAX_OVERVIEW_CHARS} characters at most")
             self.store.update_project(project["id"], overview=overview)
-            return "The overview is saved."
+            return "The overview is saved. It replaces the overview that you see at the start of this chat."
         raise ToolError(f"Tool {name} does not exist here")
 
     # Looking at the result and merging

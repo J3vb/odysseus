@@ -27,7 +27,7 @@ _MAX_LONG = 4_000
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 # Tools that bring in text that the user did not write.
 _OUTSIDE = {"read_file", "search_files", "web_search", "read_page", "read_project_file", "search_project_files", "run_command",
-            "read_thread", "read_skill"}
+            "read_thread", "read_skill", "search_chat"}
 
 _MODEL, _THINKING, _TEXT, _SWITCH, _MODE = "model", "thinking", "text", "switch", "mode"
 # What the model calls it: the name on the page, the kind, and where it is kept.
