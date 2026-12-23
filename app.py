@@ -838,6 +838,9 @@ from routes.calendar_routes import setup_calendar_routes
 calendar_router = setup_calendar_routes(upload_handler=upload_handler)
 app.include_router(calendar_router)
 
+from routes.parameter_routes import setup_parameter_routes
+app.include_router(setup_parameter_routes())
+
 # Dashboard (meldingen API + Unraid/netwerk status)
 from routes.dashboard_routes import setup_dashboard_routes
 app.include_router(setup_dashboard_routes())
@@ -974,6 +977,12 @@ app.include_router(setup_companion_routes())
 async def serve_dashboard(request: Request):
     """Default startpagina: het dashboard. De oude chat-startpagina (index.html)
     blijft bereikbaar via /chat."""
+    # Links to a project, a document or a setting carry a query and belong to the chat app.
+    if request.url.query:
+        return RedirectResponse(
+            url=with_asgi_root_path(request.scope, f"/chat?{request.url.query}"),
+            status_code=302,
+        )
     static_path = abs_join(BASE_DIR, "static/dashboard.html")
     if os.path.exists(static_path):
         return serve_html_with_nonce(request, static_path)

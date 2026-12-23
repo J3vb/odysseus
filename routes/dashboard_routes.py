@@ -5,27 +5,29 @@ Endpoints:
   POST /api/dashboard/alerts          — een melding plaatsen (thread/monitor/agent)
   POST /api/dashboard/alerts/read     — {id} of {all: true} als gelezen markeren
   DELETE /api/dashboard/alerts        — alles verwijderen
-  GET  /api/dashboard/unraid          — Unraid-status (placeholder zonder UNRAID_URL)
+  GET  /api/dashboard/unraid          — Unraid-status
   GET  /api/dashboard/network         — adressen uit de project-threads home-list + ping
 
-De Unraid-koppeling is READ-ONLY en volgt docs/unraid-api-research.md:
-klassieke endpoints (REST) en de officiële GraphQL API (Unraid 7.2+), beide
-met een API-sleutel uit UNRAID_API_KEY. Zonder UNRAID_URL in de omgeving is
-het een placeholder ("niet verbonden").
+De Unraid-koppeling leest alleen, via de officiële GraphQL API (Unraid 7.2+). Adres en
+sleutel zijn de parameters UNRAID_URL en UNRAID_API_KEY in Settings, Integrations.
 """
 
+import asyncio
 import ipaddress
 import logging
 import os
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core.middleware import require_admin
 from src.auth_helpers import require_user
+from src.parameters import get_parameter
 
 logger = logging.getLogger(__name__)
 
@@ -152,17 +154,15 @@ def setup_dashboard_routes() -> APIRouter:
     # ── Unraid ──
 
     @router.get("/api/dashboard/unraid")
-    def get_unraid_status(request: Request) -> Dict[str, Any]:
+    async def get_unraid_status(request: Request) -> Dict[str, Any]:
         require_user(request)
         require_admin(request)
-        url = (os.getenv("UNRAID_URL") or "").strip().rstrip("/")
-        if not url:
-            return {"connected": False, "reason": "Geen UNRAID_URL ingesteld — Unraid is niet verbonden."}
-        try:
-            return _unraid_status(url, os.getenv("UNRAID_API_KEY", ""))
-        except Exception as e:
-            logger.debug("Unraid status failed: %s", e)
-            return {"connected": False, "reason": f"Unraid niet bereikbaar: {e}"}
+        url, api_key = get_parameter("UNRAID_URL"), get_parameter("UNRAID_API_KEY")
+        if not url or not api_key:
+            return {"connected": False, "setup": True, "reason": "Unraid is nog niet ingesteld."}
+        if "://" not in url:
+            url = f"http://{url}"
+        return await _unraid_status(url.rstrip("/").removesuffix("/graphql"), api_key)
 
     # ── Netwerk ──
 
@@ -172,8 +172,7 @@ def setup_dashboard_routes() -> APIRouter:
         require_admin(request)
         devices = _home_addresses()
         if not devices:
-            return {"devices": [], "reason": "Geen adressen geconfigureerd in project-threads (Home)."}
-        import asyncio
+            return {"devices": [], "reason": "Nog geen apparaten. Voeg ze toe in de instellingen van een project, bij Commands, Can be reached."}
         results = await asyncio.gather(*(_ping_device(d) for d in devices))
         return {"devices": results}
 
@@ -205,24 +204,25 @@ def _home_addresses() -> List[Dict[str, str]]:
 
 async def _ping_device(device: Dict[str, str]) -> Dict[str, Any]:
     """Eén TCP-ping naar poort 80/443 — geen root nodig, geen externe deps."""
-    import asyncio
     address = device["address"]
     if address == "laptop":
-        host = "host.docker.internal"
-    else:
-        try:
-            network = ipaddress.ip_network(address, strict=False)
-            if network.prefixlen != 32:
-                return {**device, "online": None, "note": "netwerkbereik — niet apart gepeild"}
-            host = str(network.network_address)
-        except ValueError:
-            return {**device, "online": None, "note": "ongeldig adres"}
+        # Odysseus draait er zelf op.
+        return {**device, "name": "Deze laptop", "online": True}
+    try:
+        network = ipaddress.ip_network(address, strict=False)
+        if network.prefixlen != 32:
+            return {**device, "online": None, "note": "netwerkbereik — niet apart gepeild"}
+        host = str(network.network_address)
+    except ValueError:
+        return {**device, "online": None, "note": "ongeldig adres"}
 
     async def _try(port: int) -> bool:
         try:
             _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=_PING_TIMEOUT)
             writer.close()
             return True
+        except ConnectionRefusedError:
+            return True  # Geen webserver op deze poort, maar het apparaat antwoordt wel.
         except Exception:
             return False
 
@@ -232,77 +232,124 @@ async def _ping_device(device: Dict[str, str]) -> Dict[str, Any]:
 
 # ── Unraid helpers (READ-ONLY) ──
 
-def _unraid_status(url: str, api_key: str) -> Dict[str, Any]:
-    """Probeer eerst de klassieke REST-endpoints, anders de officiële
-    GraphQL API (Unraid 7.2+). Alles read-only, korte timeouts."""
-    import httpx
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["X-API-Key"] = api_key
-    out: Dict[str, Any] = {"connected": True, "url": url}
+_DISK = "name status temp"
+# One request per part: a key without rights for a part, or Docker switched off, then costs only that part.
+_UNRAID_QUERIES = {
+    "system": "query { info { versions { core { unraid } } } }",
+    "load": "query { metrics { cpu { percentTotal } memory { percentTotal } } }",
+    "array": (
+        "query { array { state capacity { kilobytes { used total } } "
+        f"parities {{ {_DISK} }} disks {{ {_DISK} fsSize fsUsed fsFree }} caches {{ {_DISK} fsSize fsUsed fsFree }} }} }}"
+    ),
+    "parity": "query { array { parityCheckStatus { status progress errors } } }",
+    "docker": "query { docker { containers { names state status } } }",
+    "vms": "query { vms { domains { name state } } }",
+}
 
-    with httpx.Client(timeout=4, headers=headers) as client:
-        # 1) Systeeminfo (klassiek: /api/version of /web_api.php)
-        info = None
-        for path in ("/api/version", "/web_api.php"):
-            try:
-                r = client.get(url + path)
-                if r.status_code == 200:
-                    info = r.json()
-                    break
-            except Exception:
-                continue
-        if info:
-            out["system"] = {k: info.get(k) for k in ("version", "cpu_temp", "cpu_load", "cpu_core_load",
-                                                       "parity_check", "parity_check_status") if k in info}
 
-        # 2) Disks (klassiek: /api/disks)
+class _UnraidError(Exception):
+    pass
+
+
+def _number(value: Any) -> Optional[float]:
+    """Unraid sends big numbers as text, and nothing or NaN for a disk that sleeps."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number else None
+
+
+def _bytes(kilobytes: Any) -> Optional[float]:
+    number = _number(kilobytes)
+    return None if number is None else number * 1024
+
+
+async def _ask_unraid(client: httpx.AsyncClient, query: str) -> Dict[str, Any]:
+    try:
+        response = await client.post("/graphql", json={"query": query})
+    except httpx.TimeoutException:
+        raise _UnraidError("Unraid antwoordt niet op tijd.") from None
+    except (httpx.HTTPError, httpx.InvalidURL) as error:
+        raise _UnraidError(f"Geen verbinding met Unraid: {error}") from None
+    if response.is_redirect:
+        raise _UnraidError(f"Unraid stuurt door naar {response.headers.get('location', '')}. Zet dat adres in UNRAID_URL.")
+    if response.status_code == 404:
+        raise _UnraidError("Op dit adres is geen Unraid API. Die zit in Unraid 7.2 en nieuwer.")
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise _UnraidError(f"Unraid gaf een onverwacht antwoord (status {response.status_code}).")
+    if body.get("errors"):
+        first = body["errors"][0] if isinstance(body["errors"], list) else body["errors"]
+        message = first.get("message") if isinstance(first, dict) else first
+        raise _UnraidError(f"Unraid weigert: {str(message)[:200]}")
+    if response.status_code in (401, 403):
+        raise _UnraidError("Unraid weigert de API-sleutel.")
+    if not isinstance(body.get("data"), dict):
+        raise _UnraidError(f"Unraid gaf geen gegevens (status {response.status_code}).")
+    return body["data"]
+
+
+def _disk(disk: Dict[str, Any], kind: str) -> Dict[str, Any]:
+    return {
+        "name": disk.get("name") or "", "kind": kind, "status": disk.get("status") or "", "temp": _number(disk.get("temp")),
+        "size": _bytes(disk.get("fsSize")), "used": _bytes(disk.get("fsUsed")), "free": _bytes(disk.get("fsFree")),
+    }
+
+
+def _read_array(data: Dict[str, Any]) -> Dict[str, Any]:
+    array = data["array"]
+    capacity = array["capacity"]["kilobytes"]
+    disks = [_disk(disk, kind) for kind, field in (("parity", "parities"), ("data", "disks"), ("cache", "caches"))
+             for disk in array.get(field) or [] if disk.get("status") != "DISK_NP"]
+    return {"state": array["state"], "used": _bytes(capacity["used"]), "total": _bytes(capacity["total"]), "disks": disks}
+
+
+def _read_load(data: Dict[str, Any]) -> Dict[str, Any]:
+    metrics = data["metrics"]
+    return {part: _number((metrics.get(part) or {}).get("percentTotal")) for part in ("cpu", "memory")}
+
+
+def _read_docker(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [{"name": (item.get("names") or ["?"])[0].lstrip("/"), "state": item.get("state") or "", "status": item.get("status") or ""}
+            for item in data["docker"]["containers"]]
+
+
+_UNRAID_READERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+    "system": lambda data: {"version": data["info"]["versions"]["core"]["unraid"]},
+    "load": _read_load,
+    "array": _read_array,
+    "parity": lambda data: data["array"]["parityCheckStatus"],
+    "docker": _read_docker,
+    "vms": lambda data: [{"name": item.get("name") or "", "state": item["state"]} for item in (data["vms"] or {}).get("domains") or []],
+}
+
+
+async def _unraid_status(url: str, api_key: str, transport: Optional[httpx.AsyncBaseTransport] = None) -> Dict[str, Any]:
+    async def part(client: httpx.AsyncClient, name: str) -> Any:
+        data = await _ask_unraid(client, _UNRAID_QUERIES[name])
         try:
-            r = client.get(url + "/api/disks")
-            if r.status_code == 200:
-                disks = r.json().get("disks", [])
-                out["disks"] = [{
-                    "name": d.get("name"), "temp": d.get("temp"), "temp_unit": d.get("temp_unit"),
-                    "use_size": d.get("use_size"), "free_size": d.get("free_size"),
-                    "fs_size": d.get("fs_size"), "parity": d.get("parity") == "1",
-                    "status": d.get("disk_filter") or d.get("state", ""),
-                } for d in disks]
-        except Exception as e:
-            logger.debug("Unraid disks failed: %s", e)
+            return _UNRAID_READERS[name](data)
+        except (KeyError, TypeError, AttributeError, IndexError):
+            raise _UnraidError("Unraid gaf een onverwacht antwoord.") from None
 
-        # 3) Services (docker) — klassiek /api/docker/containers
-        try:
-            r = client.get(url + "/api/docker/containers")
-            if r.status_code == 200:
-                containers = r.json().get("containers", [])
-                out["services"] = [{
-                    "name": c.get("names"), "state": c.get("state"),
-                    "status": c.get("status"), "uptime": c.get("uptime"),
-                } for c in containers]
-        except Exception as e:
-            logger.debug("Unraid docker failed: %s", e)
-
-        # 4) Back-up: shares zijn bereikbaar?
-        try:
-            r = client.get(url + "/api/shares")
-            if r.status_code == 200:
-                out["shares"] = [s.get("name") for s in r.json().get("shares", [])][:20]
-        except Exception as e:
-            logger.debug("Unraid shares failed: %s", e)
-
-    # 5) Fallback: officiële GraphQL API (Unraid 7.2+)
-    if not any(k in out for k in ("system", "disks", "services")):
-        try:
-            gql = client.post(url + "/graphql",
-                              json={"query": "{ system { name version cpuTemperature } }"},
-                              headers={**headers, "Content-Type": "application/json"})
-            if gql.status_code == 200 and gql.json().get("data"):
-                out["graphql"] = gql.json()["data"]
-        except Exception as e:
-            logger.debug("Unraid GraphQL failed: %s", e)
-
-    if not any(k in out for k in ("system", "disks", "services", "graphql")):
-        out["connected"] = False
-        out["reason"] = ("Server bereikbaar, maar geen bekende API-endpoints beantwoord "
-                         "(Unraid 7.2+ GraphQL of klassieke REST vereist).")
-    return out
+    try:
+        async with httpx.AsyncClient(base_url=url, headers={"x-api-key": api_key}, timeout=8, transport=transport) as client:
+            answers = await asyncio.gather(*(part(client, name) for name in _UNRAID_QUERIES), return_exceptions=True)
+    except (httpx.InvalidURL, UnicodeEncodeError):
+        return {"connected": False, "reason": "UNRAID_URL of UNRAID_API_KEY klopt niet."}
+    found: Dict[str, Any] = {}
+    missing: Dict[str, str] = {}
+    for name, answer in zip(_UNRAID_QUERIES, answers):
+        if isinstance(answer, _UnraidError):
+            missing[name] = str(answer)
+        elif isinstance(answer, BaseException):
+            raise answer
+        else:
+            found[name] = answer
+    if not found:
+        return {"connected": False, "reason": next(iter(missing.values()))}
+    return {"connected": True, "url": url, **found, "missing": missing}
