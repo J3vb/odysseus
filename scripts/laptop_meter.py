@@ -5,7 +5,7 @@ Odysseus runs in Docker and only sees the memory of WSL, not that of Windows or
 the GPU. This helper runs on Windows itself and needs nothing but Python and
 nvidia-smi. It also shows an icon next to the Windows clock. Start it with
 scripts/install-laptop-meter.ps1. While the icon shows, it also looks for updates of
-Odysseus (companion_updates.py).
+Odysseus (companion_updates.py) and runs the local models (companion_models.py).
 """
 
 import argparse
@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--once", action="store_true", help="measure once and stop")
     args = parser.parse_args()
 
+    from companion_models import Models
     from companion_updates import Updates
     from laptop_meter_tray import Tray, claim_single_instance, release_single_instance
 
@@ -202,6 +203,7 @@ def main():
         tray.close()
 
     Updates(Path(__file__).resolve().parent, args.output.parent, make_way).start()
+    Models(args.output.parent).run()
     tray.run()
     if new_version.is_set():
         release_single_instance(instance)
