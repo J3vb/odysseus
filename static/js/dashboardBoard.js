@@ -856,7 +856,7 @@ export async function createBoard(canvas, { onHover, onPick }) {
     for (const [at, part] of parts.entries()) {
       const { state = 'ok' } = part.item;
       const colour = colours.states[state] || colours.states.ok;
-      const beat = { waits: 0.55 + 0.45 * Math.sin(clock * 4.2), wrong: Math.sin(clock * 7) > -0.2 ? 1 : 0.25, busy: 0.65 + 0.35 * Math.sin(clock * 6 + at), ok: 0.8 + 0.2 * Math.sin(clock * 1.3 + at * 1.7), off: 0.28 }[state] ?? 0.8;
+      const beat = { waits: 0.7 + 0.3 * Math.sin(clock * 4.2), wrong: Math.sin(clock * 7) > -0.2 ? 1 : 0.5, busy: 0.65 + 0.35 * Math.sin(clock * 6 + at), ok: 0.8 + 0.2 * Math.sin(clock * 1.3 + at * 1.7), off: 0.28 }[state] ?? 0.8;
       const wide = { waits: 3.1, wrong: 3.4, busy: 2, ok: 1.35, off: 0.8 }[state] || 1.4;
       setGlow(leds, at, ...part.led, colour, (still.matches ? 0.85 : beat) * (part === hovered ? 1.3 : 1), wide * (part === hovered ? 1.8 : 1));
       if (part.ring) {

@@ -132,8 +132,11 @@ function measure() {
   }
   const whole = _view.getBoundingClientRect();
   const panel = part('panels').querySelector('.dash-panel.is-chosen:not(.is-empty)');
+  // The board fades out below the headline, so that the words stay readable.
+  const top = part('headline').getBoundingClientRect().bottom - whole.top;
+  _view.style.setProperty('--dash-top', `${Math.round(top)}px`);
   _board.setFree({
-    left: 24, top: part('headline').getBoundingClientRect().bottom - whole.top - 34,
+    left: 24, top: top + 14,
     right: panel ? whole.right - panel.getBoundingClientRect().left + 12 : 24,
     bottom: whole.bottom - _view.querySelector('.dash-dock').getBoundingClientRect().top - 8,
   });
