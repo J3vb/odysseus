@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
-from typing import Iterable
+from typing import Callable, Iterable, Optional
 
 from src.model_context import estimate_tokens
 
 _KEEP_RECENT = 6
 _SHORT = 300
+PICTURE_TOKENS = 2_100
+MAX_PICTURES = 4
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
 - Answer questions yourself. Use the read tools to look in the code when that helps.
@@ -64,10 +66,26 @@ def with_note(messages: list[dict], note: str) -> list[dict]:
     last = messages[-1]
     if last["role"] == "user" and isinstance(last["content"], str):
         return [*messages[:-1], {**last, "content": f"{last['content']}\n\n{note}"}]
+    if last["role"] == "user":
+        return [*messages[:-1], {**last, "content": [*last["content"], {"type": "text", "text": note}]}]
     return [*messages, {"role": "user", "content": note}]
 
 
-def to_model_messages(stored: Iterable[dict]) -> list[dict]:
+def with_pictures(message: dict, show: Callable[[str], Optional[str]]) -> str | list[dict]:
+    """The text of the user with its pictures. show gives the address of a picture, or nothing when it is left out."""
+    text, parts = message["content"], []
+    for picture in message["meta"].get("pictures", []):
+        address = show(picture["id"])
+        if address:
+            text += f"\n[Picture: {picture['name']}]"
+            parts.append({"type": "image_url", "image_url": {"url": address}})
+        else:
+            text += f"\n[Picture that you cannot see now: {picture['name']}]"
+    text = text.strip()
+    return [{"type": "text", "text": text}, *parts] if parts else text
+
+
+def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str]] = lambda picture_id: None) -> list[dict]:
     """Rebuild the conversation. Every tool call gets an answer, also after a stop."""
     result: list[dict] = []
     open_calls: list[str] = []
@@ -96,6 +114,8 @@ def to_model_messages(stored: Iterable[dict]) -> list[dict]:
         else:
             close_calls()
             entry = {"role": role, "content": message["content"]}
+            if meta.get("pictures"):
+                entry["content"] = with_pictures(message, show)
             if meta.get("from") == "github":
                 entry["content"] = "[From Odysseus, not from the user.]\n" + message["content"]
             if meta.get("tool_calls"):
