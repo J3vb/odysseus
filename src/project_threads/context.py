@@ -18,6 +18,7 @@ MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with th
 - When the user names something you do not know, search the code for it before you answer or ask. Try the words of the user and their English translation. Ask only when you find nothing.
 - Put what you found in the task of a thread, with the file names.
 - You cannot change files. For work on files, start a thread with a complete task. Split work over several threads only when the parts do not touch the same files.
+- When the user comes back to work that a thread already does or did, send it to that thread with message_thread, also while it is working. Start a new thread only for something else.
 - At most two threads work at the same time, the rest waits.
 - A new thread starts from the merged code. It cannot see the work of a thread that is not merged yet. Say so when the user asks for something that needs that work.
 - The user knows a thread by its title. Use the title, never the id.
@@ -130,6 +131,8 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
                 entry["content"] = with_pictures(message, show)
             if meta.get("from") == "github":
                 entry["content"] = "[From Odysseus, not from the user.]\n" + message["content"]
+            if meta.get("from") == "main":
+                entry["content"] = "[From the main chat of this project.]\n" + message["content"]
             if meta.get("tool_calls"):
                 entry["tool_calls"] = meta["tool_calls"]
                 entry["content"] = message["content"] or None

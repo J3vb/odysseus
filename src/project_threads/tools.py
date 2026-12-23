@@ -109,6 +109,12 @@ MAIN_TOOLS = [
             "The thread sees only the task text, so write everything it needs in there.", {
         "title": _text("Short title"),
         "task": _text("Complete task, with the files, the wanted result and any limits")}, ("title", "task")),
+    _schema("message_thread", "Send a message to a thread that already exists: more work on the same task, a correction or an answer. "
+            "The thread knows its own work, but not this chat. It reads the message at its next step when it is working.", {
+        "thread_id": _text("Id from list_threads"),
+        "message": _text("Everything the thread needs to know, written for the thread")}, ("thread_id", "message")),
+    _schema("stop_thread", "Stop a thread that is working. Its work so far is kept. Only when the user asks for it.", {
+        "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("list_threads", "Show all threads of this project with their status.", {}, ()),
     _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),

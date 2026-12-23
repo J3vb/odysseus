@@ -127,6 +127,7 @@ _ADDED_COLUMNS = (
     ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "skills", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),

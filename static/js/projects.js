@@ -59,10 +59,12 @@ const ACTIONS = {
   read_page: [url => `Read ${siteName(url)}`, count => `Read ${count} web pages`],
   list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
   read_skill: [name => `Read the skill ${name}`, count => `Read ${count} skills`],
+  stop_thread: [() => 'Stopped a thread', count => `Stopped ${count} threads`],
+  message_thread: [() => 'Sent a message to a thread', count => `Sent ${count} messages to threads`],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember'];
+const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread'];
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
   ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat)],
@@ -474,7 +476,7 @@ class ChatPane {
   }
 
   needsKey() {
-    return JSON.stringify([threads().map(needsUser), _files.length]);
+    return JSON.stringify([threads().map(needsUser), _files.length, chatById(this.chatId)?.inbox]);
   }
 
   render(forceScroll = false) {
@@ -501,6 +503,11 @@ class ChatPane {
     };
     const nodes = [...this.between(0), ...this.messages.flatMap(message => [nodeOf(message), this.between(message.id)].flat())].filter(Boolean);
     if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
+    for (const item of chatById(this.chatId)?.inbox || []) {
+      nodes.push(h('div', { class: 'projects-message is-user is-waiting' },
+        h('div', { class: 'projects-from-main' }, item.from === 'main' ? 'From the main chat, read at the next step' : 'Read at the next step'),
+        h('div', { class: 'projects-text projects-plain' }, [item.text, ...item.pictures].filter(Boolean).join('\n'))));
+    }
     if (!nodes.length) {
       nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
     }
@@ -584,7 +591,6 @@ class ChatPane {
     this.activity.textContent = busy ? `${doing}, ${seconds}s` : chat.error;
     this.activity.classList.toggle('is-error', !busy && chat.status === 'error');
     this.renderQuestion(chat);
-    this.sendButton.hidden = busy;
     this.stopButton.hidden = !busy;
   }
 
@@ -601,7 +607,7 @@ class ChatPane {
   async send() {
     const text = this.input.value.trim();
     const pictures = this.tray.sent();
-    if ((!text && !pictures.length) || this.sending || isBusy(chatById(this.chatId))) return;
+    if ((!text && !pictures.length) || this.sending) return;
     this.sending = true;
     const done = await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text, pictures }));
     this.sending = false;
@@ -627,7 +633,7 @@ class ChatPane {
 function splitTurns(messages) {
   const turns = [];
   for (const message of messages) {
-    if (message.role === 'user' || !turns.length) turns.push({ tools: [], calls: new Map() });
+    if ((message.role === 'user' && !message.meta.during) || !turns.length) turns.push({ tools: [], calls: new Map() });
     const turn = turns[turns.length - 1];
     if (message.role === 'tool') turn.tools.push(message);
     for (const call of message.meta.tool_calls || []) turn.calls.set(call.id, call);
@@ -689,7 +695,7 @@ function stepRow({ text, status, note }, raw) {
 }
 
 function startedThread(message) {
-  if (message.meta.name !== 'start_thread' || !message.meta.ok) return null;
+  if (!['start_thread', 'message_thread'].includes(message.meta.name) || !message.meta.ok) return null;
   return chatById(message.content.match(/ with id (\w+)/)?.[1]);
 }
 
@@ -790,6 +796,7 @@ function messageNode(message) {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
   return h('div', { class: `projects-message is-${message.role}` },
+    message.meta.from === 'main' && h('div', { class: 'projects-from-main' }, 'From the main chat'),
     message.meta.spoken && h('div', { class: 'voice-spoken' }, icon('mic', 13), 'Spoken'),
     pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
     message.role === 'user' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));

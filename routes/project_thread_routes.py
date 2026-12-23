@@ -238,6 +238,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
             if chat["status"] == WAITING and asked else None
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
+        shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""),
+                           "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
+                          for item in json.loads(chat["inbox"])]
         live = service().live.get(chat["id"])
         shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
         return shown
@@ -689,7 +692,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         pictures = [picture.read() for picture in body.pictures]
         remember_typed(service().store, project["id"], body.text)
         try:
-            return service().send(chat_id, body.text.strip(), pictures=pictures)
+            return service().tell(chat_id, body.text.strip(), pictures=pictures) or {"waiting": True}
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
 
