@@ -56,6 +56,10 @@ class PullAction(BaseModel):
     action: Literal["retry", "close"]
 
 
+class OwnWork(BaseModel):
+    send: bool = False
+
+
 class ThreadCreate(BaseModel):
     title: str = Field(min_length=1, max_length=80)
     task: str = Field(min_length=1, max_length=_MAX_TEXT)
@@ -136,7 +140,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if not project["github_repo"] or not chat["pr_state"]:
             return None
         number = chat["pr_number"]
-        return {"number": number, "state": chat["pr_state"], "note": chat["pr_note"], "failure": chat["pr_failure"],
+        return {"number": number, "state": chat["pr_state"], "note": chat["pr_note"], "problem": chat["pr_problem"], "failure": chat["pr_failure"],
                 "url": f"https://github.com/{project['github_repo']}/pull/{number}" if number else "",
                 "checks": json.loads(chat["pr_checks"]), "can_merge": chat["pr_state"] in MERGEABLE,
                 "can_retry": chat["pr_state"] in RETRY}
@@ -277,9 +281,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project_for(request, project_id)
         store = service().store
         store.forget_pulls(project_id)
-        store.update_project(project_id, github_repo="", github_note="", auto_merge=0,
+        store.update_project(project_id, github_repo="", github_note="", github_problem="", auto_merge=0,
                              known_checks="[]", ignored_checks="[]")
         return show_project(store.get_project(project_id))
+
+    @router.get("/projects/{project_id}/own-work")
+    async def own_work(request: Request, project_id: str):
+        project = project_for(request, project_id)
+        try:
+            return await service().pulls.own_work(project)
+        except (GitError, GithubError) as exc:
+            raise HTTPException(409, redact(str(exc))) from exc
+
+    @router.post("/projects/{project_id}/own-work")
+    async def solve_own_work(request: Request, project_id: str, body: OwnWork):
+        project = project_for(request, project_id)
+        try:
+            return {"branch": await service().pulls.solve(project, body.send)}
+        except (GitError, GithubError) as exc:
+            raise HTTPException(409, redact(str(exc))) from exc
 
     @router.patch("/projects/{project_id}/merging")
     async def change_merging(request: Request, project_id: str, body: MergeRules):

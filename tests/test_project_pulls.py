@@ -280,7 +280,87 @@ async def test_commits_that_are_only_local_are_not_sent_along(world):
     git(repo, "commit", "-qm", "mine")
     chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
     assert chat["pr_state"] == "blocked" and "not on GitHub yet" in chat["pr_note"]
+    assert chat["pr_problem"] == "folder"
     assert not github.head(chat["branch"])
+
+
+def own_commit(repo, name="private.txt", text="x\n"):
+    (repo / name).write_text(text)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", f"Mine: {name}")
+
+
+@pytest.mark.parametrize("send", (False, True))
+async def test_own_work_is_set_aside_and_the_thread_goes_on(world, send):
+    runner, _, _, github, repo = world
+    project = await linked(world, auto=False)
+    own_commit(repo)
+    chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
+    assert chat["pr_state"] == "blocked"
+    old = git(repo, "rev-parse", "HEAD")
+    (repo / "app.py").write_text("one\ntwo\nthree\nnot committed\n")
+    (repo / "loose.txt").write_text("git does not know this")
+    found = await runner.pulls.own_work(project)
+    assert [item["title"] for item in found["commits"]] == ["Mine: private.txt"]
+    assert found["files"] == 2 and found["changed"] == ["app.py"]
+
+    name = await runner.pulls.solve(project, send)
+    assert git(repo, "rev-parse", "HEAD") == github.head("custom") and not (repo / "private.txt").exists()
+    assert not git(repo, "status", "--porcelain", "--untracked-files=no")
+    assert (repo / "loose.txt").exists()
+    kept = git(repo, "log", "--format=%H", name).split()
+    assert old in kept and git(repo, "show", f"{name}:private.txt") == "x"
+    assert "not committed" in git(repo, "show", f"{name}:app.py") + git(repo, "show", "custom:app.py")
+
+    chat = await look(world, chat)
+    assert chat["pr_state"] == "green" and chat["pr_problem"] == ""
+    assert git(github.folder, "diff", "--name-only", "custom", chat["branch"]) == "a.txt"
+    own = [item for item in runner.store.list_chats(project["id"]) if item["title"].startswith("Own work")]
+    assert len(own) == int(send) and len(github.pulls) == 1 + int(send)
+    if send:
+        assert set(git(github.folder, "diff", "--name-only", "custom", own[0]["branch"]).split()) == {"private.txt", "app.py"}
+        assert "Mine: private.txt" in next(item for item in github.pulls.values() if item["branch"] == own[0]["branch"])["body"]
+    assert not runner.store.get_project(project["id"])["github_note"]
+
+
+async def test_own_work_with_a_conflict_or_a_key_stays_with_the_user(world):
+    runner, _, _, github, repo = world
+    project = await linked(world, auto=False)
+    own_commit(repo, "app.py", "mine\ntwo\nthree\n")
+    own_commit(repo, "key.txt", KEY)
+    chat = await work(world, project, "Change app", call("write_file", path="app.py", content="thread\ntwo\nthree\n"))
+    name = await runner.pulls.solve(project, True)
+    chat = runner.store.get_chat(chat["id"])
+    assert chat["pr_state"] == "conflict" and "app.py" in chat["pr_note"]
+    own = next(item for item in runner.store.list_chats(project["id"]) if item["title"].startswith("Own work"))
+    assert own["pr_state"] == "blocked" and "password or key" in own["pr_note"] and own["pr_problem"] == ""
+    assert not github.pulls and KEY in git(repo, "show", f"{name}:key.txt")
+
+
+async def test_setting_aside_changes_nothing_when_it_cannot_finish(world):
+    runner, _, _, github, repo = world
+    project = await linked(world)
+    chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
+    own_commit(repo)
+    await look(world, chat)
+    assert runner.store.get_project(project["id"])["github_problem"] == "folder"
+    (repo / "a.txt").write_text("in the way, and git does not know it")
+    (repo / "app.py").write_text("busy\n")
+    old = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(GitError):
+        await runner.pulls.solve(project, False)
+    assert git(repo, "rev-parse", "HEAD") == old and git(repo, "branch", "--list", "own-work*") == ""
+    assert (repo / "a.txt").read_text().startswith("in the way") and (repo / "app.py").read_text() == "busy\n"
+    assert git(repo, "status", "--porcelain") == "M app.py\n?? a.txt"
+
+
+async def test_signing_in_again_clears_the_message(world):
+    runner, *_ = world
+    project = await linked(world)
+    runner.pulls._tell(project, GithubError("refused", 401))
+    assert runner.store.get_project(project["id"])["github_problem"] == "login"
+    runner.store.save_github_login("me", "me", "enc:" + KEY)
+    assert runner.store.get_project(project["id"])["github_note"] == ""
 
 
 async def test_uncommitted_work_in_the_code_folder_is_left_alone(world):
@@ -577,6 +657,24 @@ def test_api_connects_a_folder_to_its_own_repository(client, world):
         assert project["github_repo"] == "" and project["github_note"] == ""
     who["name"] = "other"
     assert api.get(f"{base}/{project['id']}/github").status_code == 404
+
+
+def test_api_solves_own_work(client, world):
+    api, who, _ = client
+    runner, project, _, github, repo = world
+    base = f"/api/project-threads/projects/{project['id']}"
+    assert api.get(base + "/own-work").status_code == 409  # no repository is connected yet
+    api.post(base + "/github", json={"repo": "me/code"})
+    assert api.get(base + "/own-work").json() == {"commits": [], "files": 0, "changed": []}
+    assert api.post(base + "/own-work", json={}).json() == {"branch": ""}
+    own_commit(repo)
+    assert api.get(base + "/own-work").json()["commits"][0]["title"] == "Mine: private.txt"
+    who["name"] = "other"
+    assert api.get(base + "/own-work").status_code == 404
+    assert api.post(base + "/own-work", json={"send": True}).status_code == 404
+    who["name"] = "me"
+    name = api.post(base + "/own-work", json={"send": False}).json()["branch"]
+    assert git(repo, "show", f"{name}:private.txt") == "x" and git(repo, "rev-parse", "HEAD") == github.head("custom")
 
 
 def test_api_rules_and_owner(client, world):

@@ -40,6 +40,10 @@ class GitError(RuntimeError):
     pass
 
 
+class OutOfStep(GitError):
+    """The code folder has work that GitHub does not have. The user can solve this in the project."""
+
+
 class MergeConflict(GitError):
     def __init__(self, files: list[str]) -> None:
         self.files = files
@@ -266,6 +270,14 @@ class Git:
             raise MergeConflict(sorted(set(filter(None, conflicts))))
         return tree
 
+    def move_work(self, clone: str, branch: str, start: str, base: str, message: str) -> tuple[list[str], str]:
+        """Do the work of a thread again on another commit. Returns the files in conflict and the new commit."""
+        work = self.out(clone, "commit-tree", "HEAD^{tree}", "-p", start, "-m", message)
+        self.run(clone, "checkout", "-q", "--force", "-B", branch, base)
+        self.run(clone, "-c", "merge.conflictStyle=merge", "cherry-pick", "--no-commit", work, ok_codes=(0, 1))
+        files = self.out(clone, "diff", "--name-only", "--diff-filter=U").splitlines()
+        return files, self.commit_all(clone, message) or self.head(clone)
+
     def add_base(self, clone: str, branch: str, base: str, message: str) -> str:
         """Bring the newest base branch into the work of a thread."""
         head = self.head(clone)
@@ -286,9 +298,9 @@ class Git:
         if new == old:
             return new
         if self.is_ancestor(repo, new, old):
-            raise GitError(f"{branch} in your code folder has commits that are not on GitHub yet.")
+            raise OutOfStep(f"{branch} in your code folder has commits that are not on GitHub yet.")
         if not self.is_ancestor(repo, old, new):
-            raise GitError(f"{branch} in your code folder and on GitHub each have their own commits.")
+            raise OutOfStep(f"{branch} in your code folder and on GitHub each have their own commits.")
         folders = self._checked_out_in(repo, branch)
         if not folders:
             self.run(repo, "update-ref", f"refs/heads/{branch}", new, old)
@@ -312,7 +324,57 @@ class Git:
         for options in ((), ("-c", "core.autocrlf=true")):
             if not self.out(repo, *options, "status", "--porcelain", "--untracked-files=no"):
                 return options
-        raise GitError("Your code folder has changes that are not committed. Commit them first, then merge again.")
+        raise OutOfStep("Your code folder has changes that are not committed. Commit them first, then merge again.")
+
+    def own_work(self, repo: str, branch: str, newest: str) -> dict:
+        """What the code folder has and GitHub does not."""
+        lines = self.out(repo, "log", "--first-parent", "--format=%s%x1f%ct", f"{newest}..refs/heads/{branch}").splitlines()
+        start = self.out(repo, "merge-base", newest, f"refs/heads/{branch}")
+        files = {item["path"] for item in self.changed_files(repo, start, f"refs/heads/{branch}")}
+        changed = self._uncommitted(repo)[1] if self._checked_out_in(repo, branch) else []
+        return {"commits": [{"title": title, "when": int(when)} for title, _, when in (line.rpartition("\x1f") for line in lines)],
+                "files": len(files | set(changed)), "changed": changed}
+
+    def _uncommitted(self, repo: str) -> tuple[tuple[str, ...], list[str]]:
+        found = [(options, [line[3:] for line in self.run(
+            repo, *options, "status", "--porcelain", "--untracked-files=no").stdout.splitlines()])
+            for options in ((), ("-c", "core.autocrlf=true"))]
+        return min(found, key=lambda item: len(item[1]))
+
+    def set_aside(self, repo: str, branch: str, newest: str, name: str) -> None:
+        """Keep the user's own work on a new branch and move this branch to what GitHub has, or change nothing."""
+        old, ref = self.head(repo, branch), f"refs/heads/{branch}"
+        folders = self._checked_out_in(repo, branch)
+        if not folders:
+            self.run(repo, "branch", "--no-track", name, old)
+            self.run(repo, "update-ref", ref, newest, old)
+            return
+        if [os.path.realpath(folder) for folder in folders] != [os.path.realpath(repo)]:
+            raise GitError(f"Branch {branch} is open in another folder: {folders[0]}")
+        if self.run(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD", ok_codes=(0, 1)).returncode == 0:
+            raise GitError("Your code folder is in the middle of a merge. Finish that one first.")
+        options, changed = self._uncommitted(repo)
+        kept = old
+        if changed:
+            self.run(repo, *options, "add", "-u")
+            kept = self.out(repo, "commit-tree", self.out(repo, "write-tree"), "-p", old, "-m", "Changes that were not committed")
+        try:
+            self.run(repo, "branch", "--no-track", name, kept)
+            if changed:
+                self.run(repo, "update-ref", ref, kept, old)
+            # --keep stops when a file changed in the meantime, or when a file that git does not know is in the way.
+            self.run(repo, *options, "reset", "-q", "--keep", newest)
+        except GitError:
+            if changed:
+                self.run(repo, "update-ref", ref, old)
+                self.run(repo, "reset", "-q")
+            self.run(repo, "branch", "-q", "-D", name, ok_codes=(0, 1))
+            raise
+
+    def take_branch(self, clone: str, repo: str, name: str, branch: str) -> None:
+        """Put a branch of the code folder in a separate copy."""
+        self.run(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", repo, f"refs/heads/{name}:refs/odysseus/own")
+        self.run(clone, "checkout", "-q", "-B", branch, "refs/odysseus/own")
 
     def merge(self, repo: str, base_branch: str, clone: str, branch: str,
               expected_head: str, message: str) -> str:

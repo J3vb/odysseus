@@ -332,7 +332,31 @@ body.projects-open .chat-container { display: none; }
 }
 textarea.projects-field-input { resize: vertical; }
 
-.projects-note { padding: 8px 20px; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
+.projects-note { max-height: 65vh; padding: 8px 20px; overflow-y: auto; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
+.projects-note-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.projects-note-line .projects-btn, .projects-own-choice .projects-btn { flex: none; }
+.projects-own {
+  display: grid;
+  gap: 12px;
+  max-width: 760px;
+  margin: 10px 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--fg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.projects-own h3, .projects-own p { margin: 0; }
+.projects-own h3 { font-size: 15px; }
+.projects-own ul { display: grid; gap: 4px; margin: 6px 0 0; padding: 0; list-style: none; }
+.projects-own li { display: flex; justify-content: space-between; gap: 12px; margin: 0; padding: 0; }
+.projects-own li .projects-muted { flex: none; }
+.projects-own-more { padding: 2px 0; border: 0; background: transparent; color: var(--hl-function); font: inherit; cursor: pointer; }
+.projects-own-more:hover { background: transparent; text-decoration: underline; }
+.projects-own-choice { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.projects-own ul + .projects-own-choice, .projects-own > div + .projects-own-choice { padding-top: 12px; border-top: 1px solid var(--projects-line); }
+.projects-own strong { display: block; margin-bottom: 3px; color: inherit; font-weight: 600; }
 .projects-view a:not(.projects-btn) { color: var(--hl-function); text-underline-offset: 3px; }
 .projects-pull { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; }
 .projects-pull-note { overflow-wrap: anywhere; }
@@ -382,6 +406,10 @@ textarea.projects-field-input { resize: vertical; }
 
 /* The right side can be made narrow with the divider. */
 .projects-side:not(.is-chat) { container-type: inline-size; }
+@container (max-width: 400px) {
+  .projects-own-choice { flex-direction: column; align-items: stretch; gap: 8px; }
+  .projects-own-choice .projects-btn { justify-content: center; }
+}
 @container (max-width: 520px) {
   .projects-head { gap: 2px; padding: 10px 8px; }
   .projects-tabs { gap: 0; flex-wrap: nowrap; }

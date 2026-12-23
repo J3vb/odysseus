@@ -7,9 +7,10 @@ import logging
 import time
 from typing import Callable, Optional
 
-from .git_ops import GitError, MergeConflict
+from .git_ops import GitError, MergeConflict, OutOfStep
 from .github import Github, GithubError, shorten_log
 from .store import ACTIVE_STATUSES, find_secret, redact
+from .tools import ToolError
 
 
 class Busy(RuntimeError):
@@ -45,6 +46,13 @@ def _with_markers(added: dict[str, str]) -> list[str]:
 
 def _names(checks: list[dict]) -> str:
     return ", ".join(check["name"] for check in checks)
+
+
+def _problem(exc: Exception) -> str:
+    """The problems that the user can solve with a button."""
+    if isinstance(exc, OutOfStep):
+        return "folder"
+    return "login" if getattr(exc, "status", 0) == 401 else ""
 
 
 class PullRequests:
@@ -98,6 +106,7 @@ class PullRequests:
                 break
         self._store.update_project(
             project["id"], github_repo=about["full_name"], github_public=int(not about["private"]), github_note="",
+            github_problem="",
             known_checks=json.dumps([{"name": check["name"], "was_red": check["state"] == "red"} for check in checks]),
             ignored_checks=json.dumps([check["name"] for check in checks if check["state"] == "red"]))
         self._store.log(project["id"], "", "github", text=f"Linked to {about['full_name']}")
@@ -128,9 +137,12 @@ class PullRequests:
             except asyncio.TimeoutError:
                 pass
 
-    def _note(self, project: dict, note: str) -> None:
+    def _tell(self, project: dict, exc: Exception) -> None:
+        self._note(project, redact(str(exc)), _problem(exc))
+
+    def _note(self, project: dict, note: str, problem: str = "") -> None:
         if (self._store.get_project(project["id"]) or {}).get("github_note") != note:
-            self._store.update_project(project["id"], github_note=note)
+            self._store.update_project(project["id"], github_note=note, github_problem=problem)
             if note:
                 self._store.log(project["id"], "", "github", ok=False, error=note)
 
@@ -141,6 +153,8 @@ class PullRequests:
 
     def _set(self, chat: dict, **fields) -> dict:
         """Write only what is new, because every write counts as news for the user."""
+        if "pr_state" in fields:
+            fields.setdefault("pr_problem", "")
         current = self._store.get_chat(chat["id"])
         fresh = {key: value for key, value in fields.items() if current[key] != value}
         if fresh:
@@ -163,7 +177,7 @@ class PullRequests:
             try:
                 await self._publish(project, chat)
             except (GithubError, GitError) as exc:
-                self._set(chat, pr_state="blocked", pr_turn=0, pr_note=redact(str(exc)))
+                self._set(chat, pr_state="blocked", pr_turn=0, pr_note=redact(str(exc)), pr_problem=_problem(exc))
         self.wake()
 
     async def _publish(self, project: dict, chat: dict) -> None:
@@ -171,8 +185,15 @@ class PullRequests:
         config, base = github.git_config(), project["base_branch"]
         base_head = await asyncio.to_thread(git.fetch_commit, clone, github.git_url, config, base)
         if not await asyncio.to_thread(git.is_ancestor, clone, chat["base_commit"], base_head):
-            raise GitError(f"{base} in your code folder has commits that are not on GitHub yet. "
-                           "Push them first, then try again.")
+            # The thread started from work that GitHub does not have. Once the folder is in step, its own change
+            # is done again on the newest code.
+            await self._sync(project)
+            files, commit = await asyncio.to_thread(
+                git.move_work, clone, chat["branch"], chat["base_commit"], base_head, chat["title"])
+            chat = await self._moved(chat, base_head, commit)
+            if files:
+                self._set(chat, pr_state="conflict", pr_turn=0, pr_note=f"The same lines changed in {base}: {', '.join(files)}")
+                return
         added = await asyncio.to_thread(git.added_lines, clone, chat["base_commit"], chat["head_commit"])
         unsolved = _with_markers(added)
         if unsolved:
@@ -206,6 +227,11 @@ class PullRequests:
         self._set(chat, pr_number=number)
         self._tested_again(chat, commit)
 
+    async def _moved(self, chat: dict, base_head: str, commit: str) -> dict:
+        count = await asyncio.to_thread(self._git.count_changes, self._runner.clone_path(chat), base_head, commit)
+        self._store.update_chat(chat["id"], base_commit=base_head, head_commit=commit, change_count=count)
+        return self._store.get_chat(chat["id"])
+
     def _tested_again(self, chat: dict, commit: str, **fields) -> None:
         self._set(chat, **{"pr_state": "testing", "pr_note": "", "pr_head": commit, "pr_since": time.time(),
                            "pr_checks": "[]", "pr_failure": "", "pr_turn": 0, "pr_approved": 0, **fields})
@@ -228,7 +254,7 @@ class PullRequests:
                     await self._check(project, chat)
                     await self._clear_note(project)
         except (GithubError, GitError) as exc:
-            self._note(project, redact(str(exc)))
+            self._tell(project, exc)
         except Busy:
             pass  # the last run is just ending, so the next look handles it
         except Exception:
@@ -384,7 +410,7 @@ class PullRequests:
         try:
             await self._sync(project)
         except (GithubError, GitError) as exc:
-            self._note(project, redact(str(exc)))
+            self._tell(project, exc)
         self._look_now.set()
 
     async def _sync(self, project: dict) -> None:
@@ -395,7 +421,7 @@ class PullRequests:
                                     github.git_url, github.git_config())
         except GitError as exc:
             self._store.log(project["id"], "", "github", ok=False, error=redact(str(exc)))
-            raise GitError(f"{_NOT_UP_TO_DATE} {exc}") from exc
+            raise type(exc)(f"{_NOT_UP_TO_DATE} {exc}") from exc
 
     async def sync_before_copy(self, project: dict) -> None:
         """A new thread starts from the newest code when that is possible."""
@@ -406,7 +432,64 @@ class PullRequests:
                 await self._sync(project)
                 self._note(project, "")
             except (GithubError, GitError) as exc:
-                self._note(project, redact(str(exc)))
+                self._tell(project, exc)
+
+    # The code folder and GitHub are out of step
+
+    async def own_work(self, project: dict) -> dict:
+        """What stands in the way, for the user to choose what happens with it."""
+        github = self._client(project)
+        async with self._runner.lock(project):
+            newest = await asyncio.to_thread(self._git.fetch_commit, project["repo_path"], github.git_url,
+                                             github.git_config(), project["base_branch"])
+            return await asyncio.to_thread(self._git.own_work, project["repo_path"], project["base_branch"], newest)
+
+    async def solve(self, project: dict, send: bool) -> str:
+        """Set the user's own work aside on a branch, and maybe send it as well. Returns the name of that branch."""
+        github, git, repo, base = self._client(project), self._git, project["repo_path"], project["base_branch"]
+        own, name = None, f"own-work-{time.strftime('%Y-%m-%d-%H%M%S')}"
+        async with self._runner.lock(project):
+            newest = await asyncio.to_thread(git.fetch_commit, repo, github.git_url, github.git_config(), base)
+            found = await asyncio.to_thread(git.own_work, repo, base, newest)
+            if not found["commits"] and not found["changed"]:
+                name = ""
+            else:
+                if send:
+                    try:
+                        self._runner.check_space()
+                    except ToolError as exc:
+                        raise GitError(str(exc)) from exc
+                await asyncio.to_thread(git.set_aside, repo, base, newest, name)
+                self._store.log(project["id"], "", "github", text=f"Set own work aside in the branch {name}")
+                if send:
+                    own = await self._own_thread(project, name, newest, found)
+            await self._sync(project)
+            self._note(project, "")
+        if own:
+            await self.publish(project, own)
+        for chat in self._store.list_chats(project["id"]):
+            if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in ACTIVE_STATUSES:
+                await self.publish(project, chat["id"])
+        self.wake()
+        return name
+
+    async def _own_thread(self, project: dict, name: str, newest: str, found: dict) -> str:
+        """A thread that holds the user's own work, so it is tested and merged like all other work."""
+        git, base = self._git, project["base_branch"]
+        chat = self._store.create_thread(project["id"], "Own work from the code folder")
+        self._store.update_chat(chat["id"], branch=f"odysseus/{name}", status="done")
+        chat = self._store.get_chat(chat["id"])
+        clone = self._runner.clone_path(chat)
+        await asyncio.to_thread(git.clone_for_thread, project["repo_path"], base, clone, chat["branch"])
+        await asyncio.to_thread(git.take_branch, clone, project["repo_path"], name, chat["branch"])
+        try:
+            commit = await asyncio.to_thread(git.add_base, clone, chat["branch"], newest, f"Merge {base}")
+        except MergeConflict:
+            _, commit = await asyncio.to_thread(git.start_conflict, clone, newest, "Both versions")
+        await self._moved(chat, newest, commit)
+        lines = [f"- {item['title']}" for item in found["commits"]] + [f"- Not committed: {path}" for path in found["changed"]]
+        self._store.add_message(chat["id"], "assistant", "This work was only in the code folder:\n\n" + "\n".join(lines))
+        return chat["id"]
 
     # What the user can do
 
@@ -447,8 +530,7 @@ class PullRequests:
                 files = []
             except MergeConflict:
                 files, commit = await asyncio.to_thread(git.start_conflict, clone, base_head, "Both versions")
-            count = await asyncio.to_thread(git.count_changes, clone, base_head, commit)
-            self._store.update_chat(chat["id"], base_commit=base_head, head_commit=commit, change_count=count)
+            await self._moved(chat, base_head, commit)
             if not files:
                 added = await asyncio.to_thread(git.added_lines, clone, base_head, commit)
                 files = _with_markers(added)
