@@ -113,6 +113,7 @@ async def watch(runner: Callable[[], Optional[object]]) -> None:
         try:
             current = runner()
             if current is not None:
+                current.go_on()
                 current.schedules.look()
                 current.pictures.look()
                 current.messages.look()

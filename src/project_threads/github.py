@@ -13,6 +13,8 @@ _TIMEOUT_S = 30
 _MAX_LOG_BYTES = 20_000_000
 _MERGED_TO_CHECK = 10
 _GOOD = frozenset({"success", "neutral", "skipped"})
+# People who belong to the repository. On a public one everybody can write a comment.
+_TRUSTED = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 _ORDER = ("red", "wait", "ok", "skip")
 
@@ -109,6 +111,25 @@ class Github:
 
     def pull(self, number: int) -> dict:
         return self._json("GET", f"/repos/{self.repo}/pulls/{number}")
+
+    def comments(self, number: int, after: str) -> list[dict]:
+        """What people of this repository wrote on a pull request after a moment, oldest first: {at, author, where, text}."""
+        found = []
+        for path, moment in ((f"issues/{number}/comments", "created_at"), (f"pulls/{number}/comments", "created_at"),
+                             (f"pulls/{number}/reviews", "submitted_at")):
+            # Reviews do not know since, and give the oldest first.
+            for page in range(1, 11):
+                items = self._json("GET", f"/repos/{self.repo}/{path}", params={
+                    "per_page": 100, "page": page, **({"since": after} if after and moment == "created_at" else {})})
+                for item in items:
+                    user, text = item.get("user") or {}, (item.get("body") or "").strip()
+                    if text and (item.get(moment) or "") > after and user.get("type") == "User" and item.get("author_association") in _TRUSTED:
+                        line = item.get("line") or item.get("original_line")
+                        found.append({"at": item[moment], "author": user["login"], "text": text,
+                                      "where": f"{item['path']}{f' line {line}' if line else ''}" if item.get("path") else ""})
+                if len(items) < 100:
+                    break
+        return sorted(found, key=lambda item: item["at"])
 
     def open_pull(self, branch: str, base: str, title: str, body: str) -> dict:
         owner = self.repo.split("/")[0]

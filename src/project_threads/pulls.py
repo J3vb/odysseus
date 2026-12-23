@@ -30,6 +30,8 @@ MAX_WAIT_S = 90 * 60
 BUSY_POLL_S = 30
 QUIET_POLL_S = 90
 MAX_BODY_CHARS = 4000
+MAX_COMMENTS = 10
+MAX_COMMENT_CHARS = 2000
 _NOT_UP_TO_DATE = "Your code folder is not up to date with GitHub."
 
 # The user may merge from these. In every other state something has to happen first.
@@ -70,6 +72,7 @@ class PullRequests:
         self._watcher: Optional[asyncio.Task] = None
         self._look_now = asyncio.Event()
         self._jobs: dict[tuple, list] = {}
+        self._read: dict[str, str] = {}
 
     # The connection
 
@@ -294,6 +297,8 @@ class PullRequests:
             return
         if chat["head_commit"] != chat["pr_head"]:
             return  # the thread stopped halfway, so GitHub does not have all of its work
+        if await self._listen(chat, github, pull):
+            return
         if len(self._jobs) > 500:
             self._jobs.clear()
         checks = await asyncio.to_thread(github.checks, chat["pr_head"], self._jobs)
@@ -333,6 +338,27 @@ class PullRequests:
             self._set(chat, pr_state="green", pr_turn=0, pr_note="Tests are green")
         else:
             await self._land(project, chat, github)
+
+    async def _listen(self, chat: dict, github: Github, pull: dict) -> bool:
+        """Give new comments on the pull request to the thread. Returns whether there were any."""
+        changed = pull.get("updated_at") or ""
+        if self._read.get(chat["id"]) == changed:
+            return False
+        comments = await asyncio.to_thread(github.comments, chat["pr_number"], chat["pr_heard"])
+        if comments:
+            shown = comments[:MAX_COMMENTS]
+            text = "\n\n".join(
+                f"{item['author']}{', about ' + item['where'] if item['where'] else ''}:\n{redact(item['text'])[:MAX_COMMENT_CHARS]}"
+                for item in shown)
+            self._runner.send(chat["id"], (
+                "There are new comments on your pull request. Do what they ask for this change, also when it is small. When a "
+                "comment only asks something, answer it here and change nothing. When it asks for other work than this change, "
+                "say so and leave it.\n\n" + text),
+                {"from": "github", "title": f"Comment on GitHub by {', '.join(dict.fromkeys(item['author'] for item in shown))}"})
+            self._store.update_chat(chat["id"], pr_heard=shown[-1]["at"], pr_tries=0)
+            return True
+        self._read[chat["id"]] = changed
+        return False
 
     def _ready(self, chat: dict, why: str) -> None:
         self._set(chat, pr_state="held", pr_turn=0, pr_note=why)

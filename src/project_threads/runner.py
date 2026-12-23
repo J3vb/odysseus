@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, context, library, memory, models
+from . import code_folders, code_rules, context, library, memory, models
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .git_ops import Git, GitError, remove_folder
@@ -39,6 +39,13 @@ MAX_OVERVIEW_CHARS = 12_000
 _SAME_CALL_LIMIT = 4
 _LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it repeated the same text. Go on with the "
               "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
+_RESTART_NOTE = ("[Note from Odysseus: Odysseus restarted while you worked on this. Your files are kept, but a command or tool that was "
+                 "busy did not finish. Look at what is already done, then go on with the task.]")
+MAX_RESTARTS = 3
+# How long a thread waits for a model server that is away, for example because the laptop starts up.
+MODEL_WAIT_S = 30 * 60
+MODEL_RETRY_S = (5, 10, 20, 30, 60)
+_CUT_OFF = ("Network error", "Upstream protocol error")
 _ROUNDS_WITHOUT_PLAN = 3
 _ROUNDS_WITH_OLD_PLAN = 6
 _BLIND_SECONDS = 120
@@ -67,6 +74,10 @@ class RunFailed(RuntimeError):
 
 class ModelLooped(RunFailed):
     """llm_core stopped the model because it wrote the same text over and over."""
+
+
+class ModelAway(RunFailed):
+    """The model server is off, starting, or went away during an answer."""
 
 
 def _plan(messages: list[dict]) -> list[dict]:
@@ -121,7 +132,8 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
                 continue
             if is_error or "error" in data:
                 error = str(data.get("error") or data.get("text") or "The model server gave an error")
-                raise (ModelLooped if "started repeating tokens" in error else RunFailed)(error)
+                away = data.get("status") == 503 or error in _CUT_OFF
+                raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
             yield data
 
 
@@ -139,6 +151,7 @@ class Runner:
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._merge_locks: dict[str, asyncio.Lock] = {}
         self._blind: dict[tuple[str, str], float] = {}
+        self._interrupted: list[str] = []
         self.live: dict[str, dict] = {}
         self._closing = False
         self.pulls = PullRequests(self, connect)
@@ -159,13 +172,27 @@ class Runner:
             await asyncio.to_thread(remove_folder, folder)
 
     def recover(self) -> None:
-        for chat in self.store.stop_interrupted_chats():
-            self.store.log(chat["project_id"], chat["id"], "stopped", ok=False, reason="server restart")
-            if chat["kind"] == "thread":
+        for chat in self.store.mark_interrupted_chats(MAX_RESTARTS):
+            self.store.log(chat["project_id"], chat["id"], "restart" if chat["goes_on"] else "stopped",
+                           ok=chat["goes_on"], reason="server restart")
+            if chat["goes_on"]:
+                self._interrupted.append(chat["id"])
+            elif chat["kind"] == "thread":
                 self.report(chat, "stopped", "Odysseus restarted while this thread was busy.")
             else:
                 self.messages.give(chat["id"], "No answer: Odysseus restarted while the chat was busy.", start=False)
             self._empty_inbox(chat["id"], only_own=True)
+
+    def go_on(self) -> None:
+        """Start the threads again that were busy when Odysseus went down."""
+        while self._interrupted and not self._closing:
+            chat = self.store.get_chat(self._interrupted.pop(0))
+            if chat and chat["status"] == "queued" and not self.is_working(chat["id"]):
+                if self.store.get_project(chat["project_id"])["archived_at"]:
+                    self._finish(chat, "stopped", "Stopped. The work so far is kept.")
+                else:
+                    self.git.unlock(self.clone_path(chat))
+                    self._launch(chat, again=True)
 
     def clone_path(self, chat: dict) -> str:
         return os.path.join(self.store.folder, "threads", chat["project_id"], chat["id"], "repo")
@@ -212,6 +239,8 @@ class Runner:
 
     def _add_message(self, chat: dict, text: str, meta: dict) -> dict:
         message = self.store.add_message(chat["id"], "user", text, meta)
+        if chat["restarts"]:
+            self.store.update_chat(chat["id"], restarts=0)
         if meta.get("from") != "github" and chat["pr_number"]:
             self.store.update_chat(chat["id"], pr_tries=0, pr_approved=0)
         self.messages.received(chat["id"], meta)
@@ -322,16 +351,18 @@ class Runner:
         self.store.log(project["id"], chat["id"], "moved", text=f"{len(moved)} messages of a normal chat")
         return self.store.get_chat(chat["id"])
 
-    def _launch(self, chat: dict) -> None:
+    def _launch(self, chat: dict, again: bool = False) -> None:
         self.store.update_chat(chat["id"], status="queued" if chat["kind"] == "thread" else "running", error="", resolved_at=0)
         self.live[chat["id"]] = {"activity": "waiting", "text": "", "since": time.time()}
-        task = asyncio.create_task(self._run(chat["id"]))
+        task = asyncio.create_task(self._run(chat["id"], again))
         self._tasks[chat["id"]] = task
 
         def finished(_: asyncio.Task) -> None:
             self._tasks.pop(chat["id"], None)
             self.live.pop(chat["id"], None)
             current = self.store.get_chat(chat["id"])
+            if current and current["status"] in ACTIVE_STATUSES and self._closing and current["kind"] == "thread":
+                return  # it goes on after the restart
             if current and current["status"] in ACTIVE_STATUSES:
                 self.store.update_chat(chat["id"], status="stopped")
             if current and current["inbox"] != "[]":
@@ -354,6 +385,9 @@ class Runner:
             task.cancel()
             await asyncio.wait({task}, timeout=30)
         chat = self.store.get_chat(chat_id)
+        if chat and chat_id in self._interrupted and not self.is_working(chat_id):
+            self._interrupted.remove(chat_id)
+            self._finish(chat, "stopped", "Stopped. The work so far is kept.")
         if chat and chat["status"] == WAITING:
             self.commands.withdraw(chat, "The user stopped the thread.")
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
@@ -442,7 +476,15 @@ class Runner:
 
     # One run
 
-    async def _run(self, chat_id: str) -> None:
+    def _ended(self, chat_id: str) -> Optional[str]:
+        """The answer of a thread that was ready with its task at the moment of a restart, else nothing."""
+        last = self.store.list_messages(chat_id)[-1]
+        if self.question(chat_id):
+            return ""
+        is_answer = last["role"] == "assistant" and not last["meta"].get("tool_calls") and not last["meta"].get("stopped")
+        return last["content"] if is_answer else None
+
+    async def _run(self, chat_id: str, again: bool = False) -> None:
         chat = self.store.get_chat(chat_id)
         project = self.store.code_of(chat)
         try:
@@ -453,7 +495,9 @@ class Runner:
                 slot = self._slots.setdefault(project["id"], asyncio.Semaphore(THREADS_AT_ONCE))
                 async with slot:
                     self.store.update_chat(chat_id, status="running")
-                    answer = await self._work(project, chat)
+                    answer = self._ended(chat_id) if again else None
+                    if answer is None:
+                        answer = await self._work(project, chat, again)
                     question = self.question(chat_id)
                     if question:
                         self._finish(chat, ASKING, question["question"])
@@ -474,6 +518,8 @@ class Runner:
                          "Waits for free memory to make pictures. It goes on by itself.")
         except asyncio.CancelledError:
             await asyncio.shield(self._commit_leftovers(chat, "stopped"))
+            if self._closing and chat["kind"] == "thread":
+                return
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
         except Exception as exc:
             if not isinstance(exc, (RunFailed, GitError, models.ModelUnavailable)):
@@ -483,7 +529,7 @@ class Runner:
 
     def _finish(self, chat: dict, status: str, text: str = "") -> None:
         failed = status in ("error", "stopped")
-        self.store.update_chat(chat["id"], status=status, error=text if failed else "",
+        self.store.update_chat(chat["id"], status=status, restarts=0, error=text if failed else "",
                                summary=" ".join(re.sub(r"[`*#]", "", text).split())[:_SUMMARY_CHARS])
         self.store.log(chat["project_id"], chat["id"], status, ok=status != "error", text=_short(text))
         if chat["kind"] == "thread":
@@ -533,7 +579,7 @@ class Runner:
                 # The old branch and its pull request are finished, so new work gets its own.
                 branch = f"{re.sub(r'-n[0-9a-f]{4}$', '', chat['branch'])}-n{uuid.uuid4().hex[:4]}"
                 self.store.update_chat(chat["id"], branch=branch, pr_number=0, pr_state="", pr_note="", pr_problem="", pr_head="",
-                                       pr_checks="[]", pr_failure="", pr_tries=0, pr_turn=0, pr_approved=0)
+                                       pr_checks="[]", pr_failure="", pr_tries=0, pr_turn=0, pr_approved=0, pr_heard="")
                 chat = self.store.get_chat(chat["id"])
             await self.pulls.sync_before_copy(project)
             start = await asyncio.to_thread(
@@ -549,7 +595,17 @@ class Runner:
         length, known = await asyncio.to_thread(get_context_length_known, target.url, target.model)
         return length if known else _UNKNOWN_CONTEXT
 
-    async def _work(self, project: dict, chat: dict) -> str:
+    async def _sizes(self, target: models.ModelTarget) -> tuple[int, int, int]:
+        """The context window, the room for an answer and the room for everything else."""
+        window = await self._window(target)
+        answer_tokens = min(8192, window // 4)
+        return window, answer_tokens, window - answer_tokens - 2500
+
+    async def _wait_for_model(self, chat: dict, tries: int) -> None:
+        self.live[chat["id"]].update(activity="waiting for the model server", text="", since=time.time())
+        await asyncio.sleep(MODEL_RETRY_S[min(tries, len(MODEL_RETRY_S) - 1)])
+
+    async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
         kind, chat_id = chat["kind"], chat["id"]
         target = await asyncio.to_thread(
             self._resolve_model, project["owner"],
@@ -567,9 +623,11 @@ class Runner:
         schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else code_folders.with_folder(MAIN_TOOLS, folders))
         can_run = await self.commands.available(project)
-        window = await self._window(target)
-        answer_tokens = min(8192, window // 4)
-        budget = window - answer_tokens - 2500
+        window, answer_tokens, budget = await self._sizes(target)
+        rules = await asyncio.to_thread(
+            code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
+        notes = [_RESTART_NOTE] if again else []
+        away_since, tries = 0.0, 0
         seen: dict[str, int] = {}
         if can_run and kind == "thread":
             schemas = [*schemas, RUN_COMMAND]
@@ -589,6 +647,8 @@ class Runner:
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = memory.prompt_parts(self.store.list_notes(project["id"]), skills)
                 documents = self.store.list_documents(project["id"])
+                if rules:
+                    extra.append(rules)
                 if documents:
                     extra.append(library.prompt_part(documents))
                 if len(folders) > 1:
@@ -609,9 +669,10 @@ class Runner:
                     extra.append(offer.prompt())
                 system = {"role": "system", "content": context.system_prompt(project, kind, can_run, filter(None, extra))}
                 stored = self.store.list_messages(chat_id)
-                note = _plan_note(stored) if kind == "thread" else ""
+                note = "\n\n".join(filter(None, [*notes, _plan_note(stored) if kind == "thread" else ""]))
                 room = budget - context.estimate_tokens([system]) - (offer.tokens if offer else 0)
                 pictures = await self._pictures(stored, room, target)
+                away = False
                 while True:
                     moved, own = context.split_moved(stored)
                     older = context.to_model_messages(moved, pictures.get)
@@ -626,12 +687,27 @@ class Runner:
                     except ModelLooped:
                         text, calls = await self._ask(*request, again=True)
                         break
+                    except ModelAway:
+                        now = time.monotonic()
+                        away_since = away_since or now
+                        if kind == "main" or now - away_since > MODEL_WAIT_S:
+                            raise
+                        away = True
+                        break
                     except RunFailed as exc:
                         if not pictures or not _NO_PICTURES.search(str(exc)):
                             raise
                         # The model runs without eyes. Go on with the text, it then says itself that it cannot see them.
                         self._blind[(target.url, target.model)] = time.monotonic()
                         pictures = {}
+                if away:
+                    await self._wait_for_model(chat, tries)
+                    tries += 1
+                    step -= 1
+                    # A server that was away could not say how much fits in the model.
+                    window, answer_tokens, budget = await self._sizes(target)
+                    continue
+                notes, away_since, tries = [], 0.0, 0
                 if not calls:
                     if not text.strip():
                         raise RunFailed("The model gave an empty answer. Send a message to try again.")
