@@ -1,4 +1,6 @@
-"""The only tools a project chat has. There is no shell, network, mail or settings tool here."""
+"""The only tools a project chat has. There is no shell, mail or settings tool here.
+
+The internet is in web.py."""
 from __future__ import annotations
 
 import json
@@ -26,6 +28,9 @@ _ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 _MAX_STEPS = 12
 _MAX_STEP_CHARS = 120
+_MAX_QUESTION_CHARS = 300
+_MAX_LABEL_CHARS = 80
+_MAX_DETAIL_CHARS = 200
 _STEP_STATES = {"done": "done", "completed": "done", "doing": "doing", "in_progress": "doing", "running": "doing"}
 
 
@@ -87,6 +92,18 @@ STEP_TOOLS = [
                 "status": {"type": "string", "enum": ["done", "doing", "todo"]}}}}}, ("steps",)),
 ]
 
+ASK_TOOLS = [
+    _schema("ask_user", "Ask the user one question with two to four answers to choose from, shown as buttons. "
+            "Your work stops until the user answers, so call no other tool after it. The user can also type an own answer.", {
+        "question": _text("One short question, in the language of the user"),
+        "options": {"type": "array", "items": {
+            "type": "object", "required": ["label"], "properties": {
+                "label": _text("The answer in a few words"),
+                "detail": _text("One short sentence: what happens with this choice"),
+                "recommended": {"type": "boolean", "description": "true for the one answer that you advise"}}}}},
+            ("question", "options")),
+]
+
 MAIN_TOOLS = [
     _schema("start_thread", "Start a worker thread that changes files in its own copy of the code. "
             "The thread sees only the task text, so write everything it needs in there.", {
@@ -121,6 +138,30 @@ def clean_steps(steps: Any) -> list[dict]:
     if len(result) > _MAX_STEPS:
         raise ToolError(f"Use at most {_MAX_STEPS} steps")
     return result
+
+
+def clean_question(question: Any, options: Any) -> dict:
+    """A question with its buttons. A local model does not always follow the form exactly."""
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except ValueError as exc:
+            raise ToolError("options must be a list") from exc
+    if not isinstance(question, str) or not question.strip():
+        raise ToolError("question is required")
+    if not isinstance(options, list):
+        raise ToolError("options must be a list")
+    result: list[dict] = []
+    for option in options:
+        option = option if isinstance(option, dict) else {"label": option}
+        label = " ".join(str(option.get("label") or "").split())[:_MAX_LABEL_CHARS]
+        if label and label not in [item["label"] for item in result]:
+            advised = str(option.get("recommended")).lower() == "true" and not any(item["recommended"] for item in result)
+            result.append({"label": label, "detail": " ".join(str(option.get("detail") or "").split())[:_MAX_DETAIL_CHARS],
+                           "recommended": advised})
+    if not 2 <= len(result) <= 4:
+        raise ToolError("Give two to four different options, each with a label")
+    return {"question": " ".join(question.split())[:_MAX_QUESTION_CHARS], "options": result}
 
 
 def parse_arguments(raw: Any) -> dict:
