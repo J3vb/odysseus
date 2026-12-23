@@ -32,3 +32,7 @@ services:
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
       - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro
+      # Usage and storage.
+      - ./src/local_usage.py:/app/src/local_usage.py:ro
+      - ./src/storage_overview.py:/app/src/storage_overview.py:ro
+      - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro

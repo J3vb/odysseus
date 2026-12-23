@@ -75,12 +75,13 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
 class Runner:
     def __init__(self, store: Store, git: Git, resolve_model: Callable = models.resolve,
                  stream: Optional[Callable] = None, context_window: Optional[Callable] = None,
-                 connect: Callable[..., Github] = Github) -> None:
+                 connect: Callable[..., Github] = Github, free_space: Optional[Callable[[], int]] = None) -> None:
         self.store = store
         self.git = git
         self._resolve_model = resolve_model
         self._stream = stream
         self._context_window = context_window
+        self._free_space = free_space or (lambda: shutil.disk_usage(store.folder).free)
         self._tasks: dict[str, asyncio.Task] = {}
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._merge_locks: dict[str, asyncio.Lock] = {}
@@ -104,8 +105,11 @@ class Runner:
     def clone_path(self, chat: dict) -> str:
         return os.path.join(self.store.folder, "threads", chat["project_id"], chat["id"], "repo")
 
+    def is_busy(self, chat_id: str) -> bool:
+        return chat_id in self._tasks
+
     def check_space(self) -> None:
-        free = shutil.disk_usage(self.store.folder).free
+        free = self._free_space()
         if free < MIN_FREE_BYTES:
             raise ToolError(f"The disk is almost full: {free / 1024**3:.1f} GB free. "
                             f"A new copy of the code needs at least {MIN_FREE_BYTES // 1024**3} GB free.")
