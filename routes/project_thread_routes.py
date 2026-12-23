@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
 from src.project_threads import commands, library, memory, models, schedules
@@ -74,6 +75,10 @@ class CommandRules(BaseModel):
     ask: Optional[bool] = None
     always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
     never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class WithoutPictures(BaseModel):
+    id: str = Field(max_length=64)
 
 
 class CommandAnswer(BaseModel):
@@ -175,6 +180,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 from src.storage_overview import disk_space
                 target = folder or PROJECT_THREADS_DIR
                 new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
+                new.pictures.laptop = open_laptop()
                 new.store.prune_log()
                 new.recover()
                 new.github_login.clean_up()
@@ -252,7 +258,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["pull"] = show_pull(chat)
         asked = commands.Commands.asked(chat)
         shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
-            if chat["status"] == WAITING and asked else None
+            if chat["status"] == WAITING and asked and not asked.get("kind") else None
+        shown["memory"] = service().pictures.shown(chat)
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""),
                            "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
@@ -485,6 +492,15 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project, _ = chat_for(request, chat_id)
         try:
             service().commands.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.post("/chats/{chat_id}/without-pictures")
+    async def go_on_without_pictures(request: Request, chat_id: str, body: WithoutPictures):
+        chat_for(request, chat_id)
+        try:
+            service().pictures.go_on_without(chat_id, body.id)
         except (Busy, GitError) as exc:
             raise HTTPException(409, str(exc)) from exc
         return show_chat(service().store.get_chat(chat_id))

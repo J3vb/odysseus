@@ -156,6 +156,32 @@ def fetch_small(file, target, fetch=open_url):
     target.write_bytes(content)
 
 
+def bring_in(files, coming, progress, before, cancelled):
+    """Fetch files into one folder. Returns how many bytes are in now, counted from before."""
+    for file in files:
+        target = coming / file["name"]
+        if target.exists():
+            pass
+        elif file["sha256"]:
+            download(file, target, lambda done, start=before: progress.report(start + done), cancelled)
+        else:
+            fetch_small(file, target)
+        before += file["size"]
+    return before
+
+
+def unpack(coming, files, place):
+    """Turn downloaded packages into one folder that Python can use."""
+    unpacked = place.with_name(f"{place.name}.unpacked")
+    shutil.rmtree(unpacked, ignore_errors=True)
+    for file in files:
+        with zipfile.ZipFile(coming / file["name"]) as content:
+            content.extractall(unpacked)
+    shutil.rmtree(place, ignore_errors=True)
+    unpacked.replace(place)
+    shutil.rmtree(coming, ignore_errors=True)
+
+
 def engine_version():
     return hashlib.sha256(ENGINE.read_bytes()).hexdigest()[:12]
 
@@ -331,20 +357,7 @@ class Voice:
         for place, files in wanted:
             # A folder only gets its real name when everything is in it.
             coming = place.with_name(f"{place.name}.new")
-            for file in files:
-                target = coming / file["name"]
-                if target.exists():
-                    pass
-                elif file["sha256"]:
-                    download(
-                        file,
-                        target,
-                        lambda done, start=before: progress.report(start + done),
-                        self._cancelled.is_set,
-                    )
-                else:
-                    fetch_small(file, target)
-                before += file["size"]
+            before = bring_in(files, coming, progress, before, self._cancelled.is_set)
             if place.name == "packages":
                 self._unpack(coming, files)
             else:
@@ -363,15 +376,7 @@ class Voice:
     def _unpack(self, coming, files):
         # Windows does not let go of libraries that are in use.
         self.engine.stop()
-        place = self.folder / "packages"
-        unpacked = self.folder / "packages.unpacked"
-        shutil.rmtree(unpacked, ignore_errors=True)
-        for file in files:
-            with zipfile.ZipFile(coming / file["name"]) as content:
-                content.extractall(unpacked)
-        shutil.rmtree(place, ignore_errors=True)
-        unpacked.replace(place)
-        shutil.rmtree(coming, ignore_errors=True)
+        unpack(coming, files, self.folder / "packages")
         write_json(self.folder / "packages.json", PACKAGES)
 
     # Work in the background

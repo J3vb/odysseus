@@ -61,6 +61,7 @@ const ACTIONS = {
   read_page: [url => `Read ${siteName(url)}`, count => `Read ${count} web pages`],
   read_project_file: [name => `Read ${name}`, count => `Read ${count} project files`],
   search_project_files: [text => `Searched the project files for "${text}"`, count => `Searched the project files for ${count} words`],
+  save_picture: [name => `Put ${name} in the code`, count => `Put ${count} pictures in the code`],
   copy_project_file: [name => `Copied ${name} into the code`, count => `Copied ${count} files into the code`],
   list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
   read_skill: [name => `Read the skill ${name}`, count => `Read ${count} skills`],
@@ -247,7 +248,7 @@ const isResolved = chat => chat.resolved || (isDone(chat) && _read.cleared[chat.
 function needsUser(chat) {
   if (!chat || isBusy(chat) || isResolved(chat)) return '';
   if (isAsking(chat)) return `question ${chat.question?.message_id}`;
-  if (isWaiting(chat)) return 'wants to run a command';
+  if (isWaiting(chat)) return chat.memory ? 'waits for free memory' : 'wants to run a command';
   if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
   if (isSeen(chat) || isOnGithub(chat) || chat.status === 'merged') return '';
   if (chat.pull?.state === 'closed') return PULLS.closed.why;
@@ -281,6 +282,7 @@ function dotKind(chat) {
 
 function stateText(chat) {
   if (chat.pull && !isOpen(chat) && chat.status !== 'error') return PULLS[chat.pull.state].now;
+  if (chat.memory) return 'waits for memory';
   return isReady(chat) && !needsPull(chat) ? 'ready to merge' : STATUS_LABELS[chat.status];
 }
 
@@ -540,16 +542,19 @@ class ChatPane {
     const result = [];
     if (turn.tools[0] === message) {
       const chat = chatById(this.chatId);
-      const busy = turn === turns[turns.length - 1] && (isWaiting(chat) ? 'Wants to run a command' : isBusy(chat) && 'Working');
-      const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, turn.answered, this.unfolded.has(message.id)],
+      const busy = turn === turns[turns.length - 1] && (chat?.memory ? 'Making pictures' : isWaiting(chat) ? 'Wants to run a command' : isBusy(chat) && 'Working');
+      const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, !!chat?.memory, turn.answered, this.unfolded.has(message.id)],
         () => this.stepsNode(turn, calls, busy));
       if (card) result.push(card);
     }
     const thread = startedThread(message);
     const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
-    const shown = this.keep(message.id, [file?.id, thread && [thread.title, thread.status, dotKind(thread)]], () => {
+    const made = message.meta.name === 'make_pictures'
+      ? (message.meta.pictures || []).map(picture => _files.find(item => item.id === picture.id)).filter(Boolean) : [];
+    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), thread && [thread.title, thread.status, dotKind(thread)]], () => {
       if (thread) return startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+      if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
       if (message.meta.ok && message.meta.name === 'remember') {
         return h('div', { class: 'projects-aside' }, `Saved to the memory: ${message.content.replace(/^.*?: /, '')}`);
       }
@@ -583,7 +588,7 @@ class ChatPane {
       messages.map(message => this.keep(`raw-${message.id}`, [], () => toolRow(message, calls.get(message.meta.call_id)))));
     const rows = steps.length
       ? steps.map(step => stepRow(step, raw(step.tools)))
-      : [...actions.map(action => stepRow(action)), busy && stepRow({ text: busy, status: 'doing' }), raw(done)];
+      : [...actions.map(action => stepRow(action)), busy && stepRow({ text: busy, status: 'doing', note: chatById(this.chatId)?.memory && 'waiting for memory' }), raw(done)];
     return h('div', { class: `projects-steps ${steps.length ? '' : 'is-auto'}`, 'data-steps': first },
       h('div', { role: 'list' }, rows),
       done.length > 0 && h('button', {
@@ -609,11 +614,14 @@ class ChatPane {
   }
 
   renderQuestion(chat) {
-    const id = isWaiting(chat) && chat.asked ? chat.asked.id : '';
-    if ((this.question.dataset.id || '') === id) return;
+    const id = isWaiting(chat) ? (chat.asked || chat.memory)?.id || '' : '';
+    if ((this.question.dataset.id || '') === id) {
+      if (id && chat.memory) this.question.querySelector('small').textContent = memoryText(chat.memory);
+      return;
+    }
     this.question.dataset.id = id;
     this.question.hidden = !id;
-    this.question.replaceChildren(...(id ? [commands.question(chat, () => attempt(refresh))] : []));
+    this.question.replaceChildren(...(id ? [chat.memory ? memoryNode(chat) : commands.question(chat, () => attempt(refresh))] : []));
     this.input.placeholder = id ? 'Or tell this thread what to do instead' : this.placeholder;
     this.input.setAttribute('aria-label', this.input.placeholder);
   }
@@ -689,6 +697,11 @@ function actionLines(tools, calls) {
       groups.push({ line: commands.line(message, calls.get(message.meta.call_id)) });
       continue;
     }
+    if (name === 'make_pictures' && ok) {
+      const count = message.meta.pictures.length;
+      groups.push({ line: { text: count === 1 ? 'Made a picture' : `Made ${count} pictures`, status: 'done', note: `${message.meta.seconds} s` } });
+      continue;
+    }
     if (!ok || OWN_PLACE.includes(name)) continue;
     const detail = toolDetail(calls.get(message.meta.call_id));
     const last = groups[groups.length - 1];
@@ -751,6 +764,34 @@ function toolRow(message, call) {
   return h('details', { class: message.meta.ok ? '' : 'is-failed' },
     h('summary', {}, `${message.meta.name} ${toolDetail(call)}`),
     h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
+}
+
+function madeCard(file) {
+  return h('button', { type: 'button', class: 'projects-card', title: file.name, onclick: () => openFile(file) },
+    filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, file.name)));
+}
+
+const inGb = bytes => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`;
+const memoryText = ({ free, need }) => (need
+  ? `${inGb(need)} must be free, now it is ${inGb(free)}. Close a large program, such as a game. The thread goes on by itself when there is room.`
+  : 'The laptop does not answer now. The thread goes on by itself when it is back and there is room.');
+
+function memoryNode(chat) {
+  const without = h('button', {
+    type: 'button', class: 'projects-ask-option', onclick: () => attempt(async () => {
+      without.disabled = true;
+      try {
+        await api(`/chats/${chat.id}/without-pictures`, 'POST', { id: chat.memory.id });
+      } catch (error) {
+        without.disabled = false;
+        throw error;
+      } finally {
+        await refresh();
+      }
+    }),
+  }, h('span', {}, 'Go on without pictures'));
+  return h('section', { class: 'projects-ask', 'aria-label': 'Waiting for memory' },
+    h('div', { class: 'projects-ask-text' }, 'Not enough free memory for pictures'), h('small', {}, memoryText(chat.memory)), without);
 }
 
 function shownFile(file) {
@@ -1093,6 +1134,7 @@ function threadRow(id) {
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
       const text = isBusy(chat)
         ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
+        : chat.memory ? ['Waits for free memory to make pictures']
         : isWaiting(chat) ? commands.wants(chat)
           : (!isDone(chat) && !isAsking(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
             || (isAsking(chat) ? `Asks: ${chat.question?.question || chat.summary}` : chat.summary) || chat.error || STATUS_LABELS[chat.status];
