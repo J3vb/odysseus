@@ -154,5 +154,5 @@
   border-top: 1px solid var(--border);
 }
 #ody-update-card .ody-update-problem { margin-top: 10px; }
-#ody-update-card h2 + .ody-update-row { margin-top: 0; padding-top: 4px; border-top: 0; }
+.admin-card > h2 + .ody-update-row { margin-top: 0; padding-top: 4px; border-top: 0; }
 #ody-update-dialog:focus { outline: none; }
