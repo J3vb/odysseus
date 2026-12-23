@@ -179,6 +179,7 @@ body.projects-open .chat-container { display: none; }
 .projects-activity { min-height: 18px; margin-bottom: 6px; font-size: 12px; opacity: 0.75; }
 .projects-composer {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 4px;
   padding: 6px;
@@ -197,6 +198,29 @@ body.projects-open .chat-container { display: none; }
   outline: none !important;
 }
 .projects-input::placeholder { color: var(--fg); opacity: 0.6; }
+.projects-tray { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; padding: 2px; }
+.projects-tray:empty { display: none; }
+.projects-tray-item { position: relative; }
+.projects-tray-item img { display: block; width: 72px; height: 54px; border: 1px solid var(--projects-line); border-radius: 8px; object-fit: cover; }
+.projects-tray-item button {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--projects-line);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+.projects-sent-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.projects-sent-row:not(:last-child) { margin-bottom: 8px; }
+.projects-sent { width: 200px; max-width: 100%; padding: 0; overflow: hidden; border: 1px solid var(--projects-line); border-radius: 8px; background: transparent; cursor: pointer; }
+.projects-sent .projects-preview.is-small { height: 120px; }
 .projects-composer:focus-within { border-color: var(--red); }
 .projects-composer .projects-btn { min-height: 36px; }
 .projects-send {
