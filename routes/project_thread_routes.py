@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -129,6 +129,14 @@ class Answer(BaseModel):
 
 class Merge(BaseModel):
     head_commit: str = Field(min_length=40, max_length=64)
+
+
+def around(content: str, text: str, room: int = 60) -> str:
+    """The part of a message where the text is."""
+    content = " ".join(content.split())
+    start = max(0, content.lower().find(text.lower()) - room)
+    end = start + len(text) + 4 * room
+    return ("…" if start else "") + content[start:end] + ("…" if end < len(content) else "")
 
 
 def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[Runner] = None) -> APIRouter:
@@ -473,6 +481,15 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().pulls.wake()
         return {"projects": [{key: item[key] for key in ("id", "name", "active", "working", "ready")}
                              for item in service().store.list_projects(owner)]}
+
+    @router.get("/search")
+    def search_projects(request: Request, q: str = Query(default="", max_length=200)):
+        owner, text = user(request), " ".join(q.split())
+        store = service().store
+        found = store.search(owner, text) if text else []
+        return {"results": [{**item, "text": around(item["text"], text),
+                             "chat": show_chat(store.get_chat(item["chat_id"])) if item["kind"] == "thread" else None}
+                            for item in found]}
 
     @router.put("/projects/order")
     async def order_projects(request: Request, body: ProjectOrder):

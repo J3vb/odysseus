@@ -56,6 +56,7 @@ services:
       - ./static/sw.js:/app/static/sw.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
+      - ./static/js/search-chat.js:/app/static/js/search-chat.js:ro
       - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
       - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro
       # Usage and storage.
