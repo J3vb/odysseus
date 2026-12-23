@@ -56,6 +56,8 @@ services:
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro
       - ./src/project_threads:/app/src/project_threads:ro
+      - ./routes/laptop_projects_routes.py:/app/routes/laptop_projects_routes.py:ro
+      - ./static/js/laptopProjects.js:/app/static/js/laptopProjects.js:ro
       - ./routes/project_thread_routes.py:/app/routes/project_thread_routes.py:ro
       - ./static/app.js:/app/static/app.js:ro
       - ./static/sw.js:/app/static/sw.js:ro

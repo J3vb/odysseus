@@ -1916,12 +1916,27 @@ export function closeProjects() {
   renderNav();
 }
 
+// A notification from Odysseus Companion links to its thread, see scripts/companion_projects.py.
+async function openLinkedThread() {
+  const wanted = new URLSearchParams(window.location.search);
+  const [project, thread] = [wanted.get('project'), wanted.get('thread')];
+  if (!project) return;
+  wanted.delete('project');
+  wanted.delete('thread');
+  const rest = wanted.toString();
+  history.replaceState(null, '', window.location.pathname + (rest && `?${rest}`) + window.location.hash);
+  await openProjects(project);
+  if (_project?.id !== project) uiModule.showError('This project is gone.');
+  else if (thread && chatById(thread)) await attempt(() => openThread(thread));
+}
+
 export function initProjects() {
   for (const id of ['tool-projects-btn', 'rail-projects']) {
     document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
   }
   initNav();
   initGithubCard();
+  openLinkedThread();
 }
 
 export default { initProjects, openProjects, closeProjects };

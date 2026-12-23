@@ -20,6 +20,8 @@ Remove-Item $oldShortcutPath -ErrorAction SilentlyContinue
 
 if ($Remove) {
     Remove-Item ($shortcutPaths + $output) -ErrorAction SilentlyContinue
+    Remove-Item 'HKCU:\Software\Classes\AppUserModelId\Odysseus.Companion' -Recurse -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $env:LOCALAPPDATA 'Odysseus\notification-icon.png') -ErrorAction SilentlyContinue
     Write-Host 'Odysseus Companion removed.'
     exit 0
 }
