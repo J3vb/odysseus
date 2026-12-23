@@ -188,3 +188,28 @@ async def test_the_main_chat_has_the_search_tool_and_a_thread_not(setup):  # noq
     tools = {kind: names for kind, _, names in fake.requests}
     assert "search_chat" in tools["main"] and "search_chat" not in tools["thread"]
     assert "User: hello there" in fake.requests[1][1][-1]["content"]
+
+
+async def test_own_notes_do_not_change_the_start_and_notes_of_others_do(setup):  # noqa: F811
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["main"] = [[call("remember", note="We use tabs")], [{"delta": "saved"}], [{"delta": "yes"}], [{"delta": "ok"}]]
+    runner.send(main, "remember that we use tabs")
+    await quiet(runner)
+    runner.send(main, "sure?")
+    await quiet(runner)
+    runner.store.add_note(project["id"], "Ship on Friday", "you")
+    runner.send(main, "and now?")
+    await quiet(runner)
+    first, second, third, fourth = [messages[0]["content"] for _, messages, _ in fake.requests]
+    assert first == second == third and "We use tabs" not in first
+    assert "We use tabs" in fourth and "Ship on Friday" in fourth
+
+
+async def test_the_start_is_new_after_a_summary(chatting):
+    runner, project, main, seen = chatting
+    fill(runner.store, main, turns=4)
+    runner._prompts[main] = ("old text", "old text")
+    runner.send(main, "hello")
+    await quiet(runner)
+    assert main not in runner._prompts and seen["summaries"]

@@ -137,6 +137,8 @@ class Runner:
         self._free_space = free_space or (lambda: shutil.disk_usage(store.folder).free)
         self._tasks: dict[str, asyncio.Task] = {}
         self._tidying: dict[str, asyncio.Task] = {}
+        self._prompts: dict[str, tuple[str, str]] = {}
+        self._changed_own_prompt: set[str] = set()
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._merge_locks: dict[str, asyncio.Lock] = {}
         self._blind: dict[tuple[str, str], float] = {}
@@ -394,6 +396,7 @@ class Runner:
                 text = new
             changed = {"recap": recap.text(text, self.store.list_chats(project["id"]))} if plan.older else {}
             self.store.mark_chat(chat["id"], recap_until=plan.until, short_until=plan.shorten, **changed)
+            self._prompts.pop(chat["id"], None)
         except RunFailed as exc:
             error = str(exc)
             raise
@@ -613,6 +616,16 @@ class Runner:
         return self._resolve_model(project["owner"], chat["endpoint_id"] or project[f"{chat['kind']}_endpoint_id"],
                                    chat["model"] or project[f"{chat['kind']}_model"])
 
+    def _steady_prompt(self, chat_id: str, current: str) -> str:
+        """The system text for this step. When it changes, a local model reads the whole chat again, because it stands in
+        front. A note or overview that the chat saved itself is in its messages already, so that can wait for a better moment."""
+        shown, known = self._prompts.get(chat_id, (current, current))
+        if chat_id not in self._changed_own_prompt and current != known:
+            shown = current
+        self._changed_own_prompt.discard(chat_id)
+        self._prompts[chat_id] = (shown, current)
+        return shown
+
     async def _work(self, project: dict, chat: dict) -> str:
         kind, chat_id = chat["kind"], chat["id"]
         target = await asyncio.to_thread(self._target, project, chat)
@@ -673,7 +686,8 @@ class Runner:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
                     tools = [*tools, *offer.schemas]
                     extra.append(offer.prompt())
-                system = {"role": "system", "content": context.system_prompt(project, kind, can_run, filter(None, extra))}
+                system = {"role": "system", "content": self._steady_prompt(
+                    chat_id, context.system_prompt(project, kind, can_run, filter(None, extra)))}
                 stored = self.store.list_messages(chat_id)
                 seen_by_model, summary = stored, []
                 if kind == "main":
@@ -884,6 +898,9 @@ class Runner:
                 raise ToolError(f"Tool {name} does not exist here")
         except (ToolError, GitError) as exc:
             result, ok = f"Error: {exc}", False
+        # A note that replaces another one does change the text at once, else the model keeps seeing both.
+        if ok and (name == "update_overview" or name == "remember" and not arguments.get("replaces")):
+            self._changed_own_prompt.add(chat["id"])
         self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
                        arguments=_short(function["arguments"]), output=_short(result),
                        seconds=round(time.monotonic() - started, 1))
@@ -999,7 +1016,7 @@ class Runner:
             if len(overview) > MAX_OVERVIEW_CHARS:
                 raise ToolError(f"The overview can have {MAX_OVERVIEW_CHARS} characters at most")
             self.store.update_project(project["id"], overview=overview)
-            return "The overview is saved."
+            return "The overview is saved. It replaces the overview that you see at the start of this chat."
         raise ToolError(f"Tool {name} does not exist here")
 
     # Looking at the result and merging
