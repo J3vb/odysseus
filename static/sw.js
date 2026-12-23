@@ -7,7 +7,7 @@
 //   - Other static assets (images/fonts/libs): cache-first with bg refresh.
 //   - API / non-GET: never cached.
 // Bump CACHE_NAME whenever the precache list or SW logic changes.
-const CACHE_NAME = 'odysseus-v661-voice1';
+const CACHE_NAME = 'odysseus-v661-voice2';
 
 // KaTeX resolves these from its own stylesheet, so caching the CSS without them
 // gives offline math fallback glyphs instead of proper typesetting.
@@ -172,6 +172,7 @@ const PRECACHE = [
   '/static/js/features/notes/infrastructure/storage.js',
   '/static/js/tasks.js?v=20260914taskmodel1',
   '/static/js/projects.js',
+  '/static/js/projectCommands.js',
   '/static/js/projectVoice.js',
   '/static/js/projectVoiceSound.js',
   '/static/js/calendar.js?v=20260914emailsource11',

@@ -310,6 +310,21 @@ def test_a_question_of_a_thread_is_read_out_and_answered(world):
     asyncio.run(run())
 
 
+def test_a_command_is_only_allowed_on_the_screen(world):
+    async def run():
+        thread = world.runner.store.create_thread(world.project["id"], "Knop")
+        world.stream.steps = [said("Kijk even op je scherm.")]
+        talk = world.talk()
+        world.runner.store.update_chat(thread["id"], status="waiting")
+        await asyncio.sleep(0.05)
+        await answered(talk)
+        assert "allow or refuse it there" in content(world.stream.requests[0][0])[-1]
+        assert talk._answer_thread("Knop", "Ja").startswith("Error")
+        assert not world.sent
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_a_question_of_the_main_chat_is_read_out(world):
     async def run():
         world.stream.steps = [call("tell_main_chat", message="Knop"), said("Ik geef het door."), said("Welke kleur?")]
