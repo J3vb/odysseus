@@ -57,6 +57,17 @@ def test_memory_bar_always_adds_up_to_the_whole(tmp_path):
         assert total == bar["total"]
 
 
+def test_memory_bar_shows_hermes_and_what_windows_measured(tmp_path):
+    models = [{"id": "A", "status": "loaded", "memory": 20 * GB}, {"id": "B", "status": "loaded", "memory": 10 * GB}]
+    gpu = {"total_mb": 64 * 1024, "used_mb": 50 * 1024}
+    use = {"ours": 24 * GB, "hermes": 22 * GB, "hermes_model": "Qwen4"}
+    bar = run(tmp_path, f"laptop.memoryParts({json.dumps(models)}, {json.dumps(gpu)}, {json.dumps(use)})")
+    assert [(part["name"], part["bytes"] / GB) for part in bar["parts"]] == [("A", 16), ("B", 8), ("Qwen4 in Hermes", 22)]
+    assert (bar["other"], bar["free"]) == (4 * GB, 14 * GB)
+    alone = run(tmp_path, f"laptop.memoryParts([], {json.dumps(gpu)}, {json.dumps({**use, 'hermes_model': ''})})")
+    assert [part["name"] for part in alone["parts"]] == ["Hermes"]
+
+
 def test_model_in_the_list_is_matched_with_the_one_on_the_laptop(tmp_path):
     installed = [
         {"id": "Qwen4-9B-Q4_K_M", "repo": "x/Qwen4-9B-GGUF", "quant": "Q4_K_M"},
@@ -70,6 +81,66 @@ def test_model_in_the_list_is_matched_with_the_one_on_the_laptop(tmp_path):
     ]
     call = f"{json.dumps(wanted)}.map((m) => laptop.installedFor(m, {json.dumps(installed)})?.id ?? '')"
     assert run(tmp_path, call) == ["Qwen4-9B-Q8_0", "Qwen4-35B-A3B-UD-IQ4_XS", ""]
+
+
+def rows(tmp_path, models, installed, search="", filter_name="all"):
+    """Show a list the way the page does, with the laptop as the chosen machine."""
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    lines = SOURCE.read_text(encoding="utf-8").splitlines()
+    code = "\n".join(line for line in lines if not line.startswith("import "))
+    code += "\nexport const set = (models, installed) => { state = { models }; onlyInstalled = installed; };"
+    (tmp_path / "laptop.mjs").write_text(code, encoding="utf-8")
+    script = (
+        "import * as laptop from './laptop.mjs';"
+        f"laptop.set({json.dumps(installed)}, {json.dumps(filter_name == 'installed')});"
+        f"const found = laptop.laptopRows({json.dumps(models)}, {{ laptop: true }}, {json.dumps(search)});"
+        "console.log(JSON.stringify(found.map((model) => model.name)));"
+    )
+    result = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+def test_models_of_the_makers_stay_in_the_list(tmp_path, monkeypatch):
+    from services.hwfit import fit
+    from services.hwfit.hf_discovery import _entry_from_collection_item
+
+    names = ["openai/gpt-oss-20b", "Qwen/QwQ-32B-GGUF", "Qwen/Qwen3-8B-AWQ", "Qwen/Qwen3-8B-GPTQ-Int4"]
+    catalog = [
+        _entry_from_collection_item({}, {"type": "model", "id": name, "numParameters": 8_000_000_000}, {})
+        for name in names
+    ]
+    monkeypatch.setattr(fit, "get_models", lambda: catalog)
+    laptop = {"has_gpu": True, "backend": "cuda", "gpu_count": 1, "gpu_vram_gb": 62.5,
+              "available_ram_gb": 38.6, "total_ram_gb": 64.0}
+    ranked = fit.rank_models(laptop, limit=50)
+    assert len(ranked) == 4
+    ollama = {"name": "qwen3:8b", "quant": "Q4_K_M", "is_gguf": True, "_isOllama": True}
+    assert sorted(rows(tmp_path, [*ranked, ollama], [])) == ["Qwen/QwQ-32B-GGUF", "openai/gpt-oss-20b"]
+
+
+def test_search_also_counts_for_models_on_the_laptop(tmp_path):
+    installed = [
+        {"id": "Qwen4-35B-A3B-UD-IQ4_XS", "repo": "", "quant": "UD-IQ4_XS", "size": GB},
+        {"id": "gemma-4-Q4_K_M", "repo": "x/gemma-4-GGUF", "quant": "Q4_K_M", "size": GB},
+    ]
+    assert len(rows(tmp_path, [], installed, "", "installed")) == 2
+    assert rows(tmp_path, [], installed, "x gemma", "installed") == ["x/gemma-4-GGUF"]
+
+
+def test_version_with_the_same_number_of_bits_is_good_too(tmp_path):
+    def pick(*quants):
+        versions = json.dumps([{"quant": quant} for quant in quants])
+        return (run(tmp_path, f"laptop.pickVersion({versions}, 'Q4_K_M')") or {}).get("quant")
+
+    assert pick("UD-Q4_K_XL", "Q4_K_M", "Q8_0") == "Q4_K_M"
+    assert pick("Q2_K", "UD-IQ4_XS", "UD-Q4_K_XL", "Q8_0") == "UD-Q4_K_XL"
+    assert pick("MXFP4") == "MXFP4"
+    assert pick("Q2_K", "Q8_0") is None
+    assert pick() is None
 
 
 def test_time_left(tmp_path):

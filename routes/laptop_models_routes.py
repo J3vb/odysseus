@@ -22,6 +22,7 @@ from core.database import ModelEndpoint, SessionLocal
 from core.middleware import require_admin
 from routes.laptop_meter_routes import LaptopMeter
 from routes.odysseus_update_routes import require_person
+from src import laptop_switch
 from src.constants import DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -34,8 +35,10 @@ MODEL_ACTIONS = ("adopt", "cancel", "resume", "delete", "load", "unload")
 READY = ("ready", "loading", "loaded", "sleeping")
 REPO = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
-QUANT = re.compile(r"(?:UD-)?(?:IQ|Q)\d(?:_[A-Z0-9]+)*|BF16|F16|F32", re.IGNORECASE)
-NOT_A_MODEL = re.compile(r"^(mtp|imatrix)|imatrix", re.IGNORECASE)
+QUANT = re.compile(r"(?:UD-)?(?:IQ|Q)\d(?:_[A-Z0-9]+)*|MXFP4|BF16|F16|F32", re.IGNORECASE)
+# Well-known makers of GGUF versions. The maker of the model itself goes before them.
+PUBLISHERS = ("unsloth", "bartowski", "ggml-org", "lmstudio-community")
+NOT_A_MODEL = re.compile(r"^(mtp|eagle|draft)|imatrix", re.IGNORECASE)
 
 
 class ModelRequest(BaseModel):
@@ -110,6 +113,32 @@ async def hub_files(repo: str) -> list[dict]:
     return answer.json().get("siblings") or []
 
 
+def same_model(repos: list[str], repo: str) -> list[str]:
+    """Leave out changed versions, such as "uncensored" ones, and put well-known makers first."""
+    owner, _, name = repo.lower().partition("/")
+    names = {name, f"{owner}_{name}", f"meta-{name}"}
+    order = (owner, *PUBLISHERS)
+    found = []
+    for item in repos:
+        maker, _, title = item.lower().partition("/")
+        if REPO.fullmatch(item) and re.sub(r"[-_.]ggufs?$", "", title) in names:
+            found.append((order.index(maker) if maker in order else len(order), item))
+    return [item for _, item in sorted(found, key=lambda pair: pair[0])]
+
+
+async def gguf_repos(repo: str) -> list[str]:
+    """Find who made GGUF versions of a model."""
+    params = {"filter": ["gguf", f"base_model:quantized:{repo}"], "sort": "downloads", "direction": "-1", "limit": "30"}
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            answer = await client.get(f"{HUB}/api/models", params=params)
+    except httpx.HTTPError as error:
+        raise HTTPException(502, "Hugging Face does not answer.") from error
+    if answer.status_code != 200:
+        raise HTTPException(502, f"Hugging Face gave error {answer.status_code}.")
+    return same_model([str(item.get("id") or "") for item in answer.json()], repo)
+
+
 def register_endpoint(port: int, key: str, models: list[str]) -> None:
     """Add the server to the models of Odysseus, or bring what is known up to date."""
     base_url = f"http://{HOST}:{port}/v1"
@@ -132,12 +161,13 @@ def register_endpoint(port: int, key: str, models: list[str]) -> None:
 
 
 class LaptopModels:
-    def __init__(self, folder: Path, register=register_endpoint, clock=time.monotonic):
+    def __init__(self, folder: Path, register=register_endpoint, clock=time.monotonic, switch=laptop_switch):
         self._folder = folder / "laptop-models"
         self._companion = LaptopMeter(self._folder / "state.json", clock)
         self._meter = LaptopMeter(folder / "laptop-meter.json", clock)
         self._register = register
         self._registered = None
+        self._switch = switch
 
     def _keep_registered(self, state: dict) -> None:
         if state.get("server") != "running":
@@ -157,6 +187,28 @@ class LaptopModels:
             return
         self._registered = current
 
+    def _here(self, state: dict) -> tuple[str, list[str]] | None:
+        """Our address and models, but only while a question to our server gets an answer."""
+        if state.get("server") != "running" or not self._registered:
+            return None
+        port, _, models = self._registered
+        return f"http://{HOST}:{port}/v1", models
+
+    def _elsewhere(self, state: dict) -> dict | None:
+        here = self._here(state)
+        try:
+            return self._switch.count_elsewhere(*here) if here else None
+        except Exception:
+            logger.warning("Could not look for chats that use another server", exc_info=True)
+            return None
+
+    def move_here(self) -> None:
+        state = self._companion.read()
+        here = self._here(state) if state["available"] and not state["stale"] else None
+        if not here:
+            raise HTTPException(409, "Start the models on this laptop first.")
+        self._switch.move_here(*here)
+
     def read(self) -> dict:
         state = self._companion.read()
         meter = self._meter.read()
@@ -168,6 +220,7 @@ class LaptopModels:
             "companion": working,
             "server": state.get("server", "stopped") if working else "stopped",
             "error": state.get("error", ""),
+            "notice": state.get("notice", ""),
             "build": state.get("build"),
             "engine": state.get("engine"),
             "free_bytes": state.get("free_bytes"),
@@ -175,6 +228,8 @@ class LaptopModels:
             "models": state.get("models", []),
             "found": state.get("found", []),
             "gpu": gpu,
+            "gpu_use": state.get("gpu_use"),
+            "elsewhere": self._elsewhere(state) if working else None,
             "waiting": any(self._folder.glob("requests/*.json")),
         }
 
@@ -200,10 +255,21 @@ class LaptopModels:
         if not REPO.fullmatch(repo):
             raise HTTPException(422, "Type it as org/model-name, or paste a Hugging Face link.")
         state = await asyncio.to_thread(self.read)
-        versions = group_versions(await hub_files(repo))
+        versions, source = group_versions(await hub_files(repo)), repo
+        if not versions:
+            others = await gguf_repos(repo)
+            own = f"{repo}-GGUF"
+            for other in [own, *(item for item in others if item != own)][:6]:
+                try:
+                    versions = group_versions(await hub_files(other))
+                except HTTPException:
+                    continue
+                if versions:
+                    source = other
+                    break
         for version in versions:
             version["fit"] = fit(version["size"], state["room_bytes"], state["gpu"])
-        return {"repo": repo, "versions": versions, "free_bytes": state["free_bytes"]}
+        return {"repo": source, "versions": versions, "free_bytes": state["free_bytes"]}
 
 
     def hardware(self, system: dict) -> dict:
@@ -248,6 +314,11 @@ def setup_laptop_models_routes(models: LaptopModels | None = None) -> APIRouter:
     @router.post("")
     def post_request(body: ModelRequest) -> dict:
         laptop.act(body)
+        return laptop.read()
+
+    @router.post("/move-here")
+    def post_move_here() -> dict:
+        laptop.move_here()
         return laptop.read()
 
     @router.get("/versions")

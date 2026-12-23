@@ -504,6 +504,7 @@ function _scanSig() {
     gg: (tc && tc._activeGroup) ? String(tc._activeGroup) : '',
     m: _manualHwParams(),
     d: Array.from(_dismissedHwChips).sort(),
+    f: localStorage.getItem('hwfit_fit_only_v1') === '1',
   });
 }
 
@@ -1394,7 +1395,7 @@ function _sortHwfitRows(models) {
 
 export function _hwfitRenderList(el, models) {
   if (!el) return;
-  models = laptopRows(_sortHwfitRows(models), _hwfitCache?.system);
+  models = laptopRows(_sortHwfitRows(models), _hwfitCache?.system, document.getElementById('hwfit-search')?.value);
   const shouldPlayDomino = !el.querySelector('.hwfit-row[data-model]');
   el.classList.remove('cookbook-hwfit-models-just-loaded');
   clearTimeout(el._hwfitDominoTimer);

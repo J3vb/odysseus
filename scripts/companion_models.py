@@ -24,6 +24,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import companion_gpu
 from companion_downloads import (
     Cancelled,
     DownloadError,
@@ -37,6 +38,7 @@ from laptop_meter import MemoryStatus
 
 PORT = 18460
 LOOK_SECONDS = 1
+GPU_SECONDS = 5
 START_SECONDS = 60
 STOP_SECONDS = 20
 IDLE_SECONDS = 15 * 60
@@ -45,7 +47,7 @@ SPARE_BYTES = 5 * 1000**3
 KEEP_ENGINES = 2
 CREATE_NO_WINDOW = 0x08000000
 MODEL_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,150}")
-QUANT = re.compile(r"(?:UD-)?(?:IQ|Q)\d(?:_[A-Z0-9]+)*|BF16|F16|F32", re.IGNORECASE)
+QUANT = re.compile(r"(?:UD-)?(?:IQ|Q)\d(?:_[A-Z0-9]+)*|MXFP4|BF16|F16|F32", re.IGNORECASE)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 KEY = re.compile(r"[\w-]{20,200}")
 # llama.cpp crashes on start when a variable such as OPENAI_API_KEY exists.
@@ -499,6 +501,8 @@ class Models:
         self._downloads = queue.Queue()
         self._engine_state = None
         self._error = ""
+        self._notice = ""
+        self._gpu_use = None
         self._busy = ""
 
     def _read_key(self):
@@ -549,9 +553,11 @@ class Models:
             "time": round(time.time(), 1),
             "server": self._busy or ("running" if running is not None else "stopped"),
             "error": self._error,
+            "notice": self._notice,
             "build": self.server.build() or next(iter(self.engine.builds()), None),
             "engine": self._engine_state,
             "port": PORT,
+            "gpu_use": self._gpu_use,
             "free_bytes": shutil.disk_usage(self.folder).free,
             # What one model could have with the others unloaded.
             "room_bytes": self._measure()
@@ -769,13 +775,18 @@ class Models:
         finally:
             self._busy = ""
         if build in before:
+            self._notice = f"You already have the newest llama.cpp ({build})."
             return
+        self._notice = f"llama.cpp is updated to {build}."
         if self.server.pid():
+            if self.server.active():
+                self._notice += " Your models were unloaded for it. They load again when you use them."
             old = self.server.build()
             self.server.stop()
             try:
                 self.start(build)
             except ModelError as error:
+                self._notice = ""
                 self.engine.remove(build)
                 self.start(old)
                 raise ModelError("The new llama.cpp did not start, so the old one is back.") from error
@@ -839,7 +850,7 @@ class Models:
         return found
 
     def handle(self, request):
-        self._error = ""
+        self._error = self._notice = ""
         try:
             self.perform(request)
         except (ModelError, DownloadError) as error:
@@ -861,6 +872,26 @@ class Models:
             self._run_ready()
             time.sleep(LOOK_SECONDS)
 
+    def look_at_gpu(self):
+        """See how much graphics memory our models, Hermes and other programs really use."""
+        processes = companion_gpu.read_processes()
+        if processes is None:
+            self._gpu_use = None
+            return
+        use = companion_gpu.split(processes, process_program, self.engine.folder, self.hermes)
+        names = list(hermes_models(self.hermes / "models"))
+        # Hermes does not tell which model it has loaded, but with one model that is clear.
+        use["hermes_model"] = names[0] if len(names) == 1 else ""
+        self._gpu_use = use
+
+    def _watch_gpu(self):
+        while True:
+            try:
+                self.look_at_gpu()
+            except (OSError, ValueError):
+                self._gpu_use = None
+            time.sleep(GPU_SECONDS)
+
     def _tell(self):
         while True:
             try:
@@ -870,5 +901,5 @@ class Models:
             time.sleep(LOOK_SECONDS)
 
     def run(self):
-        for work in (self._fetch_all, self._watch, self._tell):
+        for work in (self._fetch_all, self._watch, self._watch_gpu, self._tell):
             threading.Thread(target=work, daemon=True).start()

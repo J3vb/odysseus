@@ -28,6 +28,8 @@ let choice = null;
 const colors = new Map();
 const pending = new Map();
 const versions = new Map();
+const HERMES = '\u0000hermes';
+let checking = false;
 
 const escapes = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (text) => String(text ?? '').replace(/[&<>"']/g, (letter) => escapes[letter]);
@@ -52,15 +54,22 @@ export function repoFrom(text) {
   return match ? match[1] : '';
 }
 
-// The part of the memory bar for each model, for other programs and for what is free.
-export function memoryParts(models, gpu) {
+// The part of the memory bar for each model, for Hermes, for other programs and for what is free.
+export function memoryParts(models, gpu, use = null) {
   const total = gpu.total_mb * 1024 * 1024;
   const parts = models
     .filter((model) => IN_MEMORY.includes(model.status) && model.memory)
     .map((model) => ({ id: model.id, name: model.id, bytes: Math.min(model.memory, total) }));
+  const guess = parts.reduce((sum, part) => sum + part.bytes, 0);
+  // What Windows measures is better than our guess, which also counts memory outside the GPU.
+  const measured = guess && use?.ours ? Math.min(use.ours, total) : guess;
+  for (const part of parts) part.bytes *= measured / guess;
+  if (use?.hermes >= GB) {
+    parts.push({ id: HERMES, name: use.hermes_model ? `${use.hermes_model} in Hermes` : 'Hermes', bytes: Math.min(use.hermes, total) });
+  }
   const known = parts.reduce((sum, part) => sum + part.bytes, 0);
   const used = Math.min(total, Math.max(known, gpu.used_mb * 1024 * 1024));
-  // The memory of a model is an estimate, so together they can come out too high.
+  // Together they can come out too high, because they are not measured at the same moment.
   const scale = known > total ? total / known : 1;
   for (const part of parts) part.bytes *= scale;
   return { total, used, parts, other: Math.max(0, used - known), free: total - used };
@@ -68,6 +77,7 @@ export function memoryParts(models, gpu) {
 
 function pickColors(models) {
   const loaded = models.filter((model) => IN_MEMORY.includes(model.status)).map((model) => model.id);
+  if (state?.gpu_use?.hermes >= GB) loaded.push(HERMES);
   for (const id of colors.keys()) if (!loaded.includes(id)) colors.delete(id);
   for (const id of loaded) {
     if (colors.has(id)) continue;
@@ -102,6 +112,7 @@ async function call(path = '', content = null) {
 }
 
 async function ask(content) {
+  if (content.action === 'update') checking = true;
   if (content.model) pending.set(content.model, { until: Date.now() + PENDING_MS, was: statusOf(content.model) });
   render();
   try {
@@ -110,6 +121,7 @@ async function ask(content) {
     return true;
   } catch (error) {
     pending.delete(content.model);
+    checking = false;
     render();
     uiModule.showError(error.message);
     return false;
@@ -119,6 +131,7 @@ async function ask(content) {
 const statusOf = (id) => state?.models.find((model) => model.id === id)?.status;
 
 function settle() {
+  if (!state.waiting && state.server !== 'updating') checking = false;
   for (const [id, wait] of pending) {
     const answered = !state.waiting && (state.error || statusOf(id) !== wait.was);
     if (answered || Date.now() > wait.until) pending.delete(id);
@@ -173,7 +186,7 @@ function modelRow(model) {
 
 function memoryCard() {
   if (!state.gpu) return '';
-  const { total, used, parts, other, free } = memoryParts(state.models, state.gpu);
+  const { total, used, parts, other, free } = memoryParts(state.models, state.gpu, state.gpu_use);
   const share = (bytes) => `${((100 * bytes) / total).toFixed(2)}%`;
   const key = (color, name, bytes) => `<li><span class="lm-swatch lm-${color}"></span>${esc(name)} <b>${size(bytes)}</b></li>`;
   const blocks = parts.map((part) => `<i class="lm-${colors.get(part.id)}" style="width:${share(part.bytes)}" title="${esc(part.name)}"></i>`);
@@ -186,8 +199,25 @@ function memoryCard() {
   const note = state.room_bytes && room < free
     ? `<p class="lm-help">Windows has ${size(room)} left for another model, because the GPU shares its memory with other programs.</p>`
     : '';
+  const names = (state.gpu_use?.others || []).map((item) => `${esc(item.name)} ${size(item.bytes)}`);
+  const others = other && names.length ? `<p class="lm-help">Other programs that use the most: ${names.join(', ')}.</p>` : '';
+  const twice = parts.some((part) => part.id === HERMES)
+    ? '<p class="lm-help">Hermes has a model in memory too. Unload it in Hermes to free that memory.</p>'
+    : '';
   return `<div class="admin-card"><div class="lm-head"><h2>GPU memory</h2><span class="lm-space"></span><span>${size(used).replace(' GB', '')} of ${size(total)} in use</span></div>`
-    + `<div class="lm-stack">${blocks.join('')}</div><ul class="lm-key">${keys.join('')}</ul>${note}</div>`;
+    + `<div class="lm-stack">${blocks.join('')}</div><ul class="lm-key">${keys.join('')}</ul>${twice}${others}${note}</div>`;
+}
+
+const count = (number, word) => `${number} ${word}${number === 1 ? '' : 's'}`;
+
+function elsewhereCard() {
+  const { server, models, projects, chats } = state.elsewhere || {};
+  if (!server) return '';
+  const who = [projects && count(projects, 'project'), chats && count(chats, 'chat')].filter(Boolean).join(' and ');
+  const one = projects + chats === 1;
+  return `<div class="admin-card"><p class="lm-help" style="margin-top:0;" role="status">${who} still ${one ? 'uses' : 'use'} ${esc(models.join(', '))} from ${esc(server)}. `
+    + `A question there loads the model a second time. Let ${one ? 'it' : 'them'} use the one in this list instead?</p>`
+    + `<div class="lm-foot"><span></span><button type="button" class="cookbook-btn cookbook-run-btn" data-laptop="move-here">Switch to this laptop</button></div></div>`;
 }
 
 function modelsCard() {
@@ -198,9 +228,15 @@ function modelsCard() {
   const labels = { running: 'Running', stopped: 'Stopped', starting: 'Starting', updating: 'Updating' };
   const busy = !['running', 'stopped'].includes(state.server);
   const toggle = busy ? '' : `<button type="button" class="cookbook-btn" data-laptop="${running ? 'stop' : 'start'}">${running ? 'Stop' : 'Start'}</button>`;
-  const engine = state.engine
-    ? `<p class="lm-help">Downloading llama.cpp, the program that runs the models${state.engine.total ? `: ${percent({ progress: state.engine })}%` : ''}.</p>`
-    : '';
+  let engine = '';
+  if (state.engine?.total) {
+    const done = percent({ progress: state.engine });
+    engine = `<p class="lm-help" role="status">Downloading llama.cpp, the program that runs the models: ${done}%.</p><div class="lm-bar"><i style="width:${done}%"></i></div>`;
+  } else if (state.engine || checking || state.server === 'updating') {
+    engine = '<p class="lm-help" role="status">Looking for the newest llama.cpp...</p>';
+  } else if (state.notice) {
+    engine = `<p class="lm-help" role="status">${esc(state.notice)}</p>`;
+  }
   const rows = state.models.map(modelRow);
   for (const found of state.found) {
     rows.push(`<li><span class="lm-name">${esc(found.id)}<span class="lm-tag busy">From Hermes</span></span><span class="lm-actions">${button('adopt', 'Add', found.id)}</span>`
@@ -208,7 +244,7 @@ function modelsCard() {
   }
   const list = rows.length ? `<ul class="lm-list">${rows.join('')}</ul>` : '<p class="lm-help">No models yet. Pick one in the Download tab, or paste a link below.</p>';
   const footer = `<div class="lm-foot"><span>${state.build ? `llama.cpp ${esc(state.build)} \u00B7 ` : ''}${size(state.free_bytes)} free on disk</span>`
-    + `${state.build && !busy ? '<button type="button" class="cookbook-btn" data-laptop="update">Update llama.cpp</button>' : ''}</div>`;
+    + `${state.build && !busy && !checking ? '<button type="button" class="cookbook-btn" data-laptop="update">Update llama.cpp</button>' : ''}</div>`;
   const error = state.error ? `<p class="lm-problem" role="alert">${esc(state.error)}</p>` : '';
   return `<div class="admin-card"><div class="lm-head"><h2>Models on this laptop</h2><span class="lm-space"></span>`
     + `<span class="lm-state"><i class="lm-dot${running ? ' on' : ''}"></i>${labels[state.server] || ''}</span>${toggle}</div>${error}${engine}${list}${footer}</div>`;
@@ -228,7 +264,7 @@ function setHtml(element, html) {
 function render() {
   if (!body || !state) return;
   pickColors(state.models);
-  setHtml(body.querySelector('#laptop-models'), memoryCard() + modelsCard());
+  setHtml(body.querySelector('#laptop-models'), elsewhereCard() + memoryCard() + modelsCard());
   nameLocal();
   const list = body.querySelector('#hwfit-list');
   if (list) markLaptopRows(list);
@@ -267,7 +303,7 @@ function scanOnce() {
   if (rescanned || !state.companion || !state.gpu) return;
   rescanned = true;
   if (localStorage.getItem(FIT_KEY) === null) localStorage.setItem(FIT_KEY, '1');
-  rescan();
+  rescan(true);
 }
 
 async function click(event) {
@@ -281,7 +317,20 @@ async function click(event) {
   if (action === 'install-choice') return installChoice(target);
   if (action === 'versions') return showVersions(target.dataset.repo);
   if (action === 'open') return openTab();
+  if (action === 'move-here') return moveHere(target);
   await ask(model ? { action, model } : { action });
+}
+
+async function moveHere(target) {
+  target.disabled = true;
+  try {
+    state = await call('/move-here', {});
+    uiModule.showToast('Done. They use the model on this laptop now.');
+  } catch (error) {
+    target.disabled = false;
+    uiModule.showError(error.message);
+  }
+  render();
 }
 
 function openTab() {
@@ -289,6 +338,18 @@ function openTab() {
 }
 
 const tagFor = (fit) => `<span class="lm-tag ${FITS[fit][0]}">${FITS[fit][1]}</span>`;
+
+const NO_GGUF = 'Nobody made a GGUF version of this model yet, so it cannot run on this laptop.';
+
+// The version the list asks for, else the only one, else one with as many bits.
+export function pickVersion(versions, quant) {
+  const wanted = String(quant || '').toUpperCase();
+  const bits = wanted.match(/Q\d/)?.[0];
+  return versions.find((version) => version.quant === wanted)
+    || (versions.length === 1 ? versions[0] : null)
+    || (bits && versions.findLast((version) => version.quant.includes(bits)))
+    || null;
+}
 
 function versionsFor(repo) {
   if (!versions.has(repo)) {
@@ -313,7 +374,8 @@ async function showVersions(text) {
   try {
     const found = await versionsFor(repo);
     if (choice?.mine !== mine) return;
-    if (!found.versions.length) return problem('This model has no GGUF version. Search Hugging Face for its name with "GGUF" behind it.');
+    if (!found.versions.length) return problem(NO_GGUF);
+    input.value = found.repo;
     choice = { mine, ...found };
     const best = Math.max(0, found.versions.findLastIndex((version) => version.fit === 'fits'));
     place.innerHTML = found.versions.map((version, index) => `<label class="lm-choice"><input type="radio" name="laptop-version" value="${index}"${index === best ? ' checked' : ''}>`
@@ -400,7 +462,7 @@ function filterBar(list, shown) {
       if (!filter) return;
       onlyInstalled = filter === 'installed';
       if (!onlyInstalled) localStorage.setItem(FIT_KEY, filter === 'fits' ? '1' : '0');
-      rescan();
+      rescan(false);
     });
     list.before(bar);
   }
@@ -409,14 +471,19 @@ function filterBar(list, shown) {
   setHtml(bar, options.map(([id, label]) => `<button type="button" data-filter="${id}" aria-pressed="${id === chosen}">${label}</button>`).join(''));
 }
 
+// AWQ, GPTQ and the like never run in llama.cpp. Of the others a GGUF version is looked up later.
+const canRun = (model) => model.is_gguf || model.gguf_sources?.length || /^(I?Q\d|B?F16|F32)/i.test(model.quant || '');
+
 // Keep the models llama.cpp can run, and add those that are not in the list of the makers.
-export function laptopRows(models, system) {
+export function laptopRows(models, system, search = '') {
   if (!system?.laptop || !state || models.some((model) => model.is_image_gen)) return models;
-  const usable = models.filter((model) => !model._isOllama && (model.is_gguf || model.gguf_sources?.length));
+  const usable = models.filter((model) => !model._isOllama && canRun(model));
   if (!onlyInstalled) return usable;
   const known = usable.filter((model) => installedFor(model, state.models));
   const covered = new Set(known.map((model) => installedFor(model, state.models).id));
-  const others = state.models.filter((model) => !covered.has(model.id)).map((model) => ({
+  const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+  const wanted = (model) => words.every((word) => `${model.repo} ${model.id}`.toLowerCase().includes(word));
+  const others = state.models.filter((model) => !covered.has(model.id) && wanted(model)).map((model) => ({
     name: model.repo || model.id,
     quant: model.quant,
     required_gb: (model.memory || model.least || model.size) / GB,
@@ -479,7 +546,7 @@ function paintPanel(panel) {
   const warning = version.fit === 'fits' ? ''
     : version.fit === 'too_big' ? ' This is too big for this laptop.'
     : version.fit === 'later' ? ` Windows has ${size(state.room_bytes)} of memory for models now, so close other programs first.` : '';
-  help.textContent = `Run downloads the model to this laptop and starts it when it is ready. Download only saves it. ${size(version.size)} to download, ${size(state.free_bytes)} free on disk.${warning}`;
+  help.textContent = `Run downloads the model to this laptop and starts it when it is ready. Download only saves it. This is version ${version.quant} from ${repo}. ${size(version.size)} to download, ${size(state.free_bytes)} free on disk.${warning}`;
 }
 
 // Returns true when the buttons under a model are for the laptop and need nothing else.
@@ -494,15 +561,15 @@ export function laptopPanel(panel, model, repo, system) {
   panel.addEventListener('click', (event) => {
     const action = event.target.closest('[data-panel]');
     if (!action) return click(event);
-    const { version } = panel._laptop;
-    if (version) install(repo, version, action.dataset.panel === 'run');
+    const { version, repo: source } = panel._laptop;
+    if (version) install(source, version, action.dataset.panel === 'run');
   });
   paintPanel(panel);
   if (installedFor(model, state.models)) return true;
   versionsFor(repo).then((found) => {
-    const quant = String(model.quant || '').toUpperCase();
-    panel._laptop.version = found.versions.find((version) => version.quant === quant);
-    panel._laptop.problem = found.versions.length ? `${model.quant} is not there. Choose another version.` : 'This model has no GGUF version.';
+    panel._laptop.repo = found.repo;
+    panel._laptop.version = pickVersion(found.versions, model.quant);
+    panel._laptop.problem = found.versions.length ? `${model.quant} is not there. Choose another version.` : NO_GGUF;
   }).catch((error) => {
     panel._laptop.problem = error.message;
   }).finally(() => { if (panel.isConnected) paintPanel(panel); });
