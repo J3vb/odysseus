@@ -192,14 +192,14 @@ button.dash-row:hover { background: var(--projects-raise); }
 @media (max-width: 1000px) {
   .dashboard-view:not(.is-list) { display: flex; flex-direction: column; gap: 16px; padding: 56px 16px 32px; overflow-y: auto; }
   .dashboard-view:not(.is-list) > * { flex-shrink: 0; }
-  .dashboard-view .dash-stage { position: static; order: 1; height: min(46vh, 80vw); margin: 0 -16px; width: calc(100% + 32px); mask: none; }
+  .dashboard-view .dash-stage { position: static; order: 1; height: min(46vh, 80vw); margin: 0 -16px; width: calc(100% + 32px); mask: linear-gradient(transparent, #000 10% 86%, transparent); }
   .dashboard-view :is(h1, .dash-dock) { position: static; }
   .dashboard-view .dash-dock { order: 2; align-items: stretch; padding: 0; }
   .dash-ask { width: 100%; }
   .dash-modules { flex-wrap: nowrap; justify-content: flex-start; margin: 0 -16px; padding: 0 16px 4px; max-width: none; overflow-x: auto; scrollbar-width: none; }
   .dash-module { flex-shrink: 0; }
   .dash-panels { display: flex; order: 3; flex-direction: column; gap: 12px; }
-  .dash-panel.is-chosen:not(.is-empty), .dash-panel:not(.is-empty) { position: static; display: flex; width: 100%; max-height: none; padding: 18px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); backdrop-filter: none; animation: none; scroll-margin: 16px; }
+  .dash-panel.is-chosen:not(.is-empty), .dash-panel:not(.is-empty) { position: static; display: flex; width: 100%; max-height: none; padding: 18px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); backdrop-filter: none; animation: none; }
   .dash-close, .dash-tip, [data-panel="projects"] section:has(.dash-rows) { display: none; }
   .dash-names { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .dash-names li, .dash-names button { min-height: 40px; }

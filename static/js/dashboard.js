@@ -114,15 +114,13 @@ function drawPanels(shown, now) {
     delete _shown[`panel-${panel.dataset.panel}`];
     panel.remove();
   }
-  // On a phone the panels stand below each other, in the order of the modules.
-  for (const [at, id] of known.entries()) panels.querySelector(`[data-panel="${id}"]`).style.order = at;
+  // On a phone the panels stand below each other: the chosen one, then the order of the modules.
+  for (const [at, id] of known.entries()) panels.querySelector(`[data-panel="${id}"]`).style.order = id === now ? -1 : at;
 }
 
 function choose(id) {
   _chosen = id;
   draw();
-  const isList = window.matchMedia(NARROW).matches || !_board;
-  if (isList && id) part('panels').querySelector(`[data-panel="${id}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 // The board stays in the part of the screen that no text covers.
