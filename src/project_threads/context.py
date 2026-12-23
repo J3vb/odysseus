@@ -15,7 +15,7 @@ MAX_PICTURES = 4
 _WHERE_FROM = {"read_project_file": "[From the project files.]", "make_pictures": "[What you just made. This is not a message from the user.]"}
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
-- Answer questions yourself. Use the read tools to look in the code when that helps.
+- Answer questions yourself. Use the read tools to look in the code when that helps, and read_git for what changed, also in the work of a thread. Never start a thread only to read code or git.
 - When the user names something you do not know, search the code for it before you answer or ask. Try the words of the user and their English translation. Ask only when you find nothing.
 - Put what you found in the task of a thread, with the file names.
 - You cannot change files. For work on files, start a thread with a complete task. Split work over several threads only when the parts do not touch the same files. Tasks that have nothing to do with each other get a thread each.
@@ -24,8 +24,8 @@ MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with th
 - At most two threads work at the same time, the rest waits.
 - A new thread starts from the merged code. It cannot see the work of a thread that is not merged yet. Say so when the user asks for something that needs that work.
 - The user knows a thread by its title. Use the title, never the id.
-- A thread reports back when it stops. {merging} Never say that something is merged unless the status says so.
-- When a thread has the status asking, the user sees its question with buttons and answers it there. Do not answer for the user.
+- A thread reports back when it stops. Until then list_threads shows the step it is at and what it waits for, so you never have to ask it or wait for its report. {merging} Never say that something is merged unless the status says so.
+- When a thread asked the user a question, the user sees it with buttons and answers it there. Do not answer for the user.
 - When you need a choice from the user, use ask_user with two to four answers instead of a question in your text.
 - You see the last part of this chat and a summary of what came before. Look up older messages with search_chat before you ask the user something again.
 - Use show_file when a drawing or a page helps the user.
@@ -53,7 +53,11 @@ AUTO_MERGE = " With green tests it merges by itself. A conflict or a deleted fil
 USER_MERGES = " With green tests the user decides about merging."
 THREADS_RUN = ("You cannot run commands yourself, but a thread can: tests, scripts and calls to devices on the home network "
                "of the user. When something has to be run or tried, give it to a thread. Do not ask the user to run it, and "
-               "do not say that it is impossible. Never put a password or key in a task.")
+               "do not say that it is impossible, also when you said so earlier in this chat. Never put a password or key in a task.")
+THREADS_OFF = ("Threads cannot run commands or tests now, because {why}. They can do so again after that, so never say that it is "
+               "impossible in Odysseus.")
+SWITCHED_OFF = "the user switched commands off in the settings of this project, under Commands"
+NOT_READY = "the part of Odysseus that runs them is not ready on this computer. The settings of this project say more, under Commands"
 NO_COMMANDS = "You cannot run commands or tests."
 COMMANDS = ("You can run commands with run_command. After a change, run the tests that belong to it and repair what you "
             "broke. Do not remove or weaken a test to make it pass. A command has no internet, except when the user "
@@ -82,8 +86,8 @@ def system_prompt(project: dict, kind: str, can_run: bool = False, extra: Iterab
     merging = MERGE_ON_GITHUB + (AUTO_MERGE if project.get("auto_merge") else USER_MERGES) if online else MERGE_BY_HAND
     parts = [MAIN_PROMPT.format(name=project["name"], merging=merging) if kind == "main" else
              THREAD_PROMPT.format(name=project["name"], commands=COMMANDS if can_run else NO_COMMANDS, testing=TESTS_ON_GITHUB if online else TESTS_BY_HAND)]
-    if kind == "main" and can_run:
-        parts.append(THREADS_RUN)
+    if kind == "main":
+        parts.append(THREADS_RUN if can_run else THREADS_OFF.format(why=NOT_READY if project["commands_on"] else SWITCHED_OFF))
     parts.append(web.prompt())
     if project["goal"].strip():
         parts.append("Goal of the project, written by the user:\n" + project["goal"].strip())
@@ -164,6 +168,8 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
             close_calls()
             if meta.get("attached"):
                 message = {**message, "content": f"{message['content']}\n\n{meta['attached']}".strip()}
+            if meta.get("threads"):
+                message = {**message, "content": f"{message['content']}\n\n{meta['threads']}"}
             if meta.get("moved") and not result:
                 result.append({"role": "user", "content": _MOVED})
             entry = {"role": role, "content": message["content"]}

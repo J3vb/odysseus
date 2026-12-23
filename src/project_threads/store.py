@@ -280,12 +280,18 @@ def find_secret(text: str, known: Iterable[str] = ()) -> bool:
         any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
-def redact(text: str, known: Iterable[str] = ()) -> str:
+def hide_keys(text: str, known: Iterable[str] = ()) -> str:
+    """Only the sure cases, so code stays readable."""
     for value in known:
         if value and len(value) >= 6:
             text = text.replace(value, "***")
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("***", text)
+    return text
+
+
+def redact(text: str, known: Iterable[str] = ()) -> str:
+    text = hide_keys(text, known)
     return _SECRET_ASSIGNMENT.sub(lambda match: match.group(1) + "***", text)
 
 

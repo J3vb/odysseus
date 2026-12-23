@@ -3,6 +3,7 @@
 Commands are in commands.py, the internet is in web.py."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 from typing import Any, Callable
@@ -105,6 +106,8 @@ ASK_TOOLS = [
             ("question", "options")),
 ]
 
+_WORKER = "Start a worker thread that changes files in its own copy of the code"
+
 MAIN_TOOLS = [
     _schema("suggest_threads", "Show the user a list of threads that you propose. Nothing starts: the user presses a "
             "button for the ones that may start. Use it when you came up with the work yourself, or when the user asks what "
@@ -115,8 +118,7 @@ MAIN_TOOLS = [
                 "why": _text("One short sentence for the user: what it brings"),
                 "task": _text("Complete task for the thread, with the files, the wanted result and any limits. "
                               "It sees only this text.")}}}}, ("threads",)),
-    _schema("start_thread", "Start a worker thread that changes files in its own copy of the code. "
-            "The thread sees only the task text, so write everything it needs in there.", {
+    _schema("start_thread", f"{_WORKER}. The thread sees only the task text, so write everything it needs in there.", {
         "title": _text("Short title"),
         "task": _text("Complete task, with the files, the wanted result and any limits")}, ("title", "task")),
     _schema("message_thread", "Send a message to a thread that already exists: more work on the same task, a correction or an answer. "
@@ -125,12 +127,20 @@ MAIN_TOOLS = [
         "message": _text("Everything the thread needs to know, written for the thread")}, ("thread_id", "message")),
     _schema("stop_thread", "Stop a thread that is working. Its work so far is kept. Only when the user asks for it.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),
-    _schema("list_threads", "Show all threads of this project with their status.", {}, ()),
     _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
         "overview": _text("One page with the decisions and the current state")}, ("overview",)),
 ]
+
+
+def main_tools(can_run: bool) -> list[dict]:
+    """The tools of the main chat, which have to say it when a thread can also run something."""
+    result = copy.deepcopy(MAIN_TOOLS)
+    for function in (schema["function"] for schema in result):
+        if can_run and function["name"] == "start_thread":
+            function["description"] = function["description"].replace(_WORKER, f"{_WORKER}, and that can run commands and tests there")
+    return result
 
 
 def clean_steps(steps: Any) -> list[dict]:

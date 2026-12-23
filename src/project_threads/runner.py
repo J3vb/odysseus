@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, code_rules, context, library, memory, models, recap
+from . import code_folders, code_rules, context, git_view, library, memory, models, recap, threads_view
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .git_ops import Git, GitError, remove_folder
@@ -25,9 +25,10 @@ from .pulls import Busy, PullRequests
 from .news import FROM as NEWS, ThreadNews
 from .own_settings import KIND as SETTING, SCHEMAS as SETTING_TOOLS, OwnSettings, prompt as settings_prompt
 from .schedules import Schedules
-from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store, is_resolved
-from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, _cut,
-                    clean_question, clean_steps, clean_suggestions, parse_arguments, suggestions_text)
+from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store
+from .threads_view import plan_of
+from .tools import (ASK_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, _cut,
+                    clean_question, clean_steps, clean_suggestions, main_tools, parse_arguments, suggestions_text)
 from .web import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -82,11 +83,6 @@ class ModelAway(RunFailed):
     """The model server is off, starting, or went away during an answer."""
 
 
-def _plan(messages: list[dict]) -> list[dict]:
-    """The steps as the user sees them now."""
-    return next((message["meta"]["steps"] for message in reversed(messages) if message["meta"].get("steps")), [])
-
-
 def _plan_note(messages: list[dict]) -> str:
     """Local models forget their list of steps, so remind them of it now and then."""
     asked = max((index for index, message in enumerate(messages)
@@ -97,7 +93,7 @@ def _plan_note(messages: list[dict]) -> str:
         if message["meta"].get("steps"):
             break
         rounds += bool(message["meta"].get("tool_calls"))
-    plan = _plan(turn)
+    plan = plan_of(turn)
     if not rounds or rounds % (_ROUNDS_WITH_OLD_PLAN if plan else _ROUNDS_WITHOUT_PLAN):
         return ""
     if not plan:
@@ -245,7 +241,8 @@ class Runner:
         return {**(meta or {}), **({"pictures": kept} if kept else {})}
 
     def _add_message(self, chat: dict, text: str, meta: dict) -> dict:
-        message = self.store.add_message(chat["id"], "user", text, meta)
+        threads = threads_view.in_message(self, chat["project_id"]) if chat["kind"] == "main" else ""
+        message = self.store.add_message(chat["id"], "user", text, {**meta, "threads": threads} if threads else meta)
         if chat["restarts"]:
             self.store.update_chat(chat["id"], restarts=0)
         if meta.get("from") != "github" and chat["pr_number"]:
@@ -701,12 +698,14 @@ class Runner:
             files = FileTools(root, self.git, writable=kind == "thread")
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
-        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
-            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else [*code_folders.with_folder(MAIN_TOOLS, folders), recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         can_run = await self.commands.available(project)
+        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
+            [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         window, answer_tokens, budget = await self._sizes(target)
         rules = await asyncio.to_thread(
             code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
+        earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
         notes = [_RESTART_NOTE] if again else []
         away_since, tries = 0.0, 0
         seen: dict[str, int] = {}
@@ -732,8 +731,7 @@ class Runner:
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = [settings_prompt(kind), *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
-                if rules:
-                    extra.append(rules)
+                extra += [rules, earlier]
                 if documents:
                     extra.append(library.prompt_part(documents))
                 if len(folders) > 1:
@@ -1083,11 +1081,11 @@ class Runner:
             return (f"Sent to the thread with id {chat['id']}. "
                     + ("It goes on with this and reports back when it stops." if now else "It reads this at its next step."))
         if name == "list_threads":
-            threads = [chat for chat in self.store.list_chats(project["id"]) if chat["kind"] == "thread"]
             folders = self.store.code_folders(project, also_removed=True)
             where = {folder["folder"]: f"in {name}" for name, folder in code_folders.named(folders).items()} if len(folders) > 1 else {}
-            return "\n".join(" | ".join(filter(None, (
-                chat["id"], self.display_status(chat), chat["title"], where.get(chat["folder"]), self._pull_text(chat), is_resolved(chat) and "resolved by the user"))) for chat in threads) or "[no threads yet]"
+            return threads_view.overview(self, project["id"], where, arguments.get("text"))
+        if name == git_view.TOOL:
+            return await asyncio.to_thread(self._look_in_git(project, arguments).read, arguments)
         if name == "read_thread":
             chat = self._thread_of(project, text("thread_id"))
             messages = self.store.list_messages(chat["id"])
@@ -1098,7 +1096,7 @@ class Runner:
             return (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\n"
                     f"{self._pull_text(chat)}\nTask: {task[:4000]}\n"
                     f"Last answer: {answer[:6000]}\n"
-                    + "".join(f"Step: {step['text']}, {step['status']}\n" for step in _plan(messages)) + "Changed files: "
+                    + "".join(f"Step: {step['text']}, {step['status']}\n" for step in plan_of(messages)) + "Changed files: "
                     + (", ".join(item["path"] for item in files) or "none"))
         if name == "update_overview":
             overview = text("overview")
@@ -1107,6 +1105,19 @@ class Runner:
             self.store.update_project(project["id"], overview=overview)
             return "The overview is saved. It replaces the overview that you see at the start of this chat."
         raise ToolError(f"Tool {name} does not exist here")
+
+    def _look_in_git(self, project: dict, arguments: dict) -> git_view.GitView:
+        """In the copy of a thread, or in a code folder of the project."""
+        known = self.store.known_secrets
+        if not arguments.get("thread_id"):
+            folder = code_folders.pick(self.store.code_folders(project), arguments.get("folder"))
+            return git_view.GitView(self.git, folder["repo_path"], known=known)
+        chat = self._thread_of(project, str(arguments["thread_id"]))
+        if self.display_status(chat) == "merged":
+            raise ToolError(f"This work is merged as commit {chat['merged_commit'][:12]}. Look at that commit, without thread_id.")
+        if not chat["base_commit"] or not os.path.isdir(self.clone_path(chat)):
+            raise ToolError("This thread has no copy of the code, so there is nothing to see in git")
+        return git_view.GitView(self.git, self.clone_path(chat), chat["base_commit"], known)
 
     # Looking at the result and merging
 
