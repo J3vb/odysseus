@@ -854,6 +854,9 @@ from routes.project_thread_routes import setup_project_thread_routes
 project_thread_router = setup_project_thread_routes()
 app.include_router(project_thread_router)
 
+from routes.laptop_projects_routes import setup_laptop_projects_routes
+app.include_router(setup_laptop_projects_routes(project_thread_router.laptop_news))
+
 # Hardware model fitting (cookbook "What Fits?" tab)
 from routes.hwfit_routes import setup_hwfit_routes
 app.include_router(setup_hwfit_routes())
@@ -1396,6 +1399,7 @@ async def _startup_event():
     from src.cookbook_serve_lifecycle import cookbook_serve_lifecycle_loop
     _startup_tasks.append(asyncio.create_task(cookbook_serve_lifecycle_loop()))
     _startup_tasks.append(asyncio.create_task(odysseus_updates.watch()))
+    _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
     # containment grants, and stop trusting background-job records whose pid the

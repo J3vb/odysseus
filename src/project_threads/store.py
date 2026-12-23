@@ -291,6 +291,15 @@ class Store:
             row = db.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
         return dict(row) if row else None
 
+    def list_threads_with_turn(self) -> list[dict]:
+        """All threads with the name of their project and the number of the last task they got."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT c.*, p.name AS project_name, COALESCE((SELECT m.id FROM messages m WHERE m.chat_id = c.id "
+                "AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS turn "
+                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread'").fetchall()
+        return [dict(row) for row in rows]
+
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
 

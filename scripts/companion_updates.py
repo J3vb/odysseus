@@ -49,7 +49,7 @@ def take_request(path):
 def fingerprint(folder):
     """Change when an update brings a new version of Odysseus Companion itself."""
     digest = hashlib.sha256()
-    for path in sorted([*folder.glob("laptop_meter*.py"), folder / "companion_updates.py"]):
+    for path in sorted([*folder.glob("laptop_meter*.py"), *folder.glob("companion_*.py")]):
         digest.update(path.read_bytes())
     return digest.digest()
 
