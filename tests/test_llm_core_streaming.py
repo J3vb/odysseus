@@ -72,6 +72,24 @@ class _WhitespaceThenStallResp(_FakeResp):
         await asyncio.sleep(1)
 
 
+class _ReadingPromptResp(_FakeResp):
+    """Report progress like llama.cpp does while it reads a long prompt."""
+
+    def __init__(self, lines, counts):
+        super().__init__(lines)
+        self._counts = counts
+
+    async def aiter_lines(self):
+        for count in self._counts:
+            yield "data: " + json.dumps({
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": None}, "finish_reason": None}],
+                "prompt_progress": {"total": 100, "cache": 0, "processed": count, "time_ms": 1},
+            })
+            await asyncio.sleep(0.1)
+        for line in self._lines:
+            yield line
+
+
 class _SequenceStreamCtx:
     def __init__(self, response):
         self._response = response
@@ -242,6 +260,53 @@ def test_whitespace_content_does_not_disable_silent_local_watchdog(monkeypatch):
     chunks = asyncio.run(run())
     assert any("recovered" in chunk for chunk in chunks)
     assert len(client.payloads) == 2
+
+
+def _run_local(monkeypatch, responses):
+    client, seen = _SequenceClient(responses), []
+    monkeypatch.setattr(llm_core, "_get_http_client", lambda: client)
+    monkeypatch.setattr(llm_core, "_is_host_dead", lambda u: False)
+    monkeypatch.setattr(llm_core, "note_model_activity", lambda *a, **k: None)
+    monkeypatch.setattr(llm_core, "_clear_host_dead", lambda *a, **k: None)
+    monkeypatch.setenv("ODYSSEUS_FIRST_TOKEN_TIMEOUT", "0.25")
+
+    async def run():
+        return [chunk async for chunk in llm_core.stream_llm(
+            "http://127.0.0.1:18460/v1", "local-model", [{"role": "user", "content": "hi"}],
+            session_id="session-1", on_prompt_progress=lambda *counts: seen.append(counts))]
+
+    return asyncio.run(run()), client, seen
+
+
+def test_reading_a_long_prompt_is_not_a_timeout(monkeypatch):
+    # Reading takes 0.6 s in total, more than twice the first-token budget,
+    # but the server shows progress all the time.
+    chunks, client, seen = _run_local(monkeypatch, [
+        _ReadingPromptResp([_sse({"content": "answer"}), "data: [DONE]"], [0, 20, 40, 60, 80, 100]),
+    ])
+    assert any("answer" in chunk for chunk in chunks)
+    assert not any("event: error" in chunk for chunk in chunks)
+    assert len(client.payloads) == 1
+    assert client.payloads[0]["return_progress"] is True
+    assert seen == [(count, 100) for count in (0, 20, 40, 60, 80, 100)]
+
+
+def test_cloud_servers_are_not_asked_for_progress():
+    for url, wanted in (("https://api.openai.com/v1", {}), ("https://llm.example-cloud.com/v1", {}),
+                        ("http://127.0.0.1:18460/v1", {"return_progress": True})):
+        payload = {}
+        llm_core._apply_local_prompt_progress(payload, url)
+        assert payload == wanted
+
+
+def test_progress_that_stands_still_is_a_timeout(monkeypatch):
+    chunks, client, seen = _run_local(monkeypatch, [
+        _ReadingPromptResp([_sse({"content": "late"})], [40] * 6),
+        _ReadingPromptResp([_sse({"content": "late"})], [40] * 6),
+    ])
+    assert any("Read timeout" in chunk for chunk in chunks)
+    assert len(client.payloads) == 2
+    assert seen == [(40, 100), (40, 100)]
 
 
 def test_private_gpu_endpoint_gets_first_event_watchdog_even_if_api_classified(monkeypatch):

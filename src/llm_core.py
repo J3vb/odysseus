@@ -13,7 +13,7 @@ import math
 import ipaddress
 from contextlib import asynccontextmanager
 from fastapi import HTTPException
-from typing import Optional, Dict, List, Tuple
+from typing import Callable, Optional, Dict, List, Tuple
 from src.model_context import get_context_length, DEFAULT_CONTEXT, is_local_endpoint
 from src.model_profiles import is_odysseus_merged_tools_model
 from urllib.parse import urlparse
@@ -1153,6 +1153,27 @@ def _apply_local_cache_affinity(payload: Dict, url: str, session_id: Optional[st
         return
     payload.setdefault("session_id", str(session_id))
     payload.setdefault("cache_prompt", True)
+
+
+def _apply_local_prompt_progress(payload: Dict, url: str) -> None:
+    """Ask llama.cpp to report how far it is with reading the prompt.
+
+    Reading a long prompt can take minutes without a single token. The reports
+    let the first-token watchdog tell a busy server from a silent one.
+    """
+    if _is_self_hosted_openai_compatible(url):
+        payload.setdefault("return_progress", True)
+
+
+def _prompt_progress(frame: Dict) -> Optional[Tuple[int, int]]:
+    """Return (tokens read, tokens in total) of a llama.cpp progress frame."""
+    progress = frame.get("prompt_progress")
+    if not isinstance(progress, dict):
+        return None
+    counts = progress.get("processed"), progress.get("total")
+    if any(isinstance(count, bool) or not isinstance(count, int) for count in counts):
+        return None
+    return counts
 
 
 def _is_local_minimax_mlx_request(url: str, model: str) -> bool:
@@ -2935,7 +2956,8 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                      timeout: int = LLMConfig.STREAM_TIMEOUT, prompt_type: Optional[str] = None,
                      tools: Optional[List[Dict]] = None, session_id: Optional[str] = None,
                      tool_choice_none: bool = False, workload: str = "foreground",
-                     thinking_mode: Optional[str] = None, reasoning_effort: Optional[str] = None):
+                     thinking_mode: Optional[str] = None, reasoning_effort: Optional[str] = None,
+                     on_prompt_progress: Optional[Callable[[int, int], None]] = None):
     target_url = _stream_target_url(url)
     async with _local_model_slot(target_url, model, workload):
         async for chunk in _stream_llm_inner(
@@ -2952,6 +2974,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
             tool_choice_none=tool_choice_none,
             thinking_mode=thinking_mode,
             reasoning_effort=reasoning_effort,
+            on_prompt_progress=on_prompt_progress,
         ):
             yield chunk
 
@@ -2962,6 +2985,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                             tools: Optional[List[Dict]] = None, session_id: Optional[str] = None,
                             tool_choice_none: bool = False, thinking_mode: Optional[str] = None,
                             reasoning_effort: Optional[str] = None,
+                            on_prompt_progress: Optional[Callable[[int, int], None]] = None,
                             _retry_silent_local: bool = True):
     """Stream LLM responses with improved error handling.
 
@@ -3043,6 +3067,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
         ):
             payload["think"] = False
         _apply_local_cache_affinity(payload, url, session_id)
+        _apply_local_prompt_progress(payload, url)
         _apply_local_generation_stability(payload, target_url, model)
         _apply_local_qwen_thinking_mode(payload, target_url, model, thinking_mode)
         _apply_hosted_thinking_mode(payload, provider, model, thinking_mode)
@@ -3492,6 +3517,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
 
             first_token_budget = _first_token_timeout(target_url, timeout)
             stream_received_event = False
+            prompt_tokens_read = -1
             first_token_deadline = (
                 time.monotonic() + first_token_budget
                 if first_token_budget > 0
@@ -3597,6 +3623,14 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                                     )
                                 if has_meaningful_choice or j.get("error"):
                                     stream_received_event = True
+                                progress = _prompt_progress(j)
+                                if progress and progress[0] > prompt_tokens_read:
+                                    # Only real progress buys time. A server that
+                                    # keeps repeating one number is stuck.
+                                    prompt_tokens_read = progress[0]
+                                    first_token_deadline = time.monotonic() + first_token_budget
+                                    if on_prompt_progress:
+                                        on_prompt_progress(*progress)
                                 if j.get("error"):
                                     err = j.get("error")
                                     status = _provider_stream_error_status(err, default=400)
@@ -3889,6 +3923,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                 session_id=None,
                 tool_choice_none=tool_choice_none,
                 thinking_mode=thinking_mode,
+                on_prompt_progress=on_prompt_progress,
                 _retry_silent_local=False,
             ):
                 yield retry_chunk
