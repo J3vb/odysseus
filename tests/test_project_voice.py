@@ -2,6 +2,7 @@
 import asyncio
 import io
 import json
+import threading
 import time
 import wave
 
@@ -398,8 +399,11 @@ def test_events_come_as_a_stream_until_the_end(world, api):
     talk = f"/api/project-voice/talks/{client.post(project).json()['id']}"
     world.laptop.found = [SPEAKS]
     client.post(f"{talk}/sound", content=b"\0\0")
-    world.runner.store.delete_project(world.project["id"])
+    # The talk has to end while the page listens.
+    ending = threading.Timer(0.5, world.runner.store.delete_project, [world.project["id"]])
+    ending.start()
     answer = client.get(f"{talk}/events")
+    ending.join()
     events = [json.loads(line[6:]) for line in answer.text.splitlines() if line.startswith("data: ")]
     assert [event["type"] for event in events] == ["state", "end"]
 
