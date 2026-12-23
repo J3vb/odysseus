@@ -120,6 +120,17 @@ def with_pictures(message: dict, show: Callable[[str], Optional[str]]) -> str | 
     return [{"type": "text", "text": text}, *parts] if parts else text
 
 
+_MOVED = ("[From Odysseus, not from the user. This conversation began as a normal chat, without the code folder of this project. "
+          "What was said there is not built here yet, unless you see it in the files.]")
+_MADE_BEFORE = "[From Odysseus, not from the user. The picture that you made:]"
+
+
+def split_moved(stored: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The messages of the normal chat that this thread was before, and its own."""
+    count = next((index for index, message in enumerate(stored) if not message["meta"].get("moved")), len(stored))
+    return stored[:count], stored[count:]
+
+
 def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str]] = lambda picture_id: None) -> list[dict]:
     """Rebuild the conversation. Every tool call gets an answer, also after a stop."""
     result: list[dict] = []
@@ -150,8 +161,16 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
             (waiting if open_calls else result).append(report)
         else:
             close_calls()
+            if meta.get("attached"):
+                message = {**message, "content": f"{message['content']}\n\n{meta['attached']}".strip()}
+            if meta.get("moved") and not result:
+                result.append({"role": "user", "content": _MOVED})
             entry = {"role": role, "content": message["content"]}
-            if meta.get("pictures"):
+            if meta.get("pictures") and role == "assistant":
+                # Only a message of the user can hold a picture.
+                result.append({**entry, "content": message["content"] or "[Made a picture]"})
+                entry = {"role": "user", "content": with_pictures({"content": _MADE_BEFORE, "meta": meta}, show)}
+            elif meta.get("pictures"):
                 entry["content"] = with_pictures(message, show)
             if meta.get("from") == "github":
                 entry["content"] = "[From Odysseus, not from the user.]\n" + message["content"]
@@ -190,8 +209,10 @@ def _shorten(message: dict) -> dict:
     return message
 
 
-def fit(messages: list[dict], budget: int) -> list[dict]:
-    """Shorten old tool output first, then drop the oldest steps after the first message."""
+def fit(messages: list[dict], budget: int, older: int = 0) -> list[dict]:
+    """Shorten old tool output first, then drop the oldest steps after the first message, which holds the task.
+
+    The first `older` messages come from before the task. They go before everything else."""
     if estimate_tokens(messages) <= budget:
         return messages
     messages = [_shorten(message) if index < len(messages) - _KEEP_RECENT else message
@@ -204,8 +225,15 @@ def fit(messages: list[dict], budget: int) -> list[dict]:
             groups[-1].append(message)
         else:
             groups.append([message])
-    first, rest = groups[0], groups[1:]
+    older = min(older, len(groups) - 1)
+    before, first, rest = groups[:older], groups[older], groups[older + 1:]
     notice = {"role": "user", "content": "[Older steps were removed to save space.]"}
+    dropped = False
+    while before and estimate_tokens([notice, *sum(before, []), *first, *sum(rest, [])]) > budget:
+        before.pop(0)
+        dropped = True
+    if before or (dropped and estimate_tokens([notice, *first, *sum(rest, [])]) <= budget):
+        return [notice, *sum(before, []), *first, *sum(rest, [])]
     while len(rest) > 1 and estimate_tokens([*first, notice, *sum(rest, [])]) > budget:
         rest.pop(0)
     return [*first, notice, *sum(rest, [])]

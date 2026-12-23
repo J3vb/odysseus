@@ -10,6 +10,7 @@ import settingsModule from './settings.js?v=20260912writingstyle3';
 import { commandParts } from './projectCommands.js';
 import { connectionParts } from './projectConnections.js';
 import { messageParts } from './projectMessages.js';
+import { initProjectMove } from './projectMove.js';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { ProjectVoice } from './projectVoice.js';
 import { fileParts } from './projectFiles.js';
@@ -31,12 +32,12 @@ const MAX_PICTURES = 4;
 const PICTURE_SIDE = 1920;
 const PICTURE_BYTES = 3_000_000;
 const STATUS_LABELS = {
-  idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
+  idle: 'ready for your message', queued: 'waiting for a free place', running: 'working', done: 'done',
   stopped: 'stopped', error: 'error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
 };
 const LOG_LABELS = {
   message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
-  done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
+  done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', moved: 'Moved from your chats', 'pull request': 'Pull request', github: 'GitHub',
   command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive', project: 'Other project',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['schedules', 'Scheduled'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
@@ -532,7 +533,7 @@ class ChatPane {
       const key = JSON.stringify(shows);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message);
+      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, message === this.messages[0]);
       this.nodes.set(message.id, { key, node });
       return node;
     };
@@ -912,13 +913,20 @@ function needsLine(chat, why) {
     h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
 }
 
-function messageNode(message) {
+function messageNode(message, first) {
+  if (!first || !message.meta.moved) return bubble(message);
+  const day = new Date(message.meta.moved * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+  return h('div', { class: 'projects-moved' }, h('div', { class: 'projects-moved-line' }, `Moved from your chats, ${day}`), bubble(message));
+}
+
+function bubble(message) {
   if (message.meta.answer_to || message.meta.from === 'start') return null; // the question shows it, or nobody wrote it
   const pictures = (message.meta.pictures || []).map(({ id, name }) => {
     const file = _files.find(item => item.id === id);
     return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
   });
-  if (!message.content && !pictures.length) return null;
+  const files = message.meta.files || [];
+  if (!message.content && !pictures.length && !files.length) return null;
   if (message.meta.from === 'github') {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
@@ -926,6 +934,7 @@ function messageNode(message) {
     sentBy(message.meta) && h('div', { class: 'projects-from-main' }, sentBy(message.meta)),
     message.meta.spoken && h('div', { class: 'voice-spoken' }, icon('mic', 13), 'Spoken'),
     pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
+    files.length > 0 && h('div', { class: 'projects-from-main' }, `With ${files.join(', ')}`),
     message.role === 'user' && message.meta.from !== 'project' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
 
@@ -2398,6 +2407,7 @@ export function initProjects() {
   }
   initNav();
   initGithubCard();
+  initProjectMove();
   openLinkedThread();
 }
 

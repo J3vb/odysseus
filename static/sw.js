@@ -177,6 +177,7 @@ const PRECACHE = [
   '/static/js/projectCommands.js',
   '/static/js/projectConnections.js',
   '/static/js/projectMessages.js',
+  '/static/js/projectMove.js',
   '/static/js/projectFiles.js',
   '/static/js/projectSchedules.js',
   '/static/js/projectVoice.js',
