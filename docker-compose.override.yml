@@ -65,6 +65,12 @@ services:
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
       - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro
+      # Usage and storage.
+      - ./src/local_usage.py:/app/src/local_usage.py:ro
+      - ./src/storage_overview.py:/app/src/storage_overview.py:ro
+      - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro
+      - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
+      - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
       # Voice in Projects; scripts/companion_voice.py hears and speaks on Windows.
       - ./src/project_voice:/app/src/project_voice:ro
       - ./routes/project_voice_routes.py:/app/routes/project_voice_routes.py:ro

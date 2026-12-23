@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -23,6 +24,7 @@ from pathlib import Path
 
 INTERVAL_SECONDS = 3
 HISTORY_POINTS = 100
+DISK_SECONDS = 60
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "data" / "laptop-meter.json"
 GPU_QUERY = [
     "nvidia-smi",
@@ -119,11 +121,31 @@ def read_gpu():
     return parse_gpu(result.stdout) if result.returncode == 0 else None
 
 
+def read_disk(output):
+    """Free space on the Windows drive, and the size of the back-ups of Odysseus.
+
+    The disk of WSL grows inside this drive, so inside WSL the free space looks bigger than it is.
+    """
+    try:
+        usage = shutil.disk_usage(os.environ.get("LOCALAPPDATA") or Path.home())
+    except OSError:
+        return None
+    disk = {"free": usage.free, "total": usage.total, "backups": None}
+    root = Path(output).resolve().parents[1]
+    try:
+        disk["backups"] = sum(
+            path.stat().st_size for path in (root.parent / f"{root.name}-backups").rglob("*") if path.is_file()
+        )
+    except OSError:
+        pass
+    return disk
+
+
 def share(part):
     return round(100 * part["used_mb"] / part["total_mb"]) if part else None
 
 
-def build_stats(cpu, ram, gpu, history):
+def build_stats(cpu, ram, gpu, history, disk=None):
     values = {
         "cpu": cpu,
         "gpu": gpu["percent"] if gpu else None,
@@ -138,6 +160,7 @@ def build_stats(cpu, ram, gpu, history):
         "cpu": {"percent": cpu, "cores": os.cpu_count()},
         "ram": {**ram, "percent": values["ram"]},
         "gpu": {**gpu, "memory_percent": values["gpu_memory"]} if gpu else None,
+        "disk": disk,
         "history": {name: list(points) for name, points in history.items()},
     }
 
@@ -162,10 +185,13 @@ def write_stats(path, stats):
 def measure(output, once=False, on_stats=None):
     history = new_history()
     before = read_cpu_times()
+    disk, disk_at = None, float("-inf")
     while True:
         time.sleep(INTERVAL_SECONDS)
+        if time.monotonic() - disk_at >= DISK_SECONDS:
+            disk, disk_at = read_disk(output), time.monotonic()
         after = read_cpu_times()
-        stats = build_stats(cpu_percent(before, after), read_ram(), read_gpu(), history)
+        stats = build_stats(cpu_percent(before, after), read_ram(), read_gpu(), history, disk)
         before = after
         write_stats(output, stats)
         if on_stats:

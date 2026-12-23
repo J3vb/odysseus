@@ -122,7 +122,7 @@ const _draftPictures = {};
 // These cannot be set as a property: `list` and `form` are read-only in every browser.
 const ATTRIBUTES = ['role', 'list', 'form'];
 
-function h(tag, props = {}, ...children) {
+export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
     if (value === undefined || value === null || value === false) continue;
@@ -135,18 +135,18 @@ function h(tag, props = {}, ...children) {
   return node;
 }
 
-function icon(name, size = 16) {
+export function icon(name, size = 16) {
   const holder = document.createElement('template');
   holder.innerHTML = `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
   return holder.content.firstElementChild;
 }
 
-function button(label, onclick, options = {}) {
+export function button(label, onclick, options = {}) {
   const { kind = '', symbol = '', ...props } = options;
   return h('button', { type: 'button', class: `projects-btn ${kind}`, onclick, ...props }, symbol && icon(symbol, 14), label);
 }
 
-function iconButton(label, symbol, onclick, props = {}) {
+export function iconButton(label, symbol, onclick, props = {}) {
   return h('button', { type: 'button', class: 'projects-icon-btn', title: label, 'aria-label': label, onclick, ...props }, icon(symbol, 18));
 }
 
@@ -1797,7 +1797,7 @@ function initNav() {
   setInterval(() => !document.hidden && _projects.some(project => project.active) && load(), 5000);
 }
 
-function hideSidebarOnPhone() {
+export function hideSidebarOnPhone() {
   if (window.innerWidth >= 768) return;
   document.getElementById('sidebar')?.classList.add('hidden');
   document.getElementById('sidebar-backdrop')?.classList.remove('visible');
@@ -1888,6 +1888,7 @@ export async function openProjects(id = '', create = false) {
     else if (id) await attempt(() => openProject(id));
     return;
   }
+  document.dispatchEvent(new Event('projects-opened'));
   _view = buildView();
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('projects-open');
@@ -1902,6 +1903,11 @@ export async function openProjects(id = '', create = false) {
     if (!known || create) show('new-project');
   });
   schedule();
+}
+
+export async function openProjectThread(projectId, threadId) {
+  await openProjects(projectId);
+  if (_view && _project?.id === projectId) await attempt(() => openThread(threadId));
 }
 
 export function closeProjects() {
