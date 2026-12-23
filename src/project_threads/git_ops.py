@@ -149,6 +149,13 @@ class Git:
         own = self.run(folder, "config", "--get", f"branch.{branch}.remote", ok_codes=(0, 1)).stdout.strip() if branch else ""
         return [url for _, url in sorted(known, key=lambda item: (item[0] != own, item[0] != "origin"))]
 
+    def is_empty(self, folder: str) -> bool:
+        """No code in it yet, only the first commit that create_repo makes."""
+        return set(os.listdir(folder)) <= {".git"} and not self.out(folder, "ls-tree", "HEAD")
+
+    def share_history(self, folder: str, one: str, other: str) -> bool:
+        return self.run(folder, "merge-base", one, other, ok_codes=(0, 1)).returncode == 0
+
     def clone_from_github(self, url: str, config: dict[str, str], branch: str, target: str) -> None:
         parent = os.path.dirname(target)
         temporary = os.path.join(parent, f".clone-{uuid.uuid4().hex}")

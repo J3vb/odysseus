@@ -13,6 +13,10 @@ from .store import ACTIVE_STATUSES, find_secret, redact
 from .tools import ToolError
 
 
+class MakersBranch(GithubError):
+    """The branch of a fork that follows the original repository."""
+
+
 class Busy(RuntimeError):
     pass
 
@@ -82,18 +86,21 @@ class PullRequests:
             raise GithubError("Connect GitHub in the settings of Odysseus first", 401)
         return github
 
-    async def link(self, project: dict, repo: str) -> None:
-        """Check a repository and use it for the pull requests of this project."""
-        github = self.client(project, repo)
-        if github is None:
-            raise GithubError("Connect GitHub in the settings of Odysseus first", 401)
-        base = project["base_branch"]
+    async def about(self, owner: str, repo: str, base: str) -> dict:
+        """What GitHub says about a repository, when threads of this user may send their work to this branch."""
+        github = self._client({"owner": owner, "github_repo": repo})
         about = await asyncio.to_thread(github.repository)
         if not (about.get("permissions") or {}).get("push"):
             raise GithubError(f"You may not write to {about['full_name']}")
         if about.get("fork") and base in ("main", "master", about["default_branch"]):
-            raise GithubError(f"This is a fork, and its branch {base} belongs to the makers. "
-                              "Use a project on a branch of your own.")
+            raise MakersBranch(f"This is a fork, and its branch {base} belongs to the makers. "
+                               "Choose a branch of your own, or make a new project on one.")
+        return about
+
+    async def link(self, project: dict, repo: str) -> None:
+        """Check a repository and use it for the pull requests of this project."""
+        base = project["base_branch"]
+        about = await self.about(project["owner"], repo, base)
         github = self.client(project, about["full_name"])
         if not await asyncio.to_thread(github.branch_head, base):
             raise GithubError(f"{about['full_name']} has no branch {base} yet. Push it first.")
@@ -464,12 +471,17 @@ class PullRequests:
                 if send:
                     own = await self._own_thread(project, name, newest, found)
             await self._sync(project)
-            self._note(project, "")
         if own:
             await self.publish(project, own)
-        for chat in self._store.list_chats(project["id"]):
-            if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in ACTIVE_STATUSES:
-                await self.publish(project, chat["id"])
+        # Other projects on the same folder waited for the same thing.
+        same = ("repo_path", "base_branch", "github_repo")
+        for other in self._store.list_projects(project["owner"]):
+            if any(other[key] != project[key] for key in same):
+                continue
+            self._note(other, "")
+            for chat in self._store.list_chats(other["id"]):
+                if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in ACTIVE_STATUSES:
+                    await self.publish(other, chat["id"])
         self.wake()
         return name
 

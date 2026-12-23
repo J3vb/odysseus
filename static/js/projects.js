@@ -1017,53 +1017,61 @@ function noModels() {
   return _models.length ? null : h('div', { class: 'is-error' }, 'No local model found. Add your local model server in the settings of Odysseus first. Projects do not use cloud models yet.');
 }
 
-function renderNewProject(body) {
-  const name = textInput('', { required: true, maxLength: 80 });
-  const isLink = () => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(repo.value.trim());
+// A field for a repository, and the choice of its branch as soon as there is one.
+function repoWithBranch(value, isRepo, attrs, hint = '') {
   const branch = h('select', { class: 'projects-field-input' });
   const target = h('div', { class: 'projects-muted', 'aria-live': 'polite' });
   const cloning = h('div', { class: 'projects-clone', hidden: true }, field('Branch', branch), target);
   let waiting = null;
-  let asked = '';
+  let asked = null;
   const look = async () => {
     const link = repo.value.trim();
-    cloning.hidden = !isLink();
+    cloning.hidden = !isRepo(link) && !hint;
     if (link === asked) return;
     asked = link;
     branch.replaceChildren();
     branch.disabled = true;
-    if (!isLink()) return;
     target.className = 'projects-muted';
+    target.textContent = hint;
+    if (!isRepo(link)) return;
     target.textContent = 'Looking at GitHub';
     try {
       const found = await api(`/github/branches?repo=${encodeURIComponent(link)}`);
       if (link !== asked) return;
       branch.replaceChildren(...found.branches.map(item => h('option', { value: item, selected: item === found.default }, item)));
       branch.disabled = false;
-      target.textContent = `Odysseus clones ${found.repo} into ${found.folder}`;
+      target.textContent = found.exists ? `Uses the folder ${found.folder}` : `Odysseus clones ${found.repo} into ${found.folder}`;
     } catch (error) {
       if (link !== asked) return;
-      asked = '';
+      asked = null;
       target.className = 'is-error';
       target.textContent = error.message;
     }
   };
-  const repo = textInput('', {
-    placeholder: 'Empty: Odysseus makes a new folder', spellcheck: false, onchange: look,
+  const repo = textInput(value, {
+    ...attrs, spellcheck: false, onchange: look,
     oninput: () => {
       clearTimeout(waiting);
       waiting = setTimeout(look, 600);
     },
   });
+  if (value || hint) look();
+  return { repo, cloning, chosen: () => (isRepo(repo.value.trim()) ? branch.value : '') };
+}
+
+function renderNewProject(body) {
+  const name = textInput('', { required: true, maxLength: 80 });
+  const isLink = text => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(text);
+  const { repo, cloning, chosen } = repoWithBranch('', isLink, { placeholder: 'Empty: Odysseus makes a new folder' });
   const model = modelSelect('', '', 'Choose later');
   if (_models.length === 1) model.selectedIndex = 1;
   form(body, 'New project', [noModels(), field('Name', name), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
     'Create project', async () => {
       const [endpoint_id, modelName] = readModel(model);
-      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, branch: isLink() ? branch.value : '', endpoint_id, model: modelName });
+      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, branch: chosen(), endpoint_id, model: modelName });
       await loadProjects();
       await openProject(project.id);
-    }, () => (isLink() ? 'Cloning…' : 'Create project'));
+    }, () => (isLink(repo.value.trim()) ? 'Cloning…' : 'Create project'));
   name.focus();
 }
 
@@ -1081,6 +1089,8 @@ function renderNewThread(body) {
   title.focus();
 }
 
+const codeLine = () => `Code: ${_project.repo_path}, branch ${_project.base_branch}`;
+
 function renderSettings(body) {
   const name = textInput(_project.name, { required: true, maxLength: 80 });
   const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None');
@@ -1090,7 +1100,7 @@ function renderSettings(body) {
   form(body, 'Settings', [
     noModels(), field('Name', name), field('Model of the main chat', main), field('Model of the threads', thread),
     field('Instructions for every chat', instructions), field('Goal, decisions and current state', overview),
-    h('div', { class: 'projects-muted' }, `Code: ${_project.repo_path}, branch ${_project.base_branch}`),
+    h('div', { class: 'projects-muted', 'data-part': 'code-line' }, codeLine()),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);
     const [thread_endpoint_id, thread_model] = readModel(thread);
@@ -1111,16 +1121,18 @@ function toggle(label, checked, onchange) {
   return h('input', { type: 'checkbox', role: 'switch', class: 'projects-switch', checked, 'aria-label': label, onchange });
 }
 
-async function changeGithub(section, path, method, body, done = '') {
+async function changeGithub(section, path, method, body, done = '', onFail = null) {
   const id = _project.id;
   const project = await attempt(() => api(`/projects/${id}${path}`, method, body));
   if (_project?.id !== id) return;
   if (project) {
     _project = project;
+    part('code-line')?.replaceChildren(codeLine());
     if (done) uiModule.showToast(done);
   }
   renderModelLine();
-  if (section.isConnected) renderGithub(section);
+  if (!project && onFail) onFail();
+  else if (section.isConnected) renderGithub(section);
 }
 
 function renderGithub(section) {
@@ -1167,16 +1179,21 @@ async function renderGithubChoice(section) {
     return;
   }
   const names = h('datalist', { id: 'projects-repositories' });
-  const repo = textInput(own.repositories[0] || '', { placeholder: 'owner/repository', spellcheck: false, list: 'projects-repositories', required: true });
+  // Only a project without code can still get the folder and the branch of the repository.
+  const { repo, cloning, chosen } = repoWithBranch(own.repositories[0] || '', text => own.no_code && /[^\s/]\/[^\s/]/.test(text),
+    { placeholder: 'owner/repository', list: 'projects-repositories', required: true },
+    own.no_code ? 'Fill in the repository to see its branches' : '');
   const connect = h('button', { type: 'submit', class: 'projects-btn' }, 'Connect');
   section.append(h('form', {
     class: 'projects-form',
     onsubmit: event => {
       event.preventDefault();
       connect.disabled = true;
-      changeGithub(section, '/github', 'POST', { repo: repo.value }, 'GitHub is connected');
+      changeGithub(section, '/github', 'POST', { repo: repo.value, branch: chosen() }, 'GitHub is connected', () => { connect.disabled = false; });
     },
-  }, field('GitHub repository', repo), names, h('div', {}, connect)));
+  }, field('GitHub repository', repo), names,
+  own.no_code ? cloning : h('div', { class: 'projects-muted' }, `Pull requests go into ${_project.base_branch}, the branch of your code folder`),
+  h('div', {}, connect)));
   const { repositories } = await api('/github/repositories').catch(() => ({ repositories: [] }));
   names.replaceChildren(...[...new Set([...own.repositories, ...repositories])].map(value => h('option', { value })));
 }

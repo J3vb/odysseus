@@ -262,6 +262,11 @@ class Store:
     def update_project(self, project_id: str, **fields: Any) -> None:
         self._update("projects", _PROJECT_FIELDS, project_id, fields)
 
+    def move_project(self, project_id: str, repo_path: str, base_branch: str) -> None:
+        """Give a project that has no code yet the folder and branch of a repository."""
+        self._update("projects", frozenset({"repo_path", "base_branch"}), project_id,
+                     {"repo_path": repo_path, "base_branch": base_branch})
+
     # Chats
 
     def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "") -> dict:
