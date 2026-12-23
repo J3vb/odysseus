@@ -5,9 +5,12 @@ has no data of Odysseus in it, and the one for normal commands has no network. I
 gives every command only its own copy of the code and its own home folder, so it cannot touch
 another thread. Without Landlock nothing runs.
 
+The third one, for commands that may reach devices at home, has the network of home_gate.py. It runs
+nothing as long as that network still has a way out to the internet.
+
 It uses only the standard library and is never imported by the rest of Odysseus, except by tests.
 
-    python -I box_server.py <threads folder> <folder for the socket>
+    python -I box_server.py <threads folder> <folder for the socket> [home]
 """
 from __future__ import annotations
 
@@ -47,6 +50,8 @@ _ON_FILES = _EXECUTE | _WRITE | _READ | _TRUNCATE
 _LOOK = _EXECUTE | _READ | _LIST
 SYSTEM_FOLDERS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/var/lib", "/var/cache")
 _NO_NEW_PRIVILEGES, _CHILD_SUBREAPER = 38, 36
+_KEYS = "ODYSSEUS_BOX_KEYS"
+_KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 
 
 class _Ruleset(ctypes.Structure):
@@ -150,7 +155,7 @@ def _kill(pid: int) -> None:
         pass
 
 
-def supervise(repo: str, home: str, command: str) -> int:
+def supervise(repo: str, home: str, command: str, keys: dict[str, str]) -> int:
     """Run one command and end everything it started, also what it left behind in the background."""
     _process_setting(_CHILD_SUBREAPER)
     ready_to_stop = {signal.SIGTERM, signal.SIGCHLD}
@@ -165,7 +170,7 @@ def supervise(repo: str, home: str, command: str) -> int:
             resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
             os.chdir(repo)
             close_off([repo, home])
-            os.execve("/bin/bash", ["bash", "-c", command], _environment(home))
+            os.execve("/bin/bash", ["bash", "-c", command], {**keys, **_environment(home)})
         except BaseException as exc:
             os.write(2, f"The command did not start: {exc}\n".encode())
             os._exit(126)
@@ -194,10 +199,42 @@ def supervise(repo: str, home: str, command: str) -> int:
             return code
 
 
+# The network at home
+
+def has_way_out(routes: str, routes_v6: str) -> bool:
+    """If this container can reach the internet, by its own tables in /proc/net."""
+    if any(line.split()[1] == line.split()[7] == "00000000" for line in routes.splitlines()[1:]):
+        return True
+    # Every system has an entry on "lo" that refuses everything. That is not a way out.
+    return any(line.split()[1] == "00" and line.split()[-1] != "lo" for line in routes_v6.splitlines())
+
+
+def _table(name: str) -> str:
+    try:
+        with open(f"/proc/net/{name}", encoding="ascii") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return ""
+
+
+def _follow_the_gate() -> None:
+    """When the container of the gate starts again it has a new network, and this one still the old one."""
+    def is_there() -> bool:
+        return any(name != "lo" for _, name in socket.if_nameindex())
+
+    while not is_there():
+        time.sleep(1)
+    while is_there():
+        time.sleep(2)
+    print("The network is gone, starting again", flush=True)
+    os._exit(1)
+
+
 # The server
 
 class Box:
-    def __init__(self, threads: str, folder: str) -> None:
+    def __init__(self, threads: str, folder: str, kind: str = "") -> None:
+        self.at_home = kind == "home"
         self.threads = os.path.realpath(threads)
         self.folder = folder
         self.key = secrets.token_hex(32)
@@ -245,6 +282,8 @@ class Box:
                 request = self._read(connection)
                 if not hmac.compare_digest(str(request.get("key", "")).encode(), self.key.encode()):
                     self._send(connection, {"error": "wrong key"})
+                elif self.at_home and has_way_out(_table("route"), _table("ipv6_route")):
+                    self._send(connection, {"error": "the network at home is not closed off yet"})
                 elif "command" not in request:
                     self._send(connection, {"ready": True})
                 else:
@@ -289,6 +328,9 @@ class Box:
 
     def _run(self, connection: socket.socket, request: dict) -> None:
         repo, home = self._places(str(request["folder"]))
+        keys = request.get("keys") or {}
+        if not all(_KEY_NAME.fullmatch(name) and isinstance(value, str) for name, value in keys.items()):
+            raise ValueError("The keys are not valid")
         if self._free() < MIN_FREE_BYTES:
             self._send(connection, {"code": None, "why": "space"})
             return
@@ -297,7 +339,7 @@ class Box:
             process = subprocess.Popen(
                 [sys.executable, "-I", os.path.abspath(__file__), "--inside", repo, home, str(request["command"])],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                start_new_session=True, env={"PATH": os.environ.get("PATH", os.defpath)})
+                start_new_session=True, env={"PATH": os.environ.get("PATH", os.defpath), _KEYS: json.dumps(keys)})
             self._running.add(process.pid)
         why, asked_to_stop, seen, looked = "", 0.0, 0, 0.0
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -363,7 +405,7 @@ class Box:
 
 def main(arguments: list[str]) -> int:
     if arguments[:1] == ["--inside"]:
-        return supervise(*arguments[1:])
+        return supervise(*arguments[1:], json.loads(os.environ.pop(_KEYS)))
     box = Box(*arguments)
     box.listen()
 
@@ -372,6 +414,8 @@ def main(arguments: list[str]) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if box.at_home:
+        threading.Thread(target=_follow_the_gate, daemon=True).start()
     print("Ready for commands", flush=True)
     box.serve()
     return 0

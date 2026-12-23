@@ -5,6 +5,7 @@
 // src/project_threads/commands.py.
 
 const DOUBLE_CLICK_MS = 700;
+const LAPTOP = 'laptop';
 
 export function commandParts({ h, button, api, attempt }) {
   const code = text => h('code', {}, text);
@@ -65,8 +66,49 @@ export function commandParts({ h, button, api, attempt }) {
       h('pre', { tabIndex: 0 }, asked.command),
       asked.internet
         ? h('div', { class: 'projects-command-risk' }, 'With internet, a command can also send your code to someone else.')
-        : h('div', { class: 'projects-muted' }, 'In its own copy of the code. No internet.'),
+        : h('div', { class: 'projects-muted' }, asked.home.length
+          ? `In its own copy of the code. It can reach ${asked.home.join(' and ')}. No internet.`
+          : 'In its own copy of the code. No internet.'),
       h('div', { class: 'projects-command-buttons' }, buttons));
+  }
+
+  const removable = (shown, name, onclick) => h('li', {}, shown, h('button', {
+    type: 'button', class: 'projects-icon-btn', title: 'Remove', 'aria-label': `Remove ${name}`, onclick,
+  }, '✕'));
+  const typed = (placeholder, label, more = {}) => h('input', {
+    type: 'text', class: 'projects-field-input', placeholder, 'aria-label': label, maxLength: 200, required: true,
+    spellcheck: false, autocapitalize: 'off', autocomplete: 'off', ...more,
+  });
+  const adding = (inputs, add) => h('form', {
+    onsubmit: event => {
+      event.preventDefault();
+      add(...inputs.map(input => input.value.trim()));
+    },
+  }, inputs, h('button', { type: 'submit', class: 'projects-btn' }, 'Add'));
+
+  // The addresses at home that commands can reach, and the keys of this project.
+  function home(project, send) {
+    const { addresses, keys } = project.commands;
+    const change = (list, focus) => send('/home', 'PUT', { addresses: list }, focus);
+    const hasLaptop = addresses.some(item => item.address === LAPTOP);
+    const places = h('div', { class: 'projects-rules', 'data-rules': 'home' }, h('strong', {}, 'Can be reached'),
+      h('div', { class: 'projects-muted' }, 'This list is the same for all projects.'),
+      h('ul', {}, addresses.map(item => {
+        const shown = item.address === LAPTOP ? 'This laptop' : [item.address, item.name].filter(Boolean).join('  ');
+        return removable(item.address === LAPTOP ? h('span', {}, shown) : code(shown), shown,
+          () => change(addresses.filter(other => other !== item)));
+      })),
+      adding([typed('192.168.1.10', 'Address of a device'), typed('Name, optional', 'Name of the device', { required: false })],
+        (address, name) => change([...addresses, { address, name }], 'home')),
+      hasLaptop ? null : h('div', {}, button('Add this laptop', () => change([...addresses, { address: LAPTOP }]))));
+    const secrets = h('div', { class: 'projects-rules', 'data-rules': 'keys' }, h('strong', {}, 'Keys'),
+      h('div', { class: 'projects-muted' }, 'For this project only. A script finds the key under its name in the environment. '
+        + 'A thread can do everything that the key allows, so use one that can only read.'),
+      h('ul', {}, keys.map(name => removable(code(name), name, () => send(`/keys/${name}`, 'DELETE')))),
+      adding([typed('UNRAID_API_KEY', 'Name of the key', { autocapitalize: 'characters' }),
+        typed('Key', 'The key itself', { type: 'password', maxLength: 4000, autocomplete: 'new-password' })],
+      (name, value) => send('/keys', 'POST', { name, value }, 'keys')));
+    return [places, secrets];
   }
 
   function list(title, hint, name, rules, save) {
@@ -75,10 +117,7 @@ export function commandParts({ h, button, api, attempt }) {
       maxLength: 200, spellcheck: false, autocapitalize: 'off',
     });
     return h('div', { class: 'projects-rules' }, h('strong', {}, title), h('div', { class: 'projects-muted' }, hint),
-      h('ul', {}, rules.map(rule => h('li', {}, code(rule), h('button', {
-        type: 'button', class: 'projects-icon-btn', title: 'Remove', 'aria-label': `Remove ${rule}`,
-        onclick: () => save({ [name]: rules.filter(item => item !== rule) }),
-      }, '✕')))),
+      h('ul', {}, rules.map(rule => removable(code(rule), rule, () => save({ [name]: rules.filter(item => item !== rule) })))),
       h('form', {
         onsubmit: event => {
           event.preventDefault();
@@ -89,15 +128,17 @@ export function commandParts({ h, button, api, attempt }) {
 
   // The part "Commands" of the project settings. Every change is saved at once.
   function settings(section, project, changed) {
-    const { on, ask, always, never } = project.commands;
-    const save = async (change, focus = '') => {
-      const fresh = await attempt(() => api(`/projects/${project.id}/commands`, 'PATCH', change));
+    const { on, ask, always, never, home: atHome } = project.commands;
+    const send = async (path, method, change, focus = '') => {
+      const fresh = await attempt(() => api(`/projects/${project.id}${path}`, method, change));
       if (fresh) changed(fresh);
       if (!section.isConnected) return;
       if (fresh) settings(section, fresh, changed);
-      else if (!('always' in change || 'never' in change)) settings(section, project, changed);
+      // Keep what the user typed when it was wrong, but put a switch back.
+      else if (!focus) settings(section, project, changed);
       if (focus && fresh) section.querySelector(`[data-rules="${focus}"] input`)?.focus();
     };
+    const save = (change, focus) => send('/commands', 'PATCH', change, focus);
     const choice = (label, hint, checked, name) => h('label', { class: 'projects-choice' },
       h('span', {}, h('strong', {}, label), h('span', { class: 'projects-field' }, hint)),
       h('input', {
@@ -117,13 +158,17 @@ export function commandParts({ h, button, api, attempt }) {
           'Off: every command without internet runs by itself, except what you never allow.', ask, 'ask'),
         always_, never_,
         h('div', { class: 'projects-muted' }, 'A command that needs internet always asks you first.'),
+        choice('Let commands reach my home network',
+          'Only the addresses in the list, and still no internet. The question before a command stays as you set it above.', atHome, 'home'),
+        ...(atHome ? home(project, send) : []),
       ] : []),
     ]);
     if (on) {
       attempt(async () => {
         const state = await api(`/projects/${project.id}/commands`);
-        ready.hidden = state.ready;
-        ready.textContent = state.ready ? '' : 'Commands cannot run yet. The part that runs them starts within half an hour '
+        const works = state.ready && (!atHome || state.home_ready);
+        ready.hidden = works;
+        ready.textContent = works ? '' : 'Commands cannot run yet. The part that runs them starts within half an hour '
           + 'after an update. To start it now, press "Check now" in the settings of Odysseus, under Updates.';
       });
     }

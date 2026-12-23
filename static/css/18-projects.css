@@ -243,7 +243,8 @@ body.projects-open .chat-container { display: none; }
 .projects-rules strong { color: inherit; font-weight: 600; }
 .projects-rules ul { display: grid; gap: 6px; margin: 6px 0 2px; padding: 0; list-style: none; }
 .projects-rules li { display: flex; align-items: center; justify-content: space-between; margin: 0; padding: 0 2px 0 12px; border-radius: 8px; background: var(--projects-raise); }
-.projects-rules form { display: flex; gap: 8px; }
+.projects-rules form { display: flex; flex-wrap: wrap; gap: 8px; }
+.projects-rules form > input { flex: 1 1 150px; width: auto; min-width: 0; height: 38px; padding-top: 0; padding-bottom: 0; }
 @keyframes projects-turn { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .is-doing > .projects-steps-mark svg { animation: none; } }
 .projects-text > :first-child { margin-top: 0; }

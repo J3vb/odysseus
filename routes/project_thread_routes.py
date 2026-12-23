@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import commands, library, memory, models, schedules
+from src.project_threads import commands, home, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
@@ -72,8 +72,23 @@ class PullAction(BaseModel):
 class CommandRules(BaseModel):
     on: Optional[bool] = None
     ask: Optional[bool] = None
+    home: Optional[bool] = None
     always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
     never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class HomeAddress(BaseModel):
+    address: str = Field(max_length=100)
+    name: str = Field(default="", max_length=200)
+
+
+class HomeAddresses(BaseModel):
+    addresses: list[HomeAddress] = Field(max_length=home.MAX_ADDRESSES)
+
+
+class ProjectKey(BaseModel):
+    name: str = Field(max_length=100)
+    value: str = Field(max_length=10_000)
 
 
 class CommandAnswer(BaseModel):
@@ -218,7 +233,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         always, never = commands.rules_of(project)
         return {**{key: value for key, value in project.items() if not key.startswith("commands_")},
                 "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
-                             "always": always, "never": never},
+                             "always": always, "never": never, "home": bool(project["commands_home"]),
+                             "addresses": service().store.home_addresses(),
+                             "keys": list(service().store.project_keys(project["id"]))},
                 "repo_path": shown_folder(project["repo_path"]),
                 "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
                 "known_checks": json.loads(project["known_checks"]),
@@ -251,7 +268,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["resolved"] = is_resolved(chat)
         shown["pull"] = show_pull(chat)
         asked = commands.Commands.asked(chat)
-        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
+        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} | {"home": asked.get("home", [])} \
             if chat["status"] == WAITING and asked else None
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""),
@@ -461,7 +478,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         """If commands can run on this computer now, without and with internet."""
         project_for(request, project_id)
         boxes = service().commands.boxes
-        return {"ready": await boxes.ready(), "internet_ready": await boxes.ready(internet=True)}
+        return {"ready": await boxes.ready(), "internet_ready": await boxes.ready(commands.ONLINE),
+                "home_ready": await boxes.ready(commands.AT_HOME)}
 
     @router.patch("/projects/{project_id}/commands")
     async def change_commands(request: Request, project_id: str, body: CommandRules):
@@ -471,6 +489,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             fields["commands_on"] = int(body.on)
         if body.ask is not None:
             fields["commands_ask"] = int(body.ask)
+        if body.home is not None:
+            fields["commands_home"] = int(body.home)
         try:
             for name in ("always", "never"):
                 if getattr(body, name) is not None:
@@ -479,6 +499,31 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, str(exc)) from exc
         service().store.update_project(project_id, **fields)
         return show_project(service().store.get_project(project_id))
+
+    @router.put("/projects/{project_id}/home")
+    async def change_home(request: Request, project_id: str, body: HomeAddresses):
+        """The addresses at home that commands can reach. They count for every project."""
+        project = project_for(request, project_id)
+        try:
+            service().commands.home.set_addresses([item.model_dump() for item in body.addresses])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return show_project(project)
+
+    @router.post("/projects/{project_id}/keys")
+    async def save_key(request: Request, project_id: str, body: ProjectKey):
+        project = project_for(request, project_id)
+        try:
+            service().commands.home.save_key(project_id, body.name, body.value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return show_project(project)
+
+    @router.delete("/projects/{project_id}/keys/{name}")
+    async def forget_key(request: Request, project_id: str, name: str):
+        project = project_for(request, project_id)
+        service().store.forget_project_key(project_id, name)
+        return show_project(project)
 
     @router.post("/chats/{chat_id}/command")
     async def answer_command(request: Request, chat_id: str, body: CommandAnswer):

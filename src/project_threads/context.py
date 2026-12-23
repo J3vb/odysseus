@@ -48,10 +48,14 @@ MERGE_ON_GITHUB = ("Odysseus sends its work to GitHub as a pull request, where t
                    "thread gets the output and tries to repair it.")
 AUTO_MERGE = " With green tests it merges by itself. A conflict or a deleted file waits for the user."
 USER_MERGES = " With green tests the user decides about merging."
+THREADS_RUN = ("You cannot run commands yourself, but a thread can: tests, scripts and calls to devices on the home network "
+               "of the user. When something has to be run or tried, give it to a thread. Do not ask the user to run it, and "
+               "do not say that it is impossible. Never put a password or key in a task.")
 NO_COMMANDS = "You cannot run commands or tests."
 COMMANDS = ("You can run commands with run_command. After a change, run the tests that belong to it and repair what you "
             "broke. Do not remove or weaken a test to make it pass. A command has no internet, except when the user "
-            "approves that for one command, for example to install packages. Change files with the file tools, not with "
+            "approves that for one command with internet=true, for example to install packages or to reach a device on "
+            "the home network of the user. Change files with the file tools, not with "
             "a command. Do not commit, that happens by itself. Never say that tests pass when you did not see it.")
 TESTS_BY_HAND = "Say so when something still has to be tested."
 TESTS_ON_GITHUB = ("Odysseus sends your work to GitHub, where the tests run. You get their output when they are red. "
@@ -63,6 +67,8 @@ def system_prompt(project: dict, kind: str, can_run: bool = False, extra: Iterab
     merging = MERGE_ON_GITHUB + (AUTO_MERGE if project.get("auto_merge") else USER_MERGES) if online else MERGE_BY_HAND
     parts = [MAIN_PROMPT.format(name=project["name"], merging=merging) if kind == "main" else
              THREAD_PROMPT.format(name=project["name"], commands=COMMANDS if can_run else NO_COMMANDS, testing=TESTS_ON_GITHUB if online else TESTS_BY_HAND)]
+    if kind == "main" and can_run:
+        parts.append(THREADS_RUN)
     parts.append(web.prompt())
     if project["instructions"].strip():
         parts.append("Project instructions from the user:\n" + project["instructions"].strip())

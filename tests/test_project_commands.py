@@ -115,9 +115,9 @@ def copy(places, name):
     return folder
 
 
-async def run(places, command, folder="p1/c1", internet=False, seconds=20):
+async def run(places, command, folder="p1/c1", box="offline", seconds=20, keys=None):
     output = Output()
-    code, why = await Boxes(places).run(folder, command, internet, seconds, output.add)
+    code, why = await Boxes(places).run(folder, command, box, seconds, output.add, keys)
     return code, why, output.text()
 
 
@@ -505,11 +505,12 @@ def test_api_question_and_answer(client, thread):
 @needs_box
 def test_api_rules(client):
     api, who, project = client
-    assert api.get(f"{project}/commands").json() == {"ready": True, "internet_ready": True}
+    assert api.get(f"{project}/commands").json() == {"ready": True, "internet_ready": True, "home_ready": False}
     rules = api.get(project).json()["project"]["commands"]
-    assert rules == {"on": True, "ask": True, "always": list(ALWAYS), "never": list(NEVER)}
+    assert rules == {"on": True, "ask": True, "always": list(ALWAYS), "never": list(NEVER),
+                     "home": False, "addresses": [], "keys": []}
     changed = api.patch(f"{project}/commands", json={"ask": False, "always": ["make  check", "make check"]}).json()["commands"]
-    assert changed == {"on": True, "ask": False, "always": ["make check"], "never": list(NEVER)}
+    assert changed == {**rules, "ask": False, "always": ["make check"]}
     assert api.patch(f"{project}/commands", json={"always": ["npm test && id"]}).status_code == 400
     who["name"] = "other"
     assert api.get(f"{project}/commands").status_code == 404
