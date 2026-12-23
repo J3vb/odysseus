@@ -18,6 +18,7 @@ from .github_login import GithubLogin
 from .pulls import Busy, PullRequests
 from .store import ACTIVE_STATUSES, Store
 from .tools import MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, WRITE_TOOLS, FileTools, ToolError, parse_arguments
+from .web import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
 
@@ -296,7 +297,8 @@ class Runner:
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
-        schemas = READ_TOOLS + SHOW_TOOLS + (WRITE_TOOLS if kind == "thread" else MAIN_TOOLS)
+        web = WebTools(self.store, project)
+        schemas = READ_TOOLS + SHOW_TOOLS + WEB_TOOLS + (WRITE_TOOLS if kind == "thread" else MAIN_TOOLS)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
@@ -320,7 +322,7 @@ class Runner:
                 seen[signature] = seen.get(signature, 0) + 1
                 if seen[signature] > _SAME_CALL_LIMIT:
                     raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
-                result, ok = await self._call_tool(project, chat, files, function)
+                result, ok = await self._call_tool(project, chat, files, web, function)
                 self.store.add_message(chat_id, "tool", result, {
                     "call_id": call["id"], "name": function["name"], "ok": ok})
             if await self._commit(chat, f"step {step}"):
@@ -379,7 +381,8 @@ class Runner:
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
         } for index, call in enumerate(calls)]
 
-    async def _call_tool(self, project: dict, chat: dict, files: FileTools, function: dict) -> tuple[str, bool]:
+    async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
+                         function: dict) -> tuple[str, bool]:
         name = function["name"]
         self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
         started = time.monotonic()
@@ -387,6 +390,8 @@ class Runner:
             arguments = parse_arguments(function["arguments"])
             if name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
+            elif name in web.names:
+                result = await web.call(name, arguments)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif chat["kind"] == "main":

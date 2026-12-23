@@ -19,6 +19,7 @@ from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
 from src.project_threads.store import ACTIVE_STATUSES, Store, redact
 from src.project_threads.tools import ToolError
+from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
 
 _MAX_TEXT = 100_000
@@ -490,6 +491,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     async def create_thread(request: Request, project_id: str, body: ThreadCreate):
         project = project_for(request, project_id)
         await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+        remember_typed(service().store, project_id, body.task)
         try:
             return show_chat(service().start_thread(project, body.title, body.task, body.endpoint_id, body.model))
         except ToolError as exc:
@@ -516,9 +518,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.post("/chats/{chat_id}/messages")
     async def send_message(request: Request, chat_id: str, body: Message):
-        chat_for(request, chat_id)
+        project, _ = chat_for(request, chat_id)
         if not body.text.strip():
             raise HTTPException(400, "The message is empty")
+        remember_typed(service().store, project["id"], body.text)
         try:
             return service().send(chat_id, body.text.strip())
         except Busy as exc:
