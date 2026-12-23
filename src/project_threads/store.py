@@ -441,6 +441,27 @@ class Store:
                              (project_id, address)).fetchone()
         return row["url"] if row else ""
 
+    def search(self, owner: str, text: str, limit: int = 20) -> list[dict]:
+        """Projects, threads and messages of one user that contain the text, the newest first."""
+        found = "%" + re.sub(r"([\\%_])", r"\\\1", text) + "%"
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM ("
+                "SELECT 'project' AS kind, p.id AS project_id, p.name AS project, '' AS chat_id, p.name AS text, "
+                "p.updated_at AS at FROM projects p WHERE p.owner = :owner AND p.name LIKE :found ESCAPE '\\' UNION ALL "
+                "SELECT 'thread', p.id, p.name, c.id, c.title, c.updated_at FROM chats c JOIN projects p ON p.id = c.project_id "
+                "WHERE p.owner = :owner AND c.kind = 'thread' AND c.title LIKE :found ESCAPE '\\') ORDER BY at DESC LIMIT :names",
+                {"owner": owner, "found": found, "names": limit // 2}).fetchall()
+            rows += db.execute(
+                "SELECT CASE WHEN m.role = 'user' THEN 'user' WHEN c.kind = 'main' THEN 'main' ELSE 'assistant' END AS kind, "
+                "p.id AS project_id, p.name AS project, CASE c.kind WHEN 'main' THEN '' ELSE c.id END AS chat_id, "
+                "m.content AS text, m.created_at AS at FROM messages m JOIN chats c ON c.id = m.chat_id "
+                "JOIN projects p ON p.id = c.project_id WHERE p.owner = :owner AND m.role IN ('user', 'assistant') "
+                "AND m.meta NOT LIKE '%\"from\": \"github\"%' AND m.content LIKE :found ESCAPE '\\' "
+                "ORDER BY m.id DESC LIMIT :rest",
+                {"owner": owner, "found": found, "rest": limit - len(rows)}).fetchall()
+        return [dict(row) for row in rows]
+
     # Usage, kept when the log is cleaned up
 
     def add_usage(self, project_id: str, chat_id: str, model: str, is_local: bool, step: int,

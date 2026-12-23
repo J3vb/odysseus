@@ -190,6 +190,22 @@ def test_project_list_is_last_used_first_with_counts(tmp_path):
         ("New", 1, 0, 0), ("Old", 1, 1, 1), ("Empty", 0, 0, 0)]
 
 
+def test_search_finds_only_the_own_projects(tmp_path):
+    store = Store(str(tmp_path / "data"))
+    mine, other = store.create_project("me", "Unraid tools", "/code", "main"), store.create_project("you", "Unraid", "/code", "main")
+    thread = store.create_thread(mine["id"], "Show the unraid status")
+    store.add_message(thread["id"], "user", "It uses 100% of UNRAID")
+    store.add_message(thread["id"], "tool", "unraid in a file")
+    store.add_message(thread["id"], "user", "unraid test output", {"from": "github"})
+    store.add_message(store.main_chat(mine["id"])["id"], "assistant", "Unraid is fine")
+    store.add_message(store.main_chat(other["id"])["id"], "user", "unraid secret")
+    assert [(item["kind"], item["chat_id"]) for item in store.search("me", "unraid")] == [
+        ("thread", thread["id"]), ("project", ""), ("main", ""), ("user", thread["id"])]
+    assert [item["text"] for item in store.search("me", "100%")] == ["It uses 100% of UNRAID"]
+    assert store.search("me", "1_0") == store.search("me", "\\") == []
+    assert len(store.search("me", "unraid", limit=2)) == 2
+
+
 def test_redaction_stays_fast_on_long_text_without_spaces():
     started = time.perf_counter()
     redact("x" * 200_000)
@@ -699,6 +715,16 @@ def test_api_answers_a_question(client, setup):
     assert api.post(url, json=body).json()["content"] == "Sidebar"
     assert api.post(url, json=body).status_code == 409
     assert wait_for("done")["question"] is None
+
+
+def test_api_search_shows_the_place_of_the_text(client, setup):
+    api, _, _ = client
+    runner, project, _ = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    runner.store.add_message(main, "assistant", "word " * 100 + "Needle\n" + "word " * 100)
+    [found] = api.get("/api/project-threads/search", params={"q": " needle "}).json()["results"]
+    assert found["text"].startswith("…") and "Needle word" in found["text"] and len(found["text"]) < 330
+    assert api.get("/api/project-threads/search", params={"q": " "}).json() == {"results": []}
 
 
 def test_api_shown_file_is_a_download_for_its_owner(client, setup):
