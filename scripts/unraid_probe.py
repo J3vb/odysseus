@@ -2,11 +2,12 @@
 """Probe a local Unraid server read-only and report which API endpoints work.
 
 Part of the Unraid research for Odysseus (docs/unraid-api-research.md). The
-script walks the candidate endpoint list, calls each one with the API key in
-the X-API-Key header and/or the ?api_key= query parameter, and prints the HTTP
-status, whether the body is JSON, and a short redacted sample of the structure.
-Only the Python standard library is used, so it can run anywhere (laptop, or
-inside the Odysseus container) without dependencies.
+official Unraid API (7.2+, or the Unraid Connect plugin) is GraphQL on
+/graphql with the key in the x-api-key header; the classic webGui endpoints
+are an unverified community fallback. This script probes both: the GraphQL
+read-queries from the official docs, and the classic GET endpoints. Only the
+Python standard library is used, so it can run anywhere (laptop, or inside
+the Odysseus container) without dependencies.
 
 Usage:
     UNRAID_URL=http://192.168.0.215 UNRAID_API_KEY=<key> python scripts/unraid_probe.py
@@ -25,56 +26,38 @@ DEFAULT_URL = "http://192.168.0.215"
 DEFAULT_TIMEOUT = 5.0
 SAMPLE_LIMIT = 400
 
-# Candidate endpoints, same list as docs/unraid-api-research.md.
-# "category" groups them for the summary; "confidence" is zeker/verifiëren.
+# Official GraphQL read-queries, taken from docs.unraid.net/API/how-to-use-the-api/.
+# All are queries (never mutations): the integration is strictly read-only.
+GRAPHQL_QUERIES = [
+    {"id": "gql-info", "category": "basisinfo", "confidence": "zeker",
+     "description": "OS info (platform, distro, release, uptime) + CPU",
+     "query": "query { info { os { platform distro release uptime } "
+              "cpu { manufacturer brand cores threads } } }"},
+    {"id": "gql-array", "category": "array", "confidence": "zeker",
+     "description": "Array state, capacity, per-disk status + temp",
+     "query": "query { array { state capacity { disks { free used total } } "
+              "disks { name size status temp } } }"},
+    {"id": "gql-docker", "category": "docker", "confidence": "zeker",
+     "description": "Docker containers: id, names, state, status, autoStart",
+     "query": "query { dockerContainers { id names state status autoStart } }"},
+    {"id": "gql-memory", "category": "basisinfo", "confidence": "verifiëren",
+     "description": "Memory use (field name guessed - check in the sandbox)",
+     "query": "query { info { memory { total used free } } }"},
+    {"id": "gql-vms", "category": "vms", "confidence": "verifiëren",
+     "description": "VM list (query name guessed - check in the sandbox)",
+     "query": "query { vms { id name state } }"},
+]
+
+# Classic / unofficial endpoints (community knowledge, unverified).
 ENDPOINTS = [
-    # Official Unraid API (docs.unraid.net, Unraid 6.12+/7.x).
-    {"id": "api-index", "method": "GET", "path": "/api/",
-     "description": "API index / version info", "category": "basisinfo",
-     "confidence": "zeker"},
-    {"id": "api-openapi", "method": "GET", "path": "/api/openapi.json",
-     "description": "OpenAPI spec - lists every official endpoint",
-     "category": "basisinfo", "confidence": "zeker"},
-    {"id": "api-system-devices", "method": "GET", "path": "/api/system/devices",
-     "description": "Device/disk info", "category": "disks",
-     "confidence": "verifiëren"},
-    {"id": "api-system-disks", "method": "GET", "path": "/api/system/disks",
-     "description": "Per-disk status and temperature", "category": "disks",
-     "confidence": "verifiëren"},
-    {"id": "api-devices", "method": "GET", "path": "/api/devices",
-     "description": "Alternative device info path", "category": "disks",
-     "confidence": "verifiëren"},
-    {"id": "api-vms", "method": "GET", "path": "/api/virtualizations/",
-     "description": "VM list", "category": "vms", "confidence": "verifiëren"},
-    {"id": "api-docker-containers", "method": "GET",
-     "path": "/api/virtualizations/docker/containers",
-     "description": "Docker container list (official API)", "category": "docker",
-     "confidence": "verifiëren"},
-    {"id": "api-docker-stats", "method": "GET",
-     "path": "/api/virtualizations/docker/containers/stats",
-     "description": "Per-container CPU/RAM", "category": "docker",
-     "confidence": "verifiëren"},
-    {"id": "api-movements", "method": "GET", "path": "/api/movements",
-     "description": "Mover activity (array in movement)", "category": "array",
-     "confidence": "verifiëren"},
-    {"id": "api-notifications", "method": "GET", "path": "/api/notification",
-     "description": "Notifications", "category": "notifications",
-     "confidence": "verifiëren"},
-    # Classic / unofficial endpoints used by the community.
     {"id": "dashboard", "method": "GET", "path": "/webGui/include/Dashboard.php",
      "description": "Dashboard JSON: array status, CPU, disk temps",
-     "category": "array", "confidence": "zeker"},
+     "category": "array", "confidence": "verifiëren"},
     {"id": "disks", "method": "GET", "path": "/webGui/include/Disks.php",
      "description": "Per-disk temp/mount/filesystem", "category": "disks",
-     "confidence": "zeker"},
-    {"id": "flash", "method": "GET", "path": "/webGui/include/Flash.php",
-     "description": "USB flash usage", "category": "basisinfo",
      "confidence": "verifiëren"},
     {"id": "parity", "method": "GET", "path": "/webGui/include/ParityCheck.php",
      "description": "Parity check status", "category": "array",
-     "confidence": "verifiëren"},
-    {"id": "services", "method": "GET", "path": "/webGui/include/Services.php",
-     "description": "Services status", "category": "basisinfo",
      "confidence": "verifiëren"},
     {"id": "notifications-webgui", "method": "GET",
      "path": "/webGui/include/Notifications.php",
@@ -86,7 +69,7 @@ ENDPOINTS = [
     {"id": "docker-containers-php", "method": "GET",
      "path": "/docker_containers.php",
      "description": "Docker containers: name, state, CPU/RAM",
-     "category": "docker", "confidence": "zeker"},
+     "category": "docker", "confidence": "verifiëren"},
     {"id": "vm-list-php", "method": "GET", "path": "/vm_list.php",
      "description": "VM list: name, state, vCPU, memory", "category": "vms",
      "confidence": "verifiëren"},
@@ -96,14 +79,7 @@ ENDPOINTS = [
     {"id": "update", "method": "GET", "path": "/update",
      "description": "Update page (Unraid version)", "category": "basisinfo",
      "confidence": "verifiëren"},
-    {"id": "version-webgui", "method": "GET",
-     "path": "/webGui/include/Version.php",
-     "description": "Version info", "category": "basisinfo",
-     "confidence": "verifiëren"},
 ]
-
-# Values that look like secrets are redacted from samples.
-_SECRET_KEY_HINTS = ("key", "token", "password", "secret", "session")
 
 
 def build_url(base_url, path, api_key, key_mode):
@@ -147,17 +123,10 @@ def sample_json(data, api_key):
     return text
 
 
-def probe_endpoint(base_url, endpoint, api_key, key_mode, timeout):
-    """Call one endpoint and return a result dict. Never raises."""
-    url = build_url(base_url, endpoint["path"], api_key, key_mode)
-    headers = {"Accept": "application/json"}
-    if key_mode in ("header", "both") and api_key:
-        headers["X-API-Key"] = api_key
-    request = urllib.request.Request(url, headers=headers, method=endpoint["method"])
-
-    result = {
+def _new_result(endpoint):
+    return {
         "id": endpoint["id"],
-        "path": endpoint["path"],
+        "path": endpoint.get("path", "/graphql"),
         "category": endpoint["category"],
         "confidence": endpoint["confidence"],
         "status": None,
@@ -167,6 +136,34 @@ def probe_endpoint(base_url, endpoint, api_key, key_mode, timeout):
         "error": None,
         "ok": False,
     }
+
+
+def _parse_body(result, body, api_key):
+    """Decode a response body into the result dict."""
+    text = body.decode("utf-8", errors="replace")
+    try:
+        data = json.loads(text)
+        result["is_json"] = True
+        result["structure"] = summarize_structure(data)
+        result["sample"] = sample_json(data, api_key)
+    except (ValueError, TypeError):
+        result["structure"] = f"geen JSON, {len(text)} bytes tekst"
+        result["sample"] = text[:SAMPLE_LIMIT] + ("..." if len(text) > SAMPLE_LIMIT else "")
+
+
+def probe_graphql(base_url, gql, api_key, timeout):
+    """Run one official GraphQL read-query. Never raises."""
+    url = base_url.rstrip("/") + "/graphql"
+    payload = json.dumps({"query": gql["query"]}).encode("utf-8")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    if api_key:
+        headers["x-api-key"] = api_key
+    request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+
+    result = _new_result(gql)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(200_000)
@@ -189,15 +186,52 @@ def probe_endpoint(base_url, endpoint, api_key, key_mode, timeout):
         result["error"] = f"netwerkfout: {exc}"
         return result
 
-    text = body.decode("utf-8", errors="replace")
+    _parse_body(result, body, api_key)
+    # GraphQL can return HTTP 200 with an "errors" list; that is not success.
+    if result["ok"] and result["is_json"]:
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and data.get("errors"):
+                messages = "; ".join(str(e.get("message", "?")) for e in data["errors"][:3])
+                result["ok"] = False
+                result["error"] = f"GraphQL-fout: {messages}"
+        except (ValueError, TypeError):
+            pass
+    return result
+
+
+def probe_endpoint(base_url, endpoint, api_key, key_mode, timeout):
+    """Call one classic GET endpoint and return a result dict. Never raises."""
+    url = build_url(base_url, endpoint["path"], api_key, key_mode)
+    headers = {"Accept": "application/json"}
+    if key_mode in ("header", "both") and api_key:
+        headers["X-API-Key"] = api_key
+    request = urllib.request.Request(url, headers=headers, method=endpoint["method"])
+
+    result = _new_result(endpoint)
     try:
-        data = json.loads(text)
-        result["is_json"] = True
-        result["structure"] = summarize_structure(data)
-        result["sample"] = sample_json(data, api_key)
-    except (ValueError, TypeError):
-        result["structure"] = f"geen JSON, {len(text)} bytes tekst"
-        result["sample"] = text[:SAMPLE_LIMIT] + ("..." if len(text) > SAMPLE_LIMIT else "")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(200_000)
+            result["status"] = response.status
+            result["ok"] = 200 <= response.status < 300
+    except urllib.error.HTTPError as exc:
+        result["status"] = exc.code
+        body = exc.read(200_000) if exc.fp else b""
+        if exc.code in (401, 403):
+            result["error"] = "key geweigerd (401/403): key ontbreekt, klopt niet of lacks rights"
+        else:
+            result["error"] = f"HTTP-fout {exc.code}"
+    except urllib.error.URLError as exc:
+        result["error"] = f"verbindingsprobleem: {exc.reason}"
+        return result
+    except TimeoutError:
+        result["error"] = "timeout"
+        return result
+    except OSError as exc:
+        result["error"] = f"netwerkfout: {exc}"
+        return result
+
+    _parse_body(result, body, api_key)
     return result
 
 
@@ -232,22 +266,32 @@ def format_mark(result):
 
 def print_report(base_url, key_mode, results, summary):
     """Print the full human-readable probe report."""
-    print(f"Unraid probe: {base_url} (key-modus: {key_mode})")
+    print(f"Unraid probe: {base_url} (key-modus GET: {key_mode}; GraphQL altijd header)")
     print("=" * 78)
+    print("Officiële GraphQL API (/graphql):")
     for result in results:
-        print(format_mark(result))
-        if result["ok"] and result["structure"]:
-            print(f"      structuur: {result['structure']}")
+        if result["id"].startswith("gql-"):
+            print(format_mark(result))
+            if result["ok"] and result["structure"]:
+                print(f"      structuur: {result['structure']}")
+    print("-" * 78)
+    print("Klassieke endpoints (fallback, niet geverifieerd):")
+    for result in results:
+        if not result["id"].startswith("gql-"):
+            print(format_mark(result))
+            if result["ok"] and result["structure"]:
+                print(f"      structuur: {result['structure']}")
     print("=" * 78)
     print("Samenvatting per categorie:")
     for entry in summary:
         print(f"  {entry['category']:<14} {entry['working']}/{entry['total']} werkt"
               + (f"  ({', '.join(entry['working_ids'])})" if entry["working_ids"] else ""))
     working = sum(1 for r in results if r["ok"])
-    print(f"\nTotaal: {working}/{len(results)} endpoints bereikbaar.")
+    print(f"\nTotaal: {working}/{len(results)} endpoints werken.")
     if working == 0:
         print("Geen enkel endpoint werkte: controleer URL, of de server online is,")
-        print("of de API key (401/403) en probeer --key-mode both.")
+        print("of de API key (401/403). Op Unraid < 7.2 is de Unraid Connect-")
+        print("plugin nodig voor /graphql; probeer ook --key-mode both voor GET.")
 
 
 def main(argv=None):
@@ -257,7 +301,8 @@ def main(argv=None):
     parser.add_argument("--api-key", default=os.environ.get("UNRAID_API_KEY", ""),
                         help="Unraid API key (default: $UNRAID_API_KEY)")
     parser.add_argument("--key-mode", choices=("header", "query", "both"), default="both",
-                        help="Hoe de key meegaat: header (X-API-Key), query (?api_key=) of beide")
+                        help="Hoe de key bij de klassieke GET-endpoints meegaat: "
+                             "header (X-API-Key), query (?api_key=) of beide")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"Timeout per request in seconden (default: {DEFAULT_TIMEOUT})")
     parser.add_argument("--json", action="store_true", dest="as_json",
@@ -269,9 +314,13 @@ def main(argv=None):
               file=sys.stderr)
 
     results = [
+        probe_graphql(args.url, gql, args.api_key, args.timeout)
+        for gql in GRAPHQL_QUERIES
+    ]
+    results.extend(
         probe_endpoint(args.url, endpoint, args.api_key, args.key_mode, args.timeout)
         for endpoint in ENDPOINTS
-    ]
+    )
     summary = summarize(results)
 
     if args.as_json:

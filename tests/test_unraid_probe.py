@@ -1,6 +1,6 @@
-"""Tests for scripts/unraid_probe.py: endpoint list, URL building, redaction
-and the summary logic. All HTTP is mocked (urllib.request.urlopen), so the
-suite runs without network access."""
+"""Tests for scripts/unraid_probe.py: endpoint list, GraphQL probes, URL
+building, redaction and the summary logic. All HTTP is mocked
+(urllib.request.urlopen), so the suite runs without network access."""
 
 import io
 import json
@@ -34,7 +34,7 @@ class FakeResponse:
 
 
 class EndpointListTest(unittest.TestCase):
-    def test_every_endpoint_is_get_and_has_required_fields(self):
+    def test_every_classic_endpoint_is_get_and_has_required_fields(self):
         self.assertTrue(unraid_probe.ENDPOINTS)
         for endpoint in unraid_probe.ENDPOINTS:
             self.assertEqual(endpoint["method"], "GET", endpoint["id"])
@@ -43,21 +43,35 @@ class EndpointListTest(unittest.TestCase):
                 self.assertIn(field, endpoint, endpoint["id"])
             self.assertIn(endpoint["confidence"], ("zeker", "verifiëren"))
 
-    def test_endpoint_ids_are_unique(self):
-        ids = [endpoint["id"] for endpoint in unraid_probe.ENDPOINTS]
+    def test_every_graphql_query_is_a_query_not_a_mutation(self):
+        self.assertTrue(unraid_probe.GRAPHQL_QUERIES)
+        for gql in unraid_probe.GRAPHQL_QUERIES:
+            self.assertTrue(gql["query"].lstrip().startswith("query"), gql["id"])
+            self.assertNotIn("mutation", gql["query"], gql["id"])
+            for field in ("id", "description", "category", "confidence"):
+                self.assertIn(field, gql, gql["id"])
+
+    def test_official_docs_queries_are_covered(self):
+        queries = " ".join(gql["query"] for gql in unraid_probe.GRAPHQL_QUERIES)
+        for expected in ("info", "array", "dockerContainers"):
+            self.assertIn(expected, queries)
+
+    def test_ids_are_unique_across_both_lists(self):
+        ids = [e["id"] for e in unraid_probe.ENDPOINTS]
+        ids += [g["id"] for g in unraid_probe.GRAPHQL_QUERIES]
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_whitelist_categories_cover_the_dashboard_needs(self):
-        categories = {endpoint["category"] for endpoint in unraid_probe.ENDPOINTS}
+        categories = {e["category"] for e in unraid_probe.ENDPOINTS}
+        categories |= {g["category"] for g in unraid_probe.GRAPHQL_QUERIES}
         for needed in ("array", "disks", "docker", "vms", "basisinfo"):
             self.assertIn(needed, categories)
 
-    def test_official_and_classic_endpoints_both_present(self):
+    def test_classic_fallback_endpoints_present(self):
         paths = [endpoint["path"] for endpoint in unraid_probe.ENDPOINTS]
-        self.assertIn("/api/", paths)
-        self.assertIn("/api/openapi.json", paths)
         self.assertIn("/webGui/include/Dashboard.php", paths)
         self.assertIn("/docker_containers.php", paths)
+        self.assertIn("/vm_list.php", paths)
 
 
 class BuildUrlTest(unittest.TestCase):
@@ -82,9 +96,80 @@ class BuildUrlTest(unittest.TestCase):
         self.assertEqual(url, "http://host/api/")
 
 
+class ProbeGraphqlTest(unittest.TestCase):
+    def setUp(self):
+        self.gql = unraid_probe.GRAPHQL_QUERIES[0]  # gql-info
+
+    def _probe(self, side_effect, api_key="testkey"):
+        with mock.patch.object(unraid_probe.urllib.request, "urlopen",
+                               side_effect=side_effect) as urlopen:
+            result = unraid_probe.probe_graphql(
+                "http://192.168.0.215", self.gql, api_key, 2.0)
+        return result, urlopen
+
+    def test_posts_to_graphql_with_x_api_key_header(self):
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["method"] = request.get_method()
+            captured["headers"] = dict(request.headers)
+            captured["body"] = request.data
+            return FakeResponse(json.dumps({"data": {"info": {"cpu": {}}}}))
+
+        result, _ = self._probe(fake_urlopen)
+        self.assertEqual(captured["url"], "http://192.168.0.215/graphql")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["headers"].get("X-api-key"), "testkey")
+        self.assertEqual(json.loads(captured["body"])["query"], self.gql["query"])
+        self.assertTrue(result["ok"])
+
+    def test_graphql_errors_in_200_body_mark_result_not_ok(self):
+        body = json.dumps({"errors": [{"message": "Field 'info' not found"}]})
+        result, _ = self._probe(lambda req, timeout: FakeResponse(body))
+        self.assertFalse(result["ok"])
+        self.assertIn("GraphQL-fout", result["error"])
+        self.assertIn("Field 'info' not found", result["error"])
+
+    def test_graphql_data_success_is_ok(self):
+        body = json.dumps({"data": {"info": {"cpu": {"cores": 8}}}})
+        result, _ = self._probe(lambda req, timeout: FakeResponse(body))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["is_json"])
+        self.assertIn("data", result["structure"])
+
+    def test_api_key_is_redacted_from_sample(self):
+        body = json.dumps({"data": {"token": "testkey"}})
+        result, _ = self._probe(lambda req, timeout: FakeResponse(body))
+        self.assertNotIn("testkey", result["sample"])
+
+    def test_http_401_is_reported_as_key_rejected(self):
+        error = urllib.error.HTTPError(
+            "http://192.168.0.215/graphql", 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+        result, _ = self._probe(lambda req, timeout: (_ for _ in ()).throw(error))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], 401)
+        self.assertIn("401", result["error"])
+
+    def test_connection_refused_is_reported(self):
+        error = urllib.error.URLError("offline")
+        result, _ = self._probe(lambda req, timeout: (_ for _ in ()).throw(error))
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["status"])
+        self.assertIn("verbindingsprobleem", result["error"])
+
+    def test_timeout_is_reported(self):
+        def raise_timeout(req, timeout):
+            raise TimeoutError()
+
+        result, _ = self._probe(raise_timeout)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "timeout")
+
+
 class ProbeEndpointTest(unittest.TestCase):
     def setUp(self):
-        self.endpoint = unraid_probe.ENDPOINTS[0]  # /api/
+        self.endpoint = unraid_probe.ENDPOINTS[0]  # Dashboard.php
 
     def _probe(self, side_effect, key_mode="header", api_key="testkey"):
         with mock.patch.object(unraid_probe.urllib.request, "urlopen",
@@ -94,7 +179,7 @@ class ProbeEndpointTest(unittest.TestCase):
         return result, urlopen
 
     def test_json_success_reports_structure_and_ok(self):
-        body = json.dumps({"version": "7.0", "name": "unraid"})
+        body = json.dumps({"version": "7.2", "name": "unraid"})
         result, _ = self._probe(lambda req, timeout: FakeResponse(body))
         self.assertTrue(result["ok"])
         self.assertEqual(result["status"], 200)
@@ -140,7 +225,8 @@ class ProbeEndpointTest(unittest.TestCase):
 
     def test_http_401_is_reported_as_key_rejected(self):
         error = urllib.error.HTTPError(
-            "http://192.168.0.215/api/", 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+            "http://192.168.0.215/webGui/include/Dashboard.php", 401,
+            "Unauthorized", {}, io.BytesIO(b"{}"))
         result, _ = self._probe(lambda req, timeout: (_ for _ in ()).throw(error))
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], 401)
@@ -196,7 +282,7 @@ class SummarizeTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_main_json_output_is_machine_readable(self):
-        body = json.dumps({"version": "7.0"})
+        body = json.dumps({"data": {"info": {}}})
         with mock.patch.object(unraid_probe.urllib.request, "urlopen",
                                return_value=FakeResponse(body)):
             with mock.patch.object(sys, "stdout", new_callable=io.StringIO) as out:
@@ -204,8 +290,9 @@ class MainTest(unittest.TestCase):
                     "--url", "http://192.168.0.215", "--api-key", "k", "--json"])
         payload = json.loads(out.getvalue())
         self.assertEqual(code, 0)
-        self.assertEqual(payload["total"], len(unraid_probe.ENDPOINTS))
-        self.assertEqual(payload["working"], len(unraid_probe.ENDPOINTS))
+        expected_total = len(unraid_probe.ENDPOINTS) + len(unraid_probe.GRAPHQL_QUERIES)
+        self.assertEqual(payload["total"], expected_total)
+        self.assertEqual(payload["working"], expected_total)
         self.assertTrue(all(entry["ok"] for entry in payload["results"]))
 
     def test_main_human_output_mentions_summary(self):
@@ -216,7 +303,9 @@ class MainTest(unittest.TestCase):
                 unraid_probe.main(["--url", "http://192.168.0.215", "--api-key", "k"])
         text = out.getvalue()
         self.assertIn("Samenvatting", text)
-        self.assertIn(f"0/{len(unraid_probe.ENDPOINTS)}", text)
+        self.assertIn("Officiële GraphQL API", text)
+        expected_total = len(unraid_probe.ENDPOINTS) + len(unraid_probe.GRAPHQL_QUERIES)
+        self.assertIn(f"0/{expected_total}", text)
 
 
 if __name__ == "__main__":
