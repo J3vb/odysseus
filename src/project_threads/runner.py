@@ -804,7 +804,7 @@ class Runner:
                 clean_question(arguments.get("question"), arguments.get("options"))
                 result = "The user sees the question. The next message is the answer."
             elif name in self.settings.names:
-                result, changed = await asyncio.to_thread(self.settings.call, project, chat, call, arguments)
+                result, changed = self.settings.call(project, chat, call, arguments)
                 about.update(changed)
             elif chat["kind"] == "main" and name == MESSAGE_TOOL:
                 result, sent = self.messages.call(project, chat, call, arguments)

@@ -1,11 +1,12 @@
 """Projects: settings and scheduled tasks that a chat changes itself when the user asks for it."""
 import asyncio
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.project_threads import models
+from src.project_threads import commands, models
 from src.project_threads.git_ops import GitError
 from tests.test_project_threads import call, git, repo, settle, setup  # noqa: F401
 
@@ -21,6 +22,7 @@ def app(setup, monkeypatch):  # noqa: F811
     runner, project, fake = setup
     monkeypatch.setattr(models, "list_models", lambda owner: [
         {"endpoint_id": "e1", "endpoint": "Laptop", "model": name, "thinks": True} for name in ("Qwen4-35B", "Qwen4-4B")])
+    monkeypatch.setattr(runner.connections.servers, "list", lambda: [])
     runner.schedules._now = lambda: WEDNESDAY
     runner.store.update_project(project["id"], zone="Europe/Brussels")
     return runner, project, fake
@@ -144,10 +146,42 @@ async def test_what_is_already_so_is_no_change(app):
 
 
 @pytest.mark.asyncio
-async def test_commands_and_keys_are_not_for_a_chat(app):
+@pytest.mark.parametrize("answer", ["yes", "no"])
+async def test_only_a_yes_on_the_page_lets_commands_do_more(app, answer):
     runner, project, fake = app
     main = main_of(runner, project)
-    fake.script["main"] = [[call("change_setting", setting="commands", value="on")], said("I cannot.")]
+    runner.store.update_project(project["id"], commands_ask=commands.MODE_NUMBERS[commands.APPROVE])
+    fake.script["main"] = [[call("change_setting", setting="command approval", value="full")]]
+    await ask(runner, main)
+    question = runner.settings.question(main_of(runner, project))
+    assert "home network" in question["text"] and question["no"] == 'Keep "Approve for me"'
+    assert commands.mode_of(runner.store.get_project(project["id"])) == commands.APPROVE
+    fake.script["main"] = [said("Fine.")]
+    runner.settings.answer(project, main["id"], question["id"], answer)
+    await settle(runner)
+    assert commands.mode_of(runner.store.get_project(project["id"])) == (commands.FULL if answer == "yes" else commands.APPROVE)
+
+
+@pytest.mark.asyncio
+async def test_a_stricter_rule_for_commands_counts_at_once(app):
+    runner, project, fake = app
+    main = main_of(runner, project)
+    runner.store.update_project(project["id"], commands_ask=commands.MODE_NUMBERS[commands.FULL])
+    fake.script["main"] = [[call("change_setting", setting="command approval", value="ask")],
+                           [call("change_setting", setting="commands", value="off")], said("Done.")]
+    await ask(runner, main)
+    now = runner.store.get_project(project["id"])
+    assert (commands.mode_of(now), now["commands_on"]) == (commands.ASK, 0)
+    fake.script["main"] = [[call("change_setting", setting="commands", value="on")]]
+    await ask(runner, main)
+    assert runner.settings.question(main_of(runner, project))["title"] == "Let threads run commands?"
+
+
+@pytest.mark.asyncio
+async def test_the_home_network_and_keys_are_not_for_a_chat(app):
+    runner, project, fake = app
+    main = main_of(runner, project)
+    fake.script["main"] = [[call("change_setting", setting="home network", value="on")], said("I cannot.")]
     await ask(runner, main)
     assert "for the user" in tools_of(runner, main)[0]["content"]
 
@@ -207,3 +241,25 @@ async def test_change_and_remove_a_scheduled_task(app):
     assert not missing["meta"]["ok"] and runner.store.list_schedules(project["id"]) == []
     runner.settings.undo(project, main, removed["id"])
     assert runner.store.list_schedules(project["id"])[0]["at"] == "10:30"
+
+
+@pytest.mark.asyncio
+async def test_a_yes_to_full_access_answers_the_open_question_of_a_thread(app, monkeypatch):
+    runner, project, fake = app
+    main = main_of(runner, project)
+    fake.script["thread"] = [said("Ready.")]
+    chat = runner.start_thread(project, "Work", "Do it")
+    await settle(runner)
+    resumed = []
+    monkeypatch.setattr(runner, "resume", lambda item: (asyncio.get_running_loop(), resumed.append(item["id"])))
+    runner.store.update_chat(chat["id"], status="waiting", asked=json.dumps({
+        "id": "q", "name": "run_command", "call_id": "c", "command": "npm test", "internet": False, "since": 1}))
+    runner.store.add_message(main["id"], "user", "Full access please")
+    asked = {"id": "x", "function": {"name": "change_setting"}}
+    values = {"setting": "command approval", "value": "full"}
+    with pytest.raises(commands.WaitForUser):
+        runner.settings.call(project, main, asked, values)
+    saved = json.loads(main_of(runner, project)["asked"])
+    runner.store.update_chat(main["id"], asked=json.dumps({**saved, "answer": "yes"}))
+    runner.settings.call(project, main, asked, values)
+    assert resumed == [chat["id"]]
