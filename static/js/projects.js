@@ -7,6 +7,7 @@
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
+import { bindMenuDismiss } from './escMenuStack.js';
 
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
@@ -67,6 +68,7 @@ const ICONS = {
 };
 
 let _view = null;
+let _dragging = false;
 let _timer = null;
 let _tick = 0;
 let _models = [];
@@ -1270,19 +1272,142 @@ function navRow(project) {
   return h('div', {
     class: `list-item${open ? ' active' : ''}`, role: 'button', tabIndex: 0, title: project.name,
     'aria-current': open ? 'page' : null, 'data-project': project.id,
-    onclick: () => openProjects(project.id),
+    onclick: () => openProjects(project.id), onpointerdown: event => dragRow(event, project.id),
     onkeydown: event => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
       event.preventDefault();
       openProjects(project.id);
     },
   }, h('span', { class: 'grow' }, project.name),
-  count('running', project.working, 'working'), count('done', project.ready, 'waiting for you'));
+  count('running', project.working, 'working'), count('done', project.ready, 'waiting for you'),
+  h('button', {
+    type: 'button', class: 'projects-nav-menu', title: 'Project actions', 'aria-label': `Actions for ${project.name}`, 'aria-haspopup': 'menu',
+    onclick: event => {
+      event.stopPropagation();
+      projectMenu(event.currentTarget, project);
+    },
+  }, icon('down', 12)));
+}
+
+function projectMenu(anchor, project) {
+  document.querySelector('.projects-menu')?._dismiss?.();
+  const place = _projects.findIndex(item => item.id === project.id);
+  const move = step => {
+    const ids = _projects.map(item => item.id);
+    ids.splice(place + step, 0, ...ids.splice(place, 1));
+    saveOrder(ids);
+  };
+  let dismiss = null;
+  const item = (label, action, danger = false) => h('button', {
+    type: 'button', role: 'menuitem', class: `dropdown-item-compact${danger ? ' dropdown-item-danger' : ''}`,
+    onclick: () => {
+      dismiss();
+      action();
+    },
+  }, label);
+  const menu = h('div', { class: 'dropdown session-dropdown-menu projects-menu', role: 'menu' }, item('Rename', () => renameProject(project)),
+    place > 0 && item('Move up', () => move(-1)), place < _projects.length - 1 && item('Move down', () => move(1)),
+    item('Delete', () => deleteProject(project), true));
+  document.body.append(menu);
+  menu.style.display = 'block';
+  const at = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.min(at.left - 8, window.innerWidth - menu.offsetWidth - 8)}px`;
+  menu.style.top = `${at.bottom + 4 + menu.offsetHeight > window.innerHeight ? Math.max(4, at.top - menu.offsetHeight - 4) : at.bottom + 4}px`;
+  dismiss = bindMenuDismiss(menu, () => menu.remove(), event => !menu.contains(event.target));
+  menu.querySelector('button').focus();
+}
+
+async function renameProject(project) {
+  const name = (await uiModule.styledPrompt('', { title: 'Rename project', defaultValue: project.name, confirmText: 'Rename' }))?.trim();
+  if (!name || name === project.name) return;
+  await attempt(async () => {
+    await api(`/projects/${project.id}`, 'PATCH', { name });
+    await loadProjects();
+    await refresh();
+  });
+}
+
+async function deleteProject(project) {
+  const found = await attempt(() => Promise.all([api(`/projects/${project.id}`), api(`/projects/${project.id}/github`)]));
+  if (!found) return;
+  const [{ project: { repo_path: folder }, chats }, { no_code: noCode }] = found;
+  const threads = chats.filter(chat => chat.kind === 'thread');
+  const busy = threads.filter(isBusy).length;
+  const open = threads.filter(chat => chat.pull?.number > 0 && !['merged', 'closed'].includes(chat.pull.state)).length;
+  const lost = threads.filter(chat => (chat.has_changes || isBusy(chat)) && !(chat.pull?.number > 0));
+  const many = (amount, word) => `${amount} ${word}${amount === 1 ? '' : 's'}`;
+  const names = lost.slice(0, 3).map(chat => `"${chat.title}"`).join(', ') + (lost.length > 3 ? ` and ${lost.length - 3} more` : '');
+  const asked = uiModule.styledConfirm([
+    `The project${threads.length ? `, its chats and its ${many(threads.length, 'thread')}` : ' and its chats'} disappear from Odysseus. This cannot be undone.`,
+    busy && `${many(busy, 'thread')} still working. That work stops.`,
+    lost.length && `Not merged yet: ${names}. That work is lost.`,
+    open && `${many(open, 'pull request')} on GitHub ${open === 1 ? 'stays' : 'stay'} open, but Odysseus no longer follows ${open === 1 ? 'it' : 'them'}.`,
+    noCode ? 'There is no code in it yet.' : `Your code folder ${folder} and everything on GitHub stay.`,
+  ].filter(Boolean).join('\n\n'), { title: `Delete ${project.name}?`, confirmText: 'Delete project', danger: true });
+  const text = document.getElementById('styled-confirm-msg');
+  text.style.whiteSpace = 'pre-line';
+  const yes = await asked;
+  text.style.whiteSpace = '';
+  if (!yes || !await attempt(() => api(`/projects/${project.id}`, 'DELETE'))) return;
+  uiModule.showToast(`${project.name} is deleted`);
+  await attempt(loadProjects);
+  if (_project?.id !== project.id) return;
+  const wasOpen = Boolean(_view);
+  closeProjects();
+  [_project, _chats, _files] = [null, [], []];
+  localStorage.removeItem(LAST_PROJECT_KEY);
+  if (wasOpen) await openProjects();
+}
+
+async function saveOrder(ids) {
+  _projects = ids.map(id => _projects.find(project => project.id === id));
+  renderProjectPicker();
+  renderNav();
+  await attempt(() => api('/projects/order', 'PUT', { ids }));
+  await attempt(loadProjects);
+}
+
+// Take a project with the mouse and move it up or down. On a touch screen the menu does this, because there it scrolls.
+function dragRow(event, id) {
+  if (event.button !== 0 || event.pointerType === 'touch' || event.target.closest('button')) return;
+  const row = event.currentTarget;
+  const list = row.parentElement;
+  const start = event.clientY;
+  const rows = () => [...list.querySelectorAll('[data-project]')];
+  const move = now => {
+    if (!_dragging && Math.abs(now.clientY - start) < 5) return;
+    _dragging = true;
+    row.classList.add('dragging');
+    const others = rows().filter(other => other !== row);
+    const next = others.find(other => now.clientY < other.getBoundingClientRect().top + other.offsetHeight / 2);
+    const before = next || others[others.length - 1]?.nextElementSibling || null;
+    if (before !== row && before !== row.nextElementSibling) list.insertBefore(row, before);
+  };
+  const stop = done => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', stop);
+    document.removeEventListener('pointercancel', stop);
+    if (!_dragging) return;
+    // The click that follows would open the project.
+    const noClick = click => {
+      click.stopPropagation();
+      click.preventDefault();
+    };
+    document.addEventListener('click', noClick, { capture: true, once: true });
+    setTimeout(() => document.removeEventListener('click', noClick, true), 0);
+    const shown = rows().map(other => other.dataset.project);
+    _dragging = false;
+    if (done.type === 'pointercancel') renderNav();
+    else saveOrder([...shown, ..._projects.map(project => project.id).filter(other => !shown.includes(other))]);
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', stop);
+  document.addEventListener('pointercancel', stop);
 }
 
 function renderNav() {
   const list = document.getElementById('projects-nav-list');
-  if (!list) return;
+  if (!list || _dragging) return;
   const folded = localStorage.getItem(NAV_FOLDED_KEY) === '1';
   const shown = _projects.filter((project, index) => _navAll || index < NAV_LIMIT || (_view && project.id === _project?.id));
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.project : '';

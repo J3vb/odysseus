@@ -43,6 +43,10 @@ class ProjectUpdate(BaseModel):
     overview: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
 
 
+class ProjectOrder(BaseModel):
+    ids: list[str] = Field(max_length=1000)
+
+
 class RepoLink(BaseModel):
     repo: str = Field(max_length=300)
     branch: str = Field(default="", max_length=200)
@@ -230,13 +234,6 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except GitError:
             return ""
 
-    async def has_no_code(project: dict) -> bool:
-        """A project that began without a code folder, and in which nothing was made yet."""
-        own = os.path.join(service().store.folder, "repos", project["id"])
-        if project["repo_path"] != own or any(chat["base_commit"] for chat in service().store.list_chats(project["id"])):
-            return False
-        return await asyncio.to_thread(service().git.is_empty, own)
-
     def is_link(text: str) -> bool:
         return "github.com/" in text and not os.path.isabs(text.strip())
 
@@ -297,7 +294,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         try:
             return {"repositories": await repos_of(project["repo_path"], project["base_branch"]),
-                    "no_code": await has_no_code(project)}
+                    "no_code": await service().has_no_code(project)}
         except GitError as exc:
             raise HTTPException(400, redact(str(exc))) from exc
 
@@ -306,7 +303,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         try:
             repo = clean_repo(body.repo)
-            if await has_no_code(project):
+            if await service().has_no_code(project):
                 repo, folder, branch = await get_from_github(project["owner"], repo, body.branch)
                 await service().pulls.link({**project, "base_branch": branch}, repo)
                 service().store.move_project(project_id, folder, branch)
@@ -379,6 +376,11 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().pulls.wake()
         return {"projects": [{key: item[key] for key in ("id", "name", "active", "working", "ready")}
                              for item in service().store.list_projects(owner)]}
+
+    @router.put("/projects/order")
+    async def order_projects(request: Request, body: ProjectOrder):
+        service().store.order_projects(user(request), body.ids)
+        return await list_projects(request)
 
     @router.post("/projects")
     async def create_project(request: Request, body: ProjectCreate):
@@ -475,6 +477,14 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                     check_model, project["owner"], *(fields.get(key, project[key]) for key in keys))
         service().store.update_project(project_id, **fields)
         return show_project(service().store.get_project(project_id))
+
+    @router.delete("/projects/{project_id}")
+    async def delete_project(request: Request, project_id: str):
+        try:
+            await service().delete_project(project_for(request, project_id))
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"deleted": project_id}
 
     @router.post("/projects/{project_id}/threads")
     async def create_thread(request: Request, project_id: str, body: ThreadCreate):
