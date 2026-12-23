@@ -111,6 +111,7 @@ _ADDED_COLUMNS = (
     ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -251,7 +252,10 @@ class Store:
         return self.get_project(project_id, owner)
 
     def list_projects(self, owner: str) -> list[dict]:
-        """Projects of one user, last used first, with the number of busy and finished chats."""
+        """Projects of one user, in the order that they chose, with the number of busy and finished chats.
+
+        A project that was never moved has position 0: those come first, the last used one on top.
+        """
         with self._db() as db:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
@@ -259,7 +263,7 @@ class Store:
                 "COALESCE(SUM(c.status = 'waiting' OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
-                "ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
+                "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
         return [dict(row) for row in rows]
 
@@ -277,6 +281,31 @@ class Store:
         """Give a project that has no code yet the folder and branch of a repository."""
         self._update("projects", frozenset({"repo_path", "base_branch"}), project_id,
                      {"repo_path": repo_path, "base_branch": base_branch})
+
+    def order_projects(self, owner: str, ids: list[str]) -> None:
+        known = [project["id"] for project in self.list_projects(owner)]
+        first = [project_id for project_id in dict.fromkeys(ids) if project_id in known]
+        with self._db() as db:
+            db.executemany("UPDATE projects SET position = ? WHERE id = ?", [
+                (place, project_id) for place, project_id in
+                enumerate(first + [item for item in known if item not in first], 1)])
+
+    def delete_project(self, project_id: str) -> None:
+        """Forget a project with everything that belongs to it, also its log."""
+        shown = [item["id"] for item in self.list_shown_files(project_id)]
+        with self._db() as db:
+            db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)", (project_id,))
+            db.execute("DELETE FROM chats WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        with self._log_db() as db:
+            db.execute("DELETE FROM events WHERE project_id = ?", (project_id,))
+        for file_id in shown:
+            try:
+                os.remove(self.shown_path(file_id))
+            except OSError:
+                pass
 
     # Chats
 

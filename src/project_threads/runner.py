@@ -171,9 +171,37 @@ class Runner:
             task.cancel()
             await asyncio.wait({task}, timeout=30)
         chat = self.store.get_chat(chat_id)
-        if chat["status"] == "waiting":
+        if chat and chat["status"] == "waiting":
             self.commands.withdraw(chat, "The user stopped the thread.")
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
+
+    async def has_no_code(self, project: dict) -> bool:
+        """A project that began without a code folder, and in which nothing was made yet."""
+        own = os.path.join(self.store.folder, "repos", project["id"])
+        if project["repo_path"] != own or any(chat["base_commit"] for chat in self.store.list_chats(project["id"])):
+            return False
+        return await asyncio.to_thread(self.git.is_empty, own)
+
+    async def delete_project(self, project: dict) -> None:
+        """Remove a project from Odysseus. The user's code folder and GitHub stay as they are."""
+        def busy() -> list[str]:
+            return [chat["id"] for chat in self.store.list_chats(project["id"]) if chat["id"] in self._tasks]
+
+        for _ in range(3):  # the main chat can start a thread while it is stopped
+            for chat_id in busy():
+                await self.stop(chat_id)
+        async with self.lock(project):
+            empty = await self.has_no_code(project)
+            if busy():
+                raise Busy("A thread of this project does not stop yet. Try again in a moment.")
+            chats = self.store.list_chats(project["id"])
+            self.store.delete_project(project["id"])
+        self._slots.pop(project["id"], None)
+        for chat in chats:
+            await self.remove_clone(chat)
+        folders = [os.path.join(self.store.folder, "threads", project["id"])] + ([project["repo_path"]] if empty else [])
+        for folder in folders:
+            await asyncio.to_thread(remove_folder, folder)
 
     async def shutdown(self) -> None:
         await self.pulls.shutdown()
