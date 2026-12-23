@@ -267,13 +267,15 @@ class Engine:
 
     def _add_runtime(self, place):
         """Add the Microsoft libraries llama.cpp needs when Windows does not have them."""
+        system = Path(os.environ.get("SYSTEMROOT", "C:/Windows")) / "System32"
+        if (system / "msvcp140.dll").exists():
+            return
         for folder in self._runtimes:
             for pattern in RUNTIME:
                 for path in folder.rglob(pattern):
                     if not (place / path.name).exists():
                         shutil.copy2(path, place / path.name)
-        system = Path(os.environ.get("SYSTEMROOT", "C:/Windows")) / "System32"
-        if not any((folder / "msvcp140.dll").exists() for folder in (place, system)):
+        if not (place / "msvcp140.dll").exists():
             raise ModelError(f"First install the Microsoft C++ files for ARM64: {RUNTIME_PAGE}")
 
     def remove(self, build):
@@ -360,7 +362,7 @@ class Server:
         command = [str(program), "--host", "127.0.0.1", "--port", str(PORT)]
         command += ["--models-preset", str(self.presets), "--no-ui"]
         command += ["--models-max", str(MOST_MODELS), "--models-memory-margin", str(margin)]
-        command += ["--jinja", "--load-mode", "dio", "--sleep-idle-seconds", str(IDLE_SECONDS)]
+        command += ["--jinja", "--sleep-idle-seconds", str(IDLE_SECONDS)]
         # The file and not the command line, where every program could read the key.
         key_file = self._folder / "server.key"
         key_file.write_bytes(self._key.encode())
