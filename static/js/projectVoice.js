@@ -424,7 +424,8 @@ export class ProjectVoice {
     if (!this.settings) return;
     const { h, icon, button } = this.ui;
     const { settings } = state;
-    const here = state.voices.includes(this.picked);
+    // After an update the program itself can be missing while the voice is there.
+    const here = state.voices.includes(this.picked) && state.status !== 'absent';
     const installing = state.status === 'installing' || (this.installing && state.waiting);
     const focused = this.settings.contains(document.activeElement) ? document.activeElement.dataset.key : '';
     const voices = state.choices.map(name => {
@@ -464,7 +465,7 @@ export class ProjectVoice {
           !here && button(this.first ? 'Download and start' : 'Download', () => this.install(), { kind: 'is-main', 'data-key': 'main' }),
           here && this.first && button('Start talking', () => this.finish(), { kind: 'is-main', 'data-key': 'main' }),
           button(here && !this.first ? 'Done' : 'Cancel', () => this.closeSettings(), { 'data-key': 'close' }),
-          !here && h('span', { class: 'projects-muted voice-size' }, icon('laptop', 14), state.voices.length ? 'One time, at most 150 MB' : 'One time, about 1.2 GB')));
+          !here && h('span', { class: 'projects-muted voice-size' }, icon('laptop', 14), state.voices.length && state.status !== 'absent' ? 'One time, at most 150 MB' : 'One time, less than 1 GB')));
     if (focused) this.settings.querySelector(`[data-key="${focused}"]`)?.focus();
     clearTimeout(this.watching);
     if (installing) this.watching = setTimeout(() => this.watchInstall(), 1000);

@@ -242,15 +242,24 @@ def test_install_brings_everything_and_a_second_voice_only_itself(voice, web):
     assert all("supertonic" in url for url in web.asked)
 
 
-@pytest.mark.parametrize("name", ["tokens.txt", "cohere-encoder.int8.onnx"])
+@pytest.mark.parametrize("name", ["tokens.txt", "encoder.int8.onnx"])
 def test_a_damaged_file_leaves_no_half_model(voice, web, name):
     web.damaged.add(name)
     voice.handle({"action": "install", "voice": "nathalie"})
     assert "damaged" in voice.state()["error"]
-    assert not (voice.folder / "hearing").exists()
+    assert not (voice.folder / companion.HEARING_FOLDER).exists()
     web.damaged.clear()
     voice.handle({"action": "install", "voice": "nathalie"})
     assert voice.state()["status"] == "stopped"
+
+
+def test_the_hearing_model_of_an_earlier_version_makes_room(voice):
+    old = voice.folder / "hearing"
+    old.mkdir()
+    (old / "cohere-encoder.int8.onnx").write_bytes(b"old")
+    voice.handle({"action": "install", "voice": "nathalie"})
+    assert voice.state()["error"] == ""
+    assert [item.name for item in old.iterdir()] == ["parakeet-v3"]
 
 
 def test_a_package_that_does_not_fit_this_python_is_refused():
@@ -267,7 +276,7 @@ def test_start_stop_and_delete(voice):
     assert voice.state()["status"] == "running"
     voice.handle({"action": "delete"})
     assert voice.state()["status"] == "absent"
-    assert not (voice.folder / "hearing").exists()
+    assert not (voice.folder / companion.HEARING_FOLDER).exists()
 
 
 @pytest.mark.parametrize("request_", [{}, {"action": "format"}, {"action": "install", "voice": "../x"},

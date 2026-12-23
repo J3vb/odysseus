@@ -1,4 +1,4 @@
-"""Odysseus Companion: hear and speak Dutch on this laptop with sherpa-onnx.
+"""Odysseus Companion: hear and speak on this laptop with sherpa-onnx.
 
 A process of its own on the processor, so a crash in the speech libraries does not take
 Odysseus Companion along and the memory is free again when it stops. companion_voice.py
@@ -18,10 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 RATE = 16_000
+# Only for speaking. The hearing model finds out the language itself.
 LANGUAGE = "nl"
 # A short gap ends a piece of speech. Odysseus decides how long a pause ends the turn.
 PIECE_SECONDS = 0.4
-# The hearing model takes at most 30 seconds at once.
+# Long speech is cut, so the text does not come all at the end.
 LONGEST_PIECE_SECONDS = 25
 MOST_AUDIO_BYTES = RATE * 2 * 60
 MOST_TEXT = 1_000
@@ -109,13 +110,14 @@ def load_ears(folder):
     settings.silero_vad.max_speech_duration = LONGEST_PIECE_SECONDS
     settings.sample_rate = RATE
     vad = sherpa_onnx.VoiceActivityDetector(settings, buffer_size_in_seconds=120)
-    hearing = folder / "hearing"
-    recognizer = sherpa_onnx.OfflineRecognizer.from_cohere_transcribe(
-        encoder=str(hearing / "cohere-encoder.int8.onnx"),
-        decoder=str(hearing / "cohere-decoder.int8.onnx"),
+    hearing = folder / "hearing/parakeet-v3"
+    recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=str(hearing / "encoder.int8.onnx"),
+        decoder=str(hearing / "decoder.int8.onnx"),
+        joiner=str(hearing / "joiner.int8.onnx"),
         tokens=str(hearing / "tokens.txt"),
         num_threads=threads(),
-        language=LANGUAGE,
+        model_type="nemo_transducer",
     )
 
     def transcribe(samples):
@@ -124,6 +126,7 @@ def load_ears(folder):
         recognizer.decode_stream(stream)
         return stream.result.text
 
+    transcribe(numpy.zeros(RATE, dtype="float32"))  # The first time is slow.
     return Ears(vad, transcribe, numpy)
 
 

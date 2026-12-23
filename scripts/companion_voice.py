@@ -45,16 +45,18 @@ PORT = 18461
 LOOK_SECONDS = 1
 START_SECONDS = 60
 PYPI = "https://pypi.org/pypi"
+# Version 2 of sherpa-onnx can no longer pronounce Dutch text for the Piper voices.
 PACKAGES = {
-    "sherpa-onnx": "2.0.4",
-    "sherpa-onnx-core": "2.0.4",
+    "sherpa-onnx": "1.13.8",
+    "sherpa-onnx-core": "1.13.8",
     "numpy": "2.5.5",
     "silero-vad": "6.3",
 }
 HEARING = (
-    "csukuangfj/sherpa-onnx-cohere-transcribe-2.0-nano-int8",
-    ("cohere-encoder.int8.onnx", "cohere-decoder.int8.onnx", "tokens.txt"),
+    "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+    ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
 )
+HEARING_FOLDER = "hearing/parakeet-v3"
 # What eSpeak needs to know how Dutch, and an English word in between, is pronounced.
 ESPEAK = tuple(
     f"espeak-ng-data/{name}"
@@ -256,7 +258,7 @@ class Voice:
 
     def is_installed(self):
         packages = read_json(self.folder / "packages.json", {})
-        return packages == PACKAGES and (self.folder / "hearing").is_dir() and bool(self.voices())
+        return packages == PACKAGES and (self.folder / HEARING_FOLDER).is_dir() and bool(self.voices())
 
     def state(self):
         status = self._busy
@@ -306,7 +308,7 @@ class Voice:
             files = [package_file(name, version) for name, version in PACKAGES.items()]
             wanted.append((self.folder / "packages", files))
         for place, (repo, names) in (
-            (self.folder / "hearing", HEARING),
+            (self.folder / HEARING_FOLDER, HEARING),
             (self.folder / "voices" / voice, VOICES[voice]),
         ):
             if not place.is_dir():
@@ -348,6 +350,15 @@ class Voice:
             else:
                 shutil.rmtree(place, ignore_errors=True)
                 coming.replace(place)
+        self._remove_old_hearing()
+
+    def _remove_old_hearing(self):
+        """An earlier version of Odysseus used another model, which is not needed any more."""
+        for old in (self.folder / "hearing").iterdir():
+            if old.name == Path(HEARING_FOLDER).name:
+                continue
+            self.engine.stop()
+            shutil.rmtree(old) if old.is_dir() else old.unlink()
 
     def _unpack(self, coming, files):
         # Windows does not let go of libraries that are in use.
