@@ -854,6 +854,10 @@ from routes.project_thread_routes import setup_project_thread_routes
 project_thread_router = setup_project_thread_routes()
 app.include_router(project_thread_router)
 
+from routes.project_voice_routes import setup_project_voice_routes
+project_voice_router = setup_project_voice_routes(project_thread_router.runner)
+app.include_router(project_voice_router)
+
 from routes.laptop_projects_routes import setup_laptop_projects_routes
 app.include_router(setup_laptop_projects_routes(project_thread_router.laptop_news))
 
@@ -1422,6 +1426,7 @@ async def _startup_event():
 async def _shutdown_event():
     logger.info("Application shutting down...")
     try:
+        await project_voice_router.stop_talking()
         await project_thread_router.stop_running_work()
     except Exception as e:
         logger.warning(f"Project threads shutdown error: {e}")

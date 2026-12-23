@@ -73,6 +73,13 @@ services:
       - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro
       - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
       - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
+      # Voice in Projects; scripts/companion_voice.py hears and speaks on Windows.
+      - ./src/project_voice:/app/src/project_voice:ro
+      - ./routes/project_voice_routes.py:/app/routes/project_voice_routes.py:ro
+      - ./src/interactive_gate.py:/app/src/interactive_gate.py:ro
+      - ./static/js/projectVoice.js:/app/static/js/projectVoice.js:ro
+      - ./static/js/projectVoiceSound.js:/app/static/js/projectVoiceSound.js:ro
+      - ./static/css/project-voice.css:/app/static/css/project-voice.css:ro
 
   thread-commands:
     <<: *thread-commands

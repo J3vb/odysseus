@@ -9,6 +9,7 @@ import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
 import { commandParts } from './projectCommands.js';
 import { bindMenuDismiss } from './escMenuStack.js';
+import { ProjectVoice } from './projectVoice.js';
 
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
@@ -84,6 +85,10 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
   right: '<path d="m9 6 6 6-6 6"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  voice: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
+  play: '<path d="M8 5l11 7-11 7z"/>',
+  laptop: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
   check: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m7 12.5 3.5 3.5L17 9"/>',
@@ -103,6 +108,7 @@ let _project = null;
 let _chats = [];
 let _files = [];
 let _mainPane = null;
+let _voice = null;
 let _threadPane = null;
 let _tab = 'threads';
 let _rows = new Map();
@@ -360,6 +366,7 @@ class PictureTray {
 class ChatPane {
   constructor(chatId, placeholder) {
     this.chatId = chatId;
+    this.between = () => []; // what stands after a message, such as a voice conversation
     this.messages = [];
     this.nodes = new Map();
     this.unfolded = new Set();
@@ -477,7 +484,7 @@ class ChatPane {
       .map(message => [message.meta.chat_id, message.id]));
     const turns = splitTurns(this.messages);
     // Messages do not change, so a node is only made again when the files or threads it shows did.
-    const nodes = this.messages.flatMap(message => {
+    const nodeOf = message => {
       if (message.role === 'tool') return this.toolNodes(message, calls, turns);
       const thread = message.role === 'report' && reports.get(message.meta.chat_id) === message.id
         ? chatById(message.meta.chat_id) : null;
@@ -491,7 +498,8 @@ class ChatPane {
       const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message);
       this.nodes.set(message.id, { key, node });
       return node;
-    }).filter(Boolean);
+    };
+    const nodes = [...this.between(0), ...this.messages.flatMap(message => [nodeOf(message), this.between(message.id)].flat())].filter(Boolean);
     if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
     if (!nodes.length) {
       nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
@@ -782,6 +790,7 @@ function messageNode(message) {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
   return h('div', { class: `projects-message is-${message.role}` },
+    message.meta.spoken && h('div', { class: 'voice-spoken' }, icon('mic', 13), 'Spoken'),
     pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
     message.role === 'user' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
@@ -815,6 +824,8 @@ async function openProject(id) {
   _tab = 'threads';
   _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, 'Ask something or give a task');
   part('chat').replaceChildren(_mainPane.node);
+  _voice?.close();
+  _voice = new ProjectVoice(id, _mainPane, { h, icon, button, attempt });
   renderAll();
   await _mainPane.load(true);
   _mainPane.input.focus();
@@ -1976,6 +1987,8 @@ export function closeProjects() {
   document.removeEventListener('click', onSidebarClick, true);
   document.body.classList.remove('projects-open');
   forgetFiles();
+  _voice?.close();
+  _voice = null;
   _view?.remove();
   _view = null;
   renderNav();
