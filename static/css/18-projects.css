@@ -508,6 +508,7 @@ body.projects-open .chat-container { display: none; }
   color: var(--fg);
 }
 textarea.projects-field-input { resize: vertical; }
+select.projects-field-input { height: 38px; padding-top: 0; padding-bottom: 0; }
 
 .projects-note { max-height: 65vh; padding: 8px 20px; overflow-y: auto; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
 .projects-note-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -554,6 +555,12 @@ textarea.projects-field-input { resize: vertical; }
 .projects-memory-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--projects-line); }
 .projects-memory-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .projects-memory-row small { display: block; margin-top: 2px; font-size: 12px; opacity: 0.72; }
+.projects-code-folders { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.projects-code-folders li { display: flex; align-items: center; gap: 12px; margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--projects-raise); }
+.projects-code-folders li > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.projects-code-folders li > span { flex: none; font-size: 12px; }
+.projects-code-folders small { display: block; margin-top: 2px; font-size: 12px; opacity: 0.72; }
+.projects-code-folders + form input { height: 38px; padding-top: 0; padding-bottom: 0; }
 .projects-memory-add { display: flex; gap: 8px; margin-top: 6px; }
 .projects-memory-add input { flex: 1; min-width: 0; }
 

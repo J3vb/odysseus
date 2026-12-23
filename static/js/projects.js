@@ -219,7 +219,10 @@ const threads = () => _chats.filter(chat => chat.kind === 'thread');
 const isOnGithub = chat => !isOpen(chat) && ['testing', 'landing'].includes(chat.pull?.state);
 const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
 const isDone = chat => !isReady(chat) && !isOnGithub(chat) && (chat.status === 'done' || chat.status === 'idle');
-const needsPull = chat => Boolean(_project.github_repo) && !chat.pull && chat.has_changes && !isOpen(chat);
+// The code folder that a thread works in. The first one belongs to the project itself.
+const codeOf = chat => _project.folders.find(code => code.id === chat?.folder) || _project.folders[0];
+const openFolders = () => _project.folders.filter(code => !code.removed);
+const needsPull = chat => Boolean(codeOf(chat).github_repo) && !chat.pull && chat.has_changes && !isOpen(chat);
 
 function stored(key, fallback) {
   try {
@@ -790,7 +793,8 @@ function suggestedNode(pane, message) {
     suggested.map((item, index) => {
       const chat = chatById(item.chat_id);
       if (chat) return h('div', {}, startedRow(chat));
-      return h('div', {}, h('span', {}, h('strong', {}, item.title), h('small', {}, item.chat_id ? 'This thread is deleted' : item.why)),
+      return h('div', {}, h('span', {}, h('strong', {}, item.title), h('small', {}, item.chat_id ? 'This thread is deleted' : [item.why,
+        _project.folders.length > 1 && `In ${codeOf(item).name}.`].filter(Boolean).join(' '))),
         !item.chat_id && !isArchived() && h('button', {
           type: 'button', class: 'projects-icon-btn projects-suggested-start', title: 'Start this thread',
           'aria-label': `Start ${item.title}`, onclick: () => start(index),
@@ -1060,18 +1064,21 @@ function renderModelLine() {
 
 function renderNote() {
   const note = part('note');
-  const { github_note: text, github_problem: problem } = _project || {};
-  const inThread = _tab === 'thread' && chatById(_threadPane?.chatId)?.pull?.problem === problem;
-  const state = JSON.stringify([_project?.id, text, problem, inThread, isArchived()]);
+  const folders = _project ? openFolders() : [];
+  const code = folders.find(item => item.github_note);
+  const { github_note: text, github_problem: problem } = code || {};
+  const shown = _tab === 'thread' && chatById(_threadPane?.chatId);
+  const inThread = shown && shown.pull?.problem === problem && codeOf(shown) === code;
+  const state = JSON.stringify([_project?.id, code?.id, folders.length, text, problem, inThread, isArchived()]);
   if (note.dataset.state === state) return;
   note.dataset.state = state;
   note.hidden = !text || isArchived();
   note.replaceChildren(...[
-    text && h('div', { class: 'projects-note-line is-error' }, h('span', {}, `GitHub: ${text}`),
+    text && h('div', { class: 'projects-note-line is-error' }, h('span', {}, `GitHub${folders.length > 1 ? `, ${code.name}` : ''}: ${text}`),
       problem === 'login' && !inThread && signInButton(),
       problem === 'folder' && !inThread && button('Solve this', event => {
         event.currentTarget.remove();
-        note.append(ownWorkPanel());
+        note.append(ownWorkPanel(code));
       })),
   ].filter(Boolean));
 }
@@ -1079,8 +1086,8 @@ function renderNote() {
 const signInButton = () => button('Sign in again', () => settingsModule.open('integrations'), { kind: 'is-main' });
 
 // The code folder has work that GitHub does not have. The user chooses what happens with it.
-function ownWorkPanel() {
-  const project = _project;
+function ownWorkPanel(code) {
+  const path = `/projects/${_project.id}/own-work?folder=${code.id}`;
   const panel = h('section', { class: 'projects-own', 'aria-label': 'Your code folder and GitHub are out of step' },
     h('div', { class: 'projects-muted' }, 'Looking at your code folder'));
   const choice = (title, text, label, send, kind) => h('div', { class: 'projects-own-choice' },
@@ -1088,13 +1095,13 @@ function ownWorkPanel() {
     button(label, () => solve(send), { kind }));
   const solve = async send => {
     for (const node of panel.querySelectorAll('button')) node.disabled = true;
-    const done = await attempt(() => api(`/projects/${project.id}/own-work`, 'POST', { send }));
+    const done = await attempt(() => api(path, 'POST', { send }));
     for (const node of panel.querySelectorAll('button')) node.disabled = false;
     if (done) uiModule.showToast(done.branch ? `Kept in the branch ${done.branch}` : 'Your code folder is up to date');
     await attempt(refresh);
   };
   const show = ({ commits, files, changed }) => {
-    const waiting = _chats.some(chat => chat.pull?.problem === 'folder');
+    const waiting = _chats.some(chat => chat.pull?.problem === 'folder' && codeOf(chat).id === code.id);
     const total = commits.length + (changed.length ? 1 : 0);
     if (!total) {
       panel.replaceChildren(h('div', { class: 'projects-own-choice' }, h('div', {}, 'Your code folder has nothing of its own any more.'),
@@ -1115,10 +1122,10 @@ function ownWorkPanel() {
       h('div', {}, h('div', { class: 'projects-muted' }, `Only in your folder: ${total} ${total === 1 ? 'change' : 'changes'}, ${files} ${files === 1 ? 'file' : 'files'}`), list),
       choice('Set it aside', `Nothing is lost. It stays on this computer in a branch of its own. Your folder gets the newest code from GitHub${waiting ? ', and the waiting thread is sent' : ''}.`,
         waiting ? 'Set aside and send' : 'Set aside', false, 'is-main'),
-      choice('Send it to GitHub too', `Also opens a pull request with this work.${_project.github_public ? ' The repository is public, so everyone can see it.' : ''}`,
+      choice('Send it to GitHub too', `Also opens a pull request with this work.${code.github_public ? ' The repository is public, so everyone can see it.' : ''}`,
         'Open a pull request', true, ''));
   };
-  api(`/projects/${project.id}/own-work`).then(show, error => panel.replaceChildren(h('div', { class: 'is-error', role: 'alert' }, error.message)));
+  api(path).then(show, error => panel.replaceChildren(h('div', { class: 'is-error', role: 'alert' }, error.message)));
   return panel;
 }
 
@@ -1209,7 +1216,8 @@ function threadRow(id) {
             || (isAsking(chat) ? `Asks: ${chat.question?.question || chat.summary}` : chat.summary) || chat.error || STATUS_LABELS[chat.status];
       now.replaceChildren(...[text].flat());
       now.classList.toggle('is-error', chat.status === 'error');
-      model.textContent = `Local, ${chat.model || _project.thread_model || 'no model'}`;
+      model.textContent = `${_project.folders.length > 1 ? `${codeOf(chat).name}, local` : 'Local'}, ${
+        chat.model || _project.thread_model || 'no model'}`;
       const count = [chat.pull?.number && `#${chat.pull.number}`, changeText(chat)].filter(Boolean).join(', ');
       if (changes.dataset.count !== count) {
         changes.dataset.count = count;
@@ -1266,7 +1274,7 @@ async function deleteThread(chat) {
     isBusy(chat) && 'It is still working. That work stops.',
     chat.has_changes && !sent && `Its work (${changeText(chat)}) is not merged. That work is lost.`,
     sent && !['merged', 'closed'].includes(chat.pull.state) && `Pull request #${chat.pull.number} on GitHub stays open, but Odysseus no longer follows it.`,
-    chat.status === 'merged' && `What was merged stays in ${_project.base_branch}.`,
+    chat.status === 'merged' && `What was merged stays in ${codeOf(chat).base_branch}.`,
   ], { title: `Delete ${chat.title}?`, confirmText: 'Delete thread', danger: true });
   if (!yes || !await attempt(() => api(`/chats/${chat.id}`, 'DELETE'))) return;
   delete _drafts[chat.id];
@@ -1368,11 +1376,12 @@ function renderThreadHead() {
     h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
       h('span', {}, isResolved(chat) ? `resolved, ${stateText(chat)}` : stateText(chat)),
       chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
-      chat.pull?.number > 0 && h('span', {}, `into ${_project.base_branch}`),
+      chat.pull?.number > 0 && h('span', {}, `into ${codeOf(chat).base_branch}`),
+      _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`),
       chat.has_changes && h('span', {}, changeText(chat)), select,
       canThink(chat.endpoint_id || _project.thread_endpoint_id, chat.model || _project.thread_model) && thinkingButton(chat)),
     pullPanel(chat),
-    problem === 'folder' && !isArchived() && ownWorkPanel(),
+    problem === 'folder' && !isArchived() && ownWorkPanel(codeOf(chat)),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
       problem === 'login' && signInButton(),
       retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge || problem === 'login' ? '' : 'is-main' }),
@@ -1449,13 +1458,14 @@ async function mergeThread(id) {
   const commit = _threadPane.shownCommit;
   if (!commit) return;
   const chat = chatById(id);
+  const branch = codeOf(chat).base_branch;
   const yes = await uiModule.styledConfirm(
-    `Merge "${chat.title}" (${changeText(chat)}) into ${_project.base_branch}${chat.pull ? ' on GitHub' : ''}?`, { title: 'Merge thread', confirmText: 'Merge' });
+    `Merge "${chat.title}" (${changeText(chat)}) into ${branch}${_project.folders.length > 1 ? ` of ${codeOf(chat).name}` : ''}${chat.pull ? ' on GitHub' : ''}?`, { title: 'Merge thread', confirmText: 'Merge' });
   if (!yes) return;
   try {
     const done = await api(`/chats/${id}/merge`, 'POST', { head_commit: commit });
-    uiModule.showToast(done.commit ? `Merged into ${_project.base_branch}`
-      : `The tests run once more with the newest ${_project.base_branch}. Then it merges by itself.`);
+    uiModule.showToast(done.commit ? `Merged into ${branch}`
+      : `The tests run once more with the newest ${branch}. Then it merges by itself.`);
     if (_threadPane?.chatId === id) _threadPane.view = 'chat';
   } finally {
     await refresh();
@@ -1689,10 +1699,11 @@ function repoWithBranch(value, isRepo, attrs, hint = '') {
   return { repo, cloning, chosen: () => (isRepo(repo.value.trim()) ? branch.value : '') };
 }
 
+const isLink = text => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(text);
+
 function renderNewProject(body) {
   const name = textInput('', { required: true, maxLength: 80 });
   const goal = textArea('', 3, { maxLength: 4000 });
-  const isLink = text => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(text);
   const { repo, cloning, chosen } = repoWithBranch('', isLink, { placeholder: 'Empty: Odysseus makes a new folder' });
   const model = modelSelect('', '', 'Choose later');
   if (_models.length === 1) model.selectedIndex = 1;
@@ -1712,17 +1723,17 @@ function renderNewThread(body) {
   const tray = new PictureTray();
   tray.listen(task);
   const model = modelSelect('', '', `${_project.thread_model || 'none chosen'}, from the project`);
-  form(body, 'New thread', [field('Title', title), field('Task', task), tray.node, field('Model', model)], 'Start thread', async () => {
+  const folders = openFolders();
+  const code = h('select', { class: 'projects-field-input' }, folders.map(item => h('option', { value: item.id }, item.name)));
+  form(body, 'New thread', [field('Title', title), folders.length > 1 && field('Code', code), field('Task', task), tray.node, field('Model', model)], 'Start thread', async () => {
     const [endpoint_id, modelName] = readModel(model);
     const chat = await api(`/projects/${_project.id}/threads`, 'POST',
-      { title: title.value, task: task.value, endpoint_id, model: modelName, pictures: tray.sent() });
+      { title: title.value, task: task.value, endpoint_id, model: modelName, folder: code.value, pictures: tray.sent() });
     _chats.push(chat);
     await openThread(chat.id);
   });
   title.focus();
 }
-
-const codeLine = () => `Code: ${_project.repo_path}, branch ${_project.base_branch}`;
 
 function renderSettings(body) {
   const name = textInput(_project.name, { required: true, maxLength: 80 });
@@ -1738,7 +1749,6 @@ function renderSettings(body) {
     field('Model of the main chat', main), thinkingField('Thinking in the main chat', mainThinking, main),
     field('Model of the threads', thread), thinkingField('Thinking in new threads', threadThinking, thread),
     field('Instructions for every chat', instructions), field('Decisions and current state', overview),
-    h('div', { class: 'projects-muted', 'data-part': 'code-line' }, codeLine()),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);
     const [thread_endpoint_id, thread_model] = readModel(thread);
@@ -1760,76 +1770,127 @@ function renderSettings(body) {
   connections.settings(allowed, own);
   const others = h('section', { class: 'projects-form projects-github' });
   projectMessages.settings(others, own);
-  const section = h('section', { class: 'projects-form projects-github' });
-  body.append(rules, allowed, others, section);
-  renderGithub(section);
+  const code = h('section', { class: 'projects-form projects-github', 'data-part': 'folders' });
+  body.append(code, rules, allowed, others, h('div', { 'data-part': 'github' }));
+  renderFolders(code);
+  renderGithubs();
+}
+
+// The code folders of the project. A thread works in one of them.
+function renderFolders(section) {
+  const id = _project.id;
+  const change = async (path, method, body, done) => {
+    const project = await attempt(() => api(`/projects/${id}/folders${path}`, method, body));
+    if (!project || _project?.id !== id) return;
+    _project = project;
+    uiModule.showToast(done);
+    renderModelLine();
+    if (!section.isConnected) return;
+    renderFolders(section);
+    renderGithubs();
+  };
+  const remove = async code => {
+    const busy = _chats.some(chat => chat.folder === code.id && isOpen(chat));
+    const yes = await confirmLines(['The folder itself and everything on GitHub stay. New threads can no longer work in it.',
+      busy && 'Threads that already work in it can finish.'], { title: `Remove ${code.name} from this project?`, confirmText: 'Remove' });
+    if (yes) change(`/${code.id}`, 'DELETE', undefined, `${code.name} is removed from this project`);
+  };
+  const { repo, cloning, chosen } = repoWithBranch('', isLink, {
+    placeholder: 'Folder or GitHub link', 'aria-label': 'Folder or GitHub link', required: true, maxLength: 1000 });
+  const add = h('button', { type: 'submit', class: 'projects-btn' }, 'Add');
+  section.replaceChildren(h('h2', {}, 'Code folders'),
+    h('div', { class: 'projects-field' }, 'A thread works in one of these folders. The main chat chooses which one fits the task.'),
+    h('ul', { class: 'projects-code-folders' }, openFolders().map(code => h('li', {},
+      h('div', {}, code.name, h('small', {}, `${code.repo_path}, branch ${code.base_branch}`)),
+      code.id ? h('button', { type: 'button', class: 'projects-icon-btn', title: 'Remove', 'aria-label': `Remove ${code.name}`, onclick: () => remove(code) }, '✕')
+        : openFolders().length > 1 && h('span', { class: 'projects-muted', title: 'Scheduled tasks work in this folder' }, 'First choice')))),
+    h('form', {
+      class: 'projects-form',
+      onsubmit: async event => {
+        event.preventDefault();
+        add.disabled = true;
+        add.textContent = isLink(repo.value.trim()) ? 'Cloning…' : 'Add';
+        await change('', 'POST', { repo_path: repo.value, branch: chosen() }, 'The code folder is added');
+        add.disabled = false;
+        add.textContent = 'Add';
+      },
+    }, h('div', { class: 'projects-memory-add' }, repo, add), cloning));
+}
+
+function renderGithubs() {
+  part('github')?.replaceChildren(...openFolders().map(code => {
+    const section = h('section', { class: 'projects-form projects-github' });
+    renderGithub(section, code);
+    return section;
+  }));
 }
 
 function toggle(label, checked, onchange) {
   return h('input', { type: 'checkbox', role: 'switch', class: 'projects-switch', checked, 'aria-label': label, onchange });
 }
 
-async function changeGithub(section, path, method, body, done = '', onFail = null) {
+async function changeGithub(section, folder, path, method, body, done = '', onFail = null) {
   const id = _project.id;
-  const project = await attempt(() => api(`/projects/${id}${path}`, method, body));
+  const project = await attempt(() => api(`/projects/${id}${path}?folder=${folder}`, method, body));
   if (_project?.id !== id) return;
   if (project) {
+    const moved = project.repo_path !== _project.repo_path;
     _project = project;
-    part('code-line')?.replaceChildren(codeLine());
+    if (moved && part('folders')) renderFolders(part('folders'));
     if (done) uiModule.showToast(done);
   }
   renderModelLine();
   if (!project && onFail) onFail();
-  else if (section.isConnected) renderGithub(section);
+  else if (section.isConnected) renderGithub(section, codeOf({ folder }));
 }
 
-function renderGithub(section) {
-  section.replaceChildren(h('h2', {}, 'GitHub'));
-  if (!_project.github_repo) {
-    attempt(() => renderGithubChoice(section));
+function renderGithub(section, code) {
+  section.replaceChildren(h('h2', {}, openFolders().length > 1 ? `GitHub for ${code.name}` : 'GitHub'));
+  if (!code.github_repo) {
+    attempt(() => renderGithubChoice(section, code));
     return;
   }
-  const names = _project.known_checks;
-  const flip = (name, counts) => changeGithub(section, '/merging', 'PATCH', {
-    ignored_checks: counts ? _project.ignored_checks.filter(item => item !== name) : [..._project.ignored_checks, name],
+  const names = code.known_checks;
+  const flip = (name, counts) => changeGithub(section, code.id, '/merging', 'PATCH', {
+    ignored_checks: counts ? code.ignored_checks.filter(item => item !== name) : [...code.ignored_checks, name],
   });
   section.append(...[
-    h('div', {}, h('a', { href: `https://github.com/${_project.github_repo}`, target: '_blank', rel: 'noopener noreferrer' }, _project.github_repo),
-      h('div', { class: 'projects-muted' }, `Pull requests go into ${_project.base_branch}`)),
-    _project.github_public && h('div', { class: 'projects-field' },
+    h('div', {}, h('a', { href: `https://github.com/${code.github_repo}`, target: '_blank', rel: 'noopener noreferrer' }, code.github_repo),
+      h('div', { class: 'projects-muted' }, `Pull requests go into ${code.base_branch}`)),
+    code.github_public && h('div', { class: 'projects-field' },
       'This repository is public. Everyone can see what a thread sends to GitHub.'),
     h('label', { class: 'projects-choice' },
       h('span', {}, h('strong', {}, 'Auto merge'),
         h('span', { class: 'projects-field' }, 'A pull request merges by itself when its tests are green. Off: you press Merge.')),
-      toggle('Auto merge', _project.auto_merge, event => changeGithub(section, '/merging', 'PATCH', { auto_merge: event.target.checked }))),
+      toggle('Auto merge', code.auto_merge, event => changeGithub(section, code.id, '/merging', 'PATCH', { auto_merge: event.target.checked }))),
     h('fieldset', { class: 'projects-needed' }, h('legend', {}, 'Tests that must be green'),
       names.length ? names.map(({ name, was_red }) => {
-        const counts = !_project.ignored_checks.includes(name);
+        const counts = !code.ignored_checks.includes(name);
         return h('label', {}, h('input', { type: 'checkbox', checked: counts, onchange: event => flip(name, event.target.checked) }),
           h('span', {}, name), was_red && h('span', { class: 'projects-muted' }, 'was already red before'));
       }) : h('div', { class: 'projects-muted' }, 'The list fills itself after the first pull request.')),
     h('div', {}, button('Disconnect', async () => {
-      const yes = await uiModule.styledConfirm('Stop using GitHub for this project? Open pull requests stay open on GitHub.',
+      const yes = await uiModule.styledConfirm(`Stop using GitHub for ${openFolders().length > 1 ? code.name : 'this project'}? Open pull requests stay open on GitHub.`,
         { title: 'Disconnect GitHub', confirmText: 'Disconnect' });
-      if (yes) changeGithub(section, '/github', 'DELETE', undefined, 'GitHub is disconnected from this project');
+      if (yes) changeGithub(section, code.id, '/github', 'DELETE', undefined, 'GitHub is disconnected');
     })),
   ].filter(Boolean));
 }
 
-async function renderGithubChoice(section) {
+async function renderGithubChoice(section, code) {
   const intro = h('div', { class: 'projects-field' }, 'Finished threads open a pull request, and the tests run on GitHub.');
   section.append(intro);
   const [{ login }, own] = await Promise.all([
-    api('/github'), api(`/projects/${_project.id}/github`).catch(() => ({ repositories: [] }))]);
+    api('/github'), api(`/projects/${_project.id}/github?folder=${code.id}`).catch(() => ({ repositories: [] }))]);
   if (!section.contains(intro)) return;
   if (!login) {
     section.append(h('div', {}, button('Sign in with GitHub in the settings', () => settingsModule.open('integrations'))));
     return;
   }
-  const names = h('datalist', { id: 'projects-repositories' });
+  const names = h('datalist', { id: `projects-repositories-${code.id}` });
   // Only a project without code can still get the folder and the branch of the repository.
   const { repo, cloning, chosen } = repoWithBranch(own.repositories[0] || '', text => own.no_code && /[^\s/]\/[^\s/]/.test(text),
-    { placeholder: 'owner/repository', list: 'projects-repositories', required: true },
+    { placeholder: 'owner/repository', list: `projects-repositories-${code.id}`, required: true },
     own.no_code ? 'Fill in the repository to see its branches' : '');
   const connect = h('button', { type: 'submit', class: 'projects-btn' }, 'Connect');
   section.append(h('form', {
@@ -1837,10 +1898,10 @@ async function renderGithubChoice(section) {
     onsubmit: event => {
       event.preventDefault();
       connect.disabled = true;
-      changeGithub(section, '/github', 'POST', { repo: repo.value, branch: chosen() }, 'GitHub is connected', () => { connect.disabled = false; });
+      changeGithub(section, code.id, '/github', 'POST', { repo: repo.value, branch: chosen() }, 'GitHub is connected', () => { connect.disabled = false; });
     },
   }, field('GitHub repository', repo), names,
-  own.no_code ? cloning : h('div', { class: 'projects-muted' }, `Pull requests go into ${_project.base_branch}, the branch of your code folder`),
+  own.no_code ? cloning : h('div', { class: 'projects-muted' }, `Pull requests go into ${code.base_branch}, the branch of your code folder`),
   h('div', {}, connect)));
   const { repositories } = await api('/github/repositories').catch(() => ({ repositories: [] }));
   names.replaceChildren(...[...new Set([...own.repositories, ...repositories])].map(value => h('option', { value })));
@@ -2014,7 +2075,7 @@ async function renameProject(project) {
 async function deleteProject(project) {
   const found = await attempt(() => Promise.all([api(`/projects/${project.id}`), api(`/projects/${project.id}/github`)]));
   if (!found) return;
-  const [{ project: { repo_path: folder }, chats }, { no_code: noCode }] = found;
+  const [{ project: { folders }, chats }, { no_code: noCode }] = found;
   const threads = chats.filter(chat => chat.kind === 'thread');
   const busy = threads.filter(isBusy).length;
   const open = threads.filter(chat => chat.pull?.number > 0 && !['merged', 'closed'].includes(chat.pull.state)).length;
@@ -2025,7 +2086,7 @@ async function deleteProject(project) {
     busy && `${many(busy, 'thread')} still working. That work stops.`,
     lost.length && `Not merged yet: ${names}. That work is lost.`,
     open && `${many(open, 'pull request')} on GitHub ${open === 1 ? 'stays' : 'stay'} open, but Odysseus no longer follows ${open === 1 ? 'it' : 'them'}.`,
-    noCode ? 'There is no code in it yet.' : `Your code folder ${folder} and everything on GitHub stay.`,
+    noCode ? 'There is no code in it yet.' : `Your code ${folders.length > 1 ? 'folders' : 'folder'} ${folders.map(code => code.repo_path).join(', ')} and everything on GitHub stay.`,
   ], { title: `Delete ${project.name}?`, confirmText: 'Delete project', danger: true });
   if (!yes || !await attempt(() => api(`/projects/${project.id}`, 'DELETE'))) return;
   uiModule.showToast(`${project.name} is deleted`);

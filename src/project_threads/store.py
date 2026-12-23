@@ -138,6 +138,21 @@ CREATE TABLE IF NOT EXISTS github_logins (
     secret TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    repo_path TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    github_repo TEXT NOT NULL DEFAULT '',
+    github_public INTEGER NOT NULL DEFAULT 0,
+    github_note TEXT NOT NULL DEFAULT '',
+    github_problem TEXT NOT NULL DEFAULT '',
+    auto_merge INTEGER NOT NULL DEFAULT 0,
+    known_checks TEXT NOT NULL DEFAULT '[]',
+    ignored_checks TEXT NOT NULL DEFAULT '[]',
+    removed_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS home_addresses (
     address TEXT PRIMARY KEY,
     name TEXT NOT NULL
@@ -179,6 +194,7 @@ _ADDED_COLUMNS = (
     ("projects", "messages_always", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -192,6 +208,10 @@ _ADDED_COLUMNS = (
     ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+# What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
+CODE_FIELDS = ("repo_path", "base_branch", "github_repo", "github_public", "github_note", "github_problem", "auto_merge",
+               "known_checks", "ignored_checks")
 
 # States of a pull request in which Odysseus keeps looking at GitHub.
 WATCHED = ("testing", "green", "landing", "held", "failed", "conflict")
@@ -357,6 +377,62 @@ class Store:
     def update_project(self, project_id: str, **fields: Any) -> None:
         self._update("projects", _PROJECT_FIELDS, project_id, fields)
 
+    # The code folders of a project
+
+    def in_folder(self, project: dict, folder: str) -> Optional[dict]:
+        """The project as a thread in this folder sees it: with the code, branch and GitHub repository of that folder."""
+        if not folder:
+            first = self.get_project(project["id"]) if project.get("folder") else project
+            return first and {**first, "folder": "", "removed_at": 0}
+        with self._db() as db:
+            row = db.execute("SELECT * FROM folders WHERE id = ? AND project_id = ?", (folder, project["id"])).fetchone()
+        return {**project, **{key: row[key] for key in CODE_FIELDS}, "folder": folder, "removed_at": row["removed_at"]} if row else None
+
+    def code_of(self, chat: dict) -> Optional[dict]:
+        project = self.get_project(chat["project_id"])
+        return self.in_folder(project, chat["folder"]) if project else None
+
+    def fresh(self, project: dict) -> Optional[dict]:
+        """The same project and folder, as they are now."""
+        current = self.get_project(project["id"])
+        return self.in_folder(current, project.get("folder", "")) if current else None
+
+    def code_folders(self, project: dict, also_removed: bool = False) -> list[dict]:
+        """The project once for every code folder, the first choice in front."""
+        with self._db() as db:
+            rows = db.execute("SELECT id, removed_at FROM folders WHERE project_id = ? ORDER BY created_at", (project["id"],)).fetchall()
+        return [self.in_folder(project, folder) for folder in ("", *(row["id"] for row in rows if also_removed or not row["removed_at"]))]
+
+    def add_folder(self, project: dict, repo_path: str, base_branch: str) -> dict:
+        """A folder that was there before comes back with what belonged to it."""
+        old = next((item for item in self.code_folders(project, also_removed=True)
+                    if item["folder"] and item["repo_path"] == repo_path and item["base_branch"] == base_branch), None)
+        folder = old["folder"] if old else uuid.uuid4().hex
+        with self._db() as db:
+            if old:
+                db.execute("UPDATE folders SET removed_at = 0 WHERE id = ?", (folder,))
+            else:
+                db.execute("INSERT INTO folders (id, project_id, repo_path, base_branch, created_at) VALUES (?,?,?,?,?)",
+                           (folder, project["id"], repo_path, base_branch, time.time()))
+        return self.in_folder(project, folder)
+
+    def take_folder_out(self, folder: str) -> None:
+        """No new threads in this folder. The threads that are there can still finish."""
+        with self._db() as db:
+            db.execute("UPDATE folders SET removed_at = ? WHERE id = ?", (time.time(), folder))
+
+    def update_code(self, project: dict, **fields: Any) -> None:
+        """Change what belongs to the code folder of this project."""
+        if not project.get("folder"):
+            self.update_project(project["id"], **fields)
+            return
+        unknown = set(fields) - set(CODE_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown fields: {sorted(unknown)}")
+        with self._db() as db:
+            db.execute(f"UPDATE folders SET {', '.join(f'{key} = ?' for key in fields)} WHERE id = ?",
+                       [*fields.values(), project["folder"]])
+
     def move_project(self, project_id: str, repo_path: str, base_branch: str) -> None:
         """Give a project that has no code yet the folder and branch of a repository."""
         self._update("projects", frozenset({"repo_path", "base_branch"}), project_id,
@@ -383,6 +459,7 @@ class Store:
             db.execute("DELETE FROM schedules WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)", (project_id,))
             db.execute("DELETE FROM chats WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM folders WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         with self._log_db() as db:
             db.execute("DELETE FROM events WHERE project_id = ?", (project_id,))
@@ -399,14 +476,14 @@ class Store:
 
     # Chats
 
-    def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "") -> dict:
+    def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "", folder: str = "") -> dict:
         chat_id = uuid.uuid4().hex
         now = time.time()
         with self._db() as db:
             db.execute(
-                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, connections, thinking, created_at, updated_at) "
-                "SELECT ?, id, 'thread', ?, ?, ?, connections, thread_thinking, ?, ? FROM projects WHERE id = ?",
-                (chat_id, title, endpoint_id, model, now, now, project_id))
+                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, folder, connections, thinking, created_at, updated_at) "
+                "SELECT ?, id, 'thread', ?, ?, ?, ?, connections, thread_thinking, ?, ? FROM projects WHERE id = ?",
+                (chat_id, title, endpoint_id, model, folder, now, now, project_id))
         return self.get_chat(chat_id)
 
     def list_chats(self, project_id: str) -> list[dict]:
@@ -494,6 +571,8 @@ class Store:
                        (owner, login, secret, time.time()))
             db.execute("UPDATE projects SET github_note = '', github_problem = '' "
                        "WHERE owner = ? AND github_problem = 'login'", (owner,))
+            db.execute("UPDATE folders SET github_note = '', github_problem = '' WHERE github_problem = 'login' "
+                       "AND project_id IN (SELECT id FROM projects WHERE owner = ?)", (owner,))
 
     def github_login(self, owner: str) -> Optional[dict]:
         with self._db() as db:
@@ -537,17 +616,18 @@ class Store:
         with self._db() as db:
             return [row["secret"] for row in db.execute("SELECT secret FROM project_keys")]
 
-    def forget_pulls(self, project_id: str) -> None:
+    def forget_pulls(self, project_id: str, folder: str = "") -> None:
         """The numbers mean nothing in another repository."""
         with self._db() as db:
             db.execute("UPDATE chats SET pr_number = 0, pr_state = '', pr_note = '', pr_problem = '', pr_head = '', pr_checks = '[]', "
-                       "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ?", (project_id,))
+                       "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ? AND folder = ?", (project_id, folder))
 
     def watched_pulls(self) -> list[dict]:
         """Threads with a pull request to look at, oldest first."""
         with self._db() as db:
             rows = db.execute(
-                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.github_repo != '' AND p.archived_at = 0 "
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id LEFT JOIN folders f ON f.id = c.folder "
+                "WHERE CASE c.folder WHEN '' THEN p.github_repo ELSE f.github_repo END != '' AND p.archived_at = 0 "
                 f"AND c.pr_number > 0 AND c.pr_state IN ({', '.join('?' * len(WATCHED))}) ORDER BY c.pr_number",
                 WATCHED).fetchall()
         return [dict(row) for row in rows]
