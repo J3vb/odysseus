@@ -864,6 +864,10 @@ app.include_router(setup_hwfit_routes())
 from routes.laptop_meter_routes import setup_laptop_meter_routes
 app.include_router(setup_laptop_meter_routes())
 
+from routes.usage_storage_routes import default_usage, setup_usage_storage_routes
+local_usage = default_usage()
+app.include_router(setup_usage_storage_routes(local_usage, project_thread_router.runner))
+
 from routes.odysseus_update_routes import default_updates, setup_odysseus_update_routes
 odysseus_updates = default_updates(research_handler)
 app.include_router(setup_odysseus_update_routes(odysseus_updates))
@@ -1399,6 +1403,7 @@ async def _startup_event():
     from src.cookbook_serve_lifecycle import cookbook_serve_lifecycle_loop
     _startup_tasks.append(asyncio.create_task(cookbook_serve_lifecycle_loop()))
     _startup_tasks.append(asyncio.create_task(odysseus_updates.watch()))
+    _startup_tasks.append(asyncio.create_task(local_usage.watch()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned

@@ -140,8 +140,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def service() -> Runner:
         with creating:
             if "runner" not in created:
+                from src.storage_overview import disk_space
                 target = folder or PROJECT_THREADS_DIR
-                new = Runner(Store(target), Git(target))
+                new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
                 new.store.prune_log()
                 new.recover()
                 new.github_login.clean_up()
@@ -671,5 +672,6 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.include_router(router)
     both.include_router(pages)
     both.stop_running_work = stop_running_work
+    both.runner = service
     both.laptop_news = laptop_news
     return both
