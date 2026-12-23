@@ -203,7 +203,11 @@ def main():
         tray.close()
 
     Updates(Path(__file__).resolve().parent, args.output.parent, make_way).start()
-    Models(args.output.parent).run()
+    try:
+        Models(args.output.parent).run()
+    except OSError:
+        # The meter and the updates must keep working when the models cannot.
+        pass
     tray.run()
     if new_version.is_set():
         release_single_instance(instance)

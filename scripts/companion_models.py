@@ -186,6 +186,10 @@ class Library:
         context = entry.get("context") or CONTEXTS[-1]
         return round(need["resident"] + extra + OVERHEAD_BYTES + context * need["per_token"])
 
+    def least(self, name, entry):
+        """Estimate what this model takes at the very least, with a short conversation."""
+        return self.memory(name, {**entry, "context": CONTEXTS[-1]})
+
     def set_context(self, name, entry, room):
         need, extra = self.need(name, entry)
         entry["context"] = context_size(need, extra, room)
@@ -507,6 +511,7 @@ class Models:
                     "status": status,
                     "error": error,
                     "memory": self.library.memory(name, entry) if entry["status"] == "ready" else None,
+                    "least": self.library.least(name, entry) if entry["status"] == "ready" else None,
                     "context": entry.get("context"),
                     "run": bool(entry.get("run")),
                     "repo": entry["repo"],

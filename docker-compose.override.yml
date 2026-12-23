@@ -25,6 +25,11 @@ services:
       - ./static/css/odysseus-update.css:/app/static/css/odysseus-update.css:ro
       # Local models; scripts/companion_models.py runs them on Windows.
       - ./routes/laptop_models_routes.py:/app/routes/laptop_models_routes.py:ro
+      - ./routes/hwfit_routes.py:/app/routes/hwfit_routes.py:ro
+      - ./static/js/cookbook.js:/app/static/js/cookbook.js:ro
+      - ./static/js/cookbook-hwfit.js:/app/static/js/cookbook-hwfit.js:ro
+      - ./static/js/cookbookLaptop.js:/app/static/js/cookbookLaptop.js:ro
+      - ./static/css/cookbook-laptop.css:/app/static/css/cookbook-laptop.css:ro
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro
       - ./src/project_threads:/app/src/project_threads:ro

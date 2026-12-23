@@ -31,6 +31,11 @@ class World:
     def tell(self, **changes):
         (self.folder / "state.json").write_text(json.dumps({**STATE, **changes}))
 
+    def measure(self):
+        gpu = {"name": "RTX Spark N1X", "total_mb": 64000, "used_mb": 4000}
+        stats = {"time": 1, "gpu": gpu, "ram": {"total_mb": 65536, "used_mb": 32768}}
+        (self.folder.parent / "laptop-meter.json").write_text(json.dumps(stats))
+
     def requests(self):
         return [json.loads(path.read_text()) for path in sorted(self.folder.glob("requests/*"))]
 
@@ -130,10 +135,10 @@ def test_versions_group_parts_and_add_the_image_file():
 
 @pytest.mark.parametrize(
     ("size", "room", "label"),
-    [(10, 20, "fits"), (19, 20, "tight"), (30, 20, "too_big"), (10, None, "unknown")],
+    [(10, 20, "fits"), (19, 20, "later"), (70, 20, "too_big"), (10, None, "unknown")],
 )
 def test_fit(size, room, label):
-    assert routes.fit(size * GB, room and room * GB) == label
+    assert routes.fit(size * GB, room and room * GB, {"total_mb": 64000}) == label
 
 
 def test_versions_are_shown_with_their_fit(world, monkeypatch):
@@ -142,6 +147,18 @@ def test_versions_are_shown_with_their_fit(world, monkeypatch):
 
     monkeypatch.setattr(routes, "hub_files", files)
     world.tell(room_bytes=20 * GB, free_bytes=9)
+    world.measure()
     answer = world.client.get("/api/laptop-models/versions", params={"repo": "a/b"}).json()
     assert answer["versions"][0]["fit"] == "fits"
     assert world.client.get("/api/laptop-models/versions?repo=x").status_code == 422
+
+
+def test_cookbook_ranks_for_the_laptop_only_while_companion_runs(world):
+    container = {"has_gpu": False, "gpu_vram_gb": 0, "total_ram_gb": 31.3, "cpu_cores": 20}
+    assert world.models.hardware(container) is container
+    world.tell()
+    world.measure()
+    system = world.models.hardware(container)
+    assert (system["laptop"], system["gpu_name"]) == (True, "RTX Spark N1X")
+    assert (system["gpu_vram_gb"], system["total_ram_gb"]) == (62.5, 64.0)
+    assert system["cpu_cores"] == 20

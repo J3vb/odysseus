@@ -30,8 +30,6 @@ HUB = "https://huggingface.co"
 HOST = "host.docker.internal"
 ENDPOINT_NAME = "This laptop"
 OVERHEAD_BYTES = 3 * (1 << 30) // 2
-# Companion keeps a tenth of the memory free, so a bit more than its room can still work.
-TIGHT = 1.1
 MODEL_ACTIONS = ("adopt", "cancel", "resume", "delete", "load", "unload")
 READY = ("ready", "loading", "loaded", "sleeping")
 REPO = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
@@ -87,13 +85,14 @@ def group_versions(siblings: list[dict]) -> list[dict]:
     return sorted(versions, key=lambda version: version["size"])
 
 
-def fit(size: int, room: int | None) -> str:
-    if not room:
+def fit(size: int, room: int | None, gpu: dict | None) -> str:
+    """Compare a model with the memory that is free now and with all the GPU has."""
+    if not room or not gpu:
         return "unknown"
     needed = size + OVERHEAD_BYTES
     if needed <= room:
         return "fits"
-    return "tight" if needed <= room * TIGHT else "too_big"
+    return "later" if needed <= gpu["total_mb"] << 20 else "too_big"
 
 
 async def hub_files(repo: str) -> list[dict]:
@@ -203,8 +202,35 @@ class LaptopModels:
         state = await asyncio.to_thread(self.read)
         versions = group_versions(await hub_files(repo))
         for version in versions:
-            version["fit"] = fit(version["size"], state["room_bytes"])
+            version["fit"] = fit(version["size"], state["room_bytes"], state["gpu"])
         return {"repo": repo, "versions": versions, "free_bytes": state["free_bytes"]}
+
+
+    def hardware(self, system: dict) -> dict:
+        """Let the Cookbook rank models for the laptop; the container itself sees no GPU."""
+        state = self.read()
+        gpu, ram = state["gpu"], self._meter.read().get("ram")
+        if not state["companion"] or not gpu or not ram:
+            return system
+        memory = round(gpu["total_mb"] / 1024, 1)
+        return {
+            **system,
+            "laptop": True,
+            "has_gpu": True,
+            "backend": "cuda",
+            "gpu_name": gpu["name"],
+            "gpu_count": 1,
+            "gpu_vram_gb": memory,
+            "gpus": [{"index": 0, "name": gpu["name"], "vram_gb": memory}],
+            "gpu_groups": [],
+            "gpu_error": None,
+            "unified_memory": False,
+            "total_ram_gb": round(ram["total_mb"] / 1024, 1),
+            "available_ram_gb": round((ram["total_mb"] - ram["used_mb"]) / 1024, 1),
+        }
+
+
+laptop_models = LaptopModels(Path(DATA_DIR))
 
 
 def setup_laptop_models_routes(models: LaptopModels | None = None) -> APIRouter:
@@ -213,7 +239,7 @@ def setup_laptop_models_routes(models: LaptopModels | None = None) -> APIRouter:
         tags=["laptop-models"],
         dependencies=[Depends(require_admin), Depends(require_person)],
     )
-    laptop = models or LaptopModels(Path(DATA_DIR))
+    laptop = models or laptop_models
 
     @router.get("")
     def get_models() -> dict:
