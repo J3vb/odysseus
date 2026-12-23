@@ -858,6 +858,11 @@ from routes.project_voice_routes import setup_project_voice_routes
 project_voice_router = setup_project_voice_routes(project_thread_router.runner)
 app.include_router(project_voice_router)
 
+from src.home_https import default_home_https
+from routes.home_https_routes import setup_home_https_routes
+home_https = default_home_https(app)
+app.include_router(setup_home_https_routes(home_https))
+
 from routes.laptop_projects_routes import setup_laptop_projects_routes
 app.include_router(setup_laptop_projects_routes(project_thread_router.laptop_news))
 
@@ -1425,6 +1430,7 @@ async def _startup_event():
     from src.process_reaper import reap_orphans_at_startup
     _startup_tasks.append(asyncio.create_task(reap_orphans_at_startup()))
 
+    await home_https.start()
     logger.info("Application startup complete")
 
 async def _shutdown_event():
@@ -1434,6 +1440,7 @@ async def _shutdown_event():
         await project_thread_router.stop_running_work()
     except Exception as e:
         logger.warning(f"Project threads shutdown error: {e}")
+    await home_https.stop()
     background_delivery = getattr(app.state, 'background_tool_delivery_task', None)
     if background_delivery:
         background_delivery.cancel()

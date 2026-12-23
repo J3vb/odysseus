@@ -217,7 +217,11 @@ export class ProjectVoice {
   // Before a conversation
 
   async talk() {
-    if (this.panel) return;
+    if (this.panel || this.settings) return;
+    if (!window.isSecureContext) {
+      await this.openSafeAddress();
+      return;
+    }
     const state = await api('');
     if (!state.companion) throw new Error('Odysseus Companion is not running on the laptop. Start it from the Start menu of Windows.');
     if (!state.voices.length || ['absent', 'installing'].includes(state.status)) this.openSettings(state, true);
@@ -396,6 +400,35 @@ export class ProjectVoice {
     });
   }
 
+  // A browser gives the microphone only to localhost or https, so another computer needs the https address.
+  async openSafeAddress() {
+    const response = await fetch('/api/home-https', { method: 'POST', credentials: 'same-origin' });
+    const { url, detail } = await response.json().catch(() => ({}));
+    if (!url) throw new Error(`The browser only gives the microphone to a page on localhost or on https. ${detail || ''}`.trim());
+    if (this.closed || this.settings) return;
+    const { h, icon, button } = this.ui;
+    const href = `${url}/?project=${encodeURIComponent(this.projectId)}`;
+    const link = h('a', { class: 'projects-btn is-main', href }, icon('voice', 14), 'Open the safe address');
+    const step = (title, text) => h('li', {}, h('strong', {}, title), h('span', { class: 'projects-muted' }, text));
+    this.settings = h('div', { class: 'voice-settings' },
+      h('div', {}, h('h2', {}, 'Talk from this computer'),
+        h('p', {}, 'The browser only gives the microphone to a safe address (https). Odysseus has one in your home network.')),
+      h('ol', { class: 'voice-steps' },
+        step('Open the safe address', h('a', { href }, url)),
+        step('The browser warns you: go on', 'Choose Advanced, then continue. The warning is normal here: your own laptop made the certificate, so the browser does not know it.'),
+        step('Click Talk again', 'Save the new address as a bookmark. All of Odysseus works there.')),
+      h('div', { class: 'voice-buttons' }, link, button('Cancel', () => this.closeSettings())),
+      h('details', { class: 'voice-past' }, h('summary', {}, 'Never see the warning again on this computer'),
+        h('div', { class: 'voice-turns' },
+          h('span', {}, '1. ', h('a', { href: '/api/home-https/certificate', download: 'odysseus.crt' }, 'Download the certificate'), ' and open the file.'),
+          h('span', {}, '2. In Windows, choose Install Certificate, then Current User.'),
+          h('span', {}, '3. Choose Place all certificates in the following store, then Trusted Root Certification Authorities.'),
+          h('span', {}, '4. Close the browser completely and open it again.'))));
+    this.pane.node.hidden = true;
+    this.pane.node.after(this.settings);
+    link.focus();
+  }
+
   // The choice of a voice
 
   openSettings(state, first) {
@@ -448,7 +481,7 @@ export class ProjectVoice {
     }, label));
     const news = h('input', { type: 'checkbox', checked: settings.news, 'data-key': 'news', onchange: () => this.change({ news: news.checked }) });
     this.settings.replaceChildren(
-      h('div', {}, h('h2', {}, 'Talk with your projects'), h('p', {}, 'Everything runs on this laptop. What you say does not leave it.')),
+      h('div', {}, h('h2', {}, 'Talk with your projects'), h('p', {}, 'Everything runs on your own laptop. What you say never goes to the cloud.')),
       h('div', { class: 'voice-part', role: 'radiogroup', 'aria-label': 'Choose a voice' }, h('strong', {}, 'Choose a voice'), voices),
       h('div', { class: 'voice-part' }, h('strong', {}, 'Answer after I stop talking'),
         h('span', { class: 'projects-muted' }, 'Choose a longer pause when you like to think while you talk.'),
