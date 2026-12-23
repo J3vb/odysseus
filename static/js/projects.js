@@ -33,7 +33,7 @@ const LOG_LABELS = {
   done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
   command: 'Command', waiting: 'Waits for you',
 };
-const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
+const TABS = [['threads', 'Threads'], ['files', 'Files'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
 const PULLS = {
   testing: { dot: 'running', now: 'Tests are running on GitHub' },
   landing: { dot: 'done', now: 'Tests are green. Merges by itself.' },
@@ -57,10 +57,11 @@ const ACTIONS = {
   web_search: [text => `Searched the web for "${text}"`, count => `Searched the web for ${count} questions`],
   read_page: [url => `Read ${siteName(url)}`, count => `Read ${count} web pages`],
   list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
+  read_skill: [name => `Read the skill ${name}`, count => `Read ${count} skills`],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps', 'ask_user'];
+const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember'];
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
   ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat)],
@@ -84,6 +85,7 @@ const ICONS = {
   down: '<path d="m6 9 6 6 6-6"/>',
   right: '<path d="m9 6 6 6-6 6"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
   check: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m7 12.5 3.5 3.5L17 9"/>',
   cross: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m8 8 8 8M16 8l-8 8"/>',
   open: '<circle cx="12" cy="12" r="9.5"/>',
@@ -519,6 +521,9 @@ class ChatPane {
     const shown = this.keep(message.id, [file?.id, thread && [thread.title, thread.status, dotKind(thread)]], () => {
       if (thread) return startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+      if (message.meta.ok && message.meta.name === 'remember') {
+        return h('div', { class: 'projects-aside' }, `Saved to the memory: ${message.content.replace(/^.*?: /, '')}`);
+      }
       return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
     });
     if (shown) result.push(shown);
@@ -830,6 +835,7 @@ async function refresh() {
   if (_tab === 'threads') renderThreads();
   else if (_tab === 'files' && changed) renderFiles();
   else if (_tab === 'log') await renderLog(true);
+  else if (_tab === 'memory') await renderMemory(true);
   else if (_tab === 'thread') renderThreadHead();
   await Promise.all([_mainPane, _tab === 'thread' ? _threadPane : null].filter(Boolean).map(pane => pane.load()));
 }
@@ -870,6 +876,7 @@ function renderAll() {
   else if (_tab === 'settings') renderSettings(body);
   else if (_tab === 'files') renderFiles();
   else if (_tab === 'log') attempt(() => renderLog());
+  else if (_tab === 'memory') attempt(() => renderMemory());
   else if (_tab === 'thread') renderThread(body);
   else {
     body.replaceChildren();
@@ -1302,6 +1309,55 @@ function logText(event) {
   if (event.kind === 'model') return `step ${data.step}, ${data.seconds}s, ${data.tokens_in ?? '?'} in, ${data.tokens_out ?? '?'} out ${data.error || ''}`;
   if (event.kind === 'tool') return `${data.name} ${data.arguments}`;
   return data.error || data.text || data.reason || [data.note, (data.commit || '').slice(0, 10)].filter(Boolean).join(' ');
+}
+
+async function renderMemory(onlyWhenNew = false) {
+  const body = part('body');
+  const id = _project.id;
+  const { notes, skills } = await api(`/projects/${id}/memory`);
+  if (_tab !== 'memory' || _project?.id !== id) return;
+  const shown = JSON.stringify([id, notes, skills]);
+  if (onlyWhenNew && body.dataset.memory === shown) return;
+  body.dataset.memory = shown;
+  const change = (path, method, data) => attempt(async () => {
+    try {
+      await api(`/projects/${id}${path}`, method, data);
+    } finally {
+      await renderMemory();
+    }
+  });
+  const edit = async note => {
+    const text = (await uiModule.styledPrompt('', { title: 'Change this note', defaultValue: note.text, confirmText: 'Save' }))?.trim();
+    if (text && text !== note.text) await change(`/memory/${note.id}`, 'PUT', { text });
+  };
+  const add = body.querySelector('.projects-memory-add') || h('form', {
+    class: 'projects-memory-add',
+    onsubmit: event => {
+      event.preventDefault();
+      const input = add.querySelector('input');
+      const text = input.value.trim();
+      if (text) attempt(async () => {
+        await api(`/projects/${_project.id}/memory`, 'POST', { text });
+        input.value = '';
+        await renderMemory();
+      });
+    },
+  }, textInput('', { placeholder: 'Add a note', 'aria-label': 'Add a note', maxLength: 300 }), h('button', { type: 'submit', class: 'projects-btn' }, 'Add'));
+  const typing = add.contains(document.activeElement);
+  body.replaceChildren(h('div', { class: 'projects-memory' },
+    h('section', {}, h('h2', {}, 'Memory'),
+      h('p', { class: 'projects-field' }, 'Every chat of this project reads these notes. Threads add to them when they learn something that is still useful later.'),
+      notes.map(note => h('div', { class: 'projects-memory-row' },
+        h('div', {}, note.text, h('small', {}, `${note.source}, ${new Date(note.created_at * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' })}`)),
+        iconButton('Change this note', 'pencil', () => edit(note)),
+        iconButton('Delete this note', 'close', () => change(`/memory/${note.id}`, 'DELETE')))), add),
+    h('section', {}, h('h2', {}, 'Skills'),
+      h('p', { class: 'projects-field' }, 'Choose which skills of Odysseus the chats of this project can use. They read a skill only when it fits the task.'),
+      skills.length ? skills.map(skill => h('label', { class: 'projects-memory-row' },
+        h('div', {}, skill.name, h('small', {}, skill.description)),
+        toggle(skill.name, skill.on, event => change('/skills', 'PUT', { name: skill.name, on: event.target.checked }))))
+        : h('div', { class: 'projects-muted' }, 'There are no approved skills yet. Add them under Skills in the sidebar.'))));
+  if (typing) add.querySelector('input').focus();
 }
 
 async function renderLog(onlyWhenNew = false) {
