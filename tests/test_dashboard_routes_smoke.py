@@ -14,8 +14,6 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-os.environ.setdefault("AUTH_ENABLED", "false")
-
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine  # noqa: E402
@@ -29,6 +27,12 @@ from routes.dashboard_routes import setup_dashboard_routes  # noqa: E402
 
 class DashboardRoutesSmoke(unittest.TestCase):
     def setUp(self):
+        # Auth off only for the duration of this test: os.environ is process
+        # wide, and leaking AUTH_ENABLED=false breaks auth tests that run
+        # after this file (alphabetical collection order).
+        self._saved_auth = os.environ.get("AUTH_ENABLED")
+        os.environ["AUTH_ENABLED"] = "false"
+
         # Private in-memory DB with only the tables the dashboard needs.
         # StaticPool: TestClient runs the app in a worker thread, and a plain
         # ":memory:" engine would hand that thread a fresh empty database.
@@ -48,6 +52,10 @@ class DashboardRoutesSmoke(unittest.TestCase):
 
     def tearDown(self):
         core.database.SessionLocal = self._orig_session_local
+        if self._saved_auth is None:
+            os.environ.pop("AUTH_ENABLED", None)
+        else:
+            os.environ["AUTH_ENABLED"] = self._saved_auth
 
     def test_alert_crud_flow(self):
         # Empty at first (or at least a valid shape).
