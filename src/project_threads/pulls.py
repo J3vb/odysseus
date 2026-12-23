@@ -178,6 +178,8 @@ class PullRequests:
     async def publish(self, project: dict, chat_id: str) -> None:
         """Send the finished work of a thread. What goes wrong is told to the user and never ends the thread."""
         project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat_id)
+        if not project or not chat:
+            return
         if not project["github_repo"] or not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
             return
         async with self._runner.lock(project):
@@ -252,12 +254,14 @@ class PullRequests:
 
     async def check(self, chat_id: str) -> None:
         chat = self._store.get_chat(chat_id)
+        if not chat:
+            return  # deleted in the meantime
         project = self._store.get_project(chat["project_id"])
         try:
             async with self._runner.lock(project):
                 # The thread or the user can have changed something while this waited.
                 project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat_id)
-                if chat["status"] not in ACTIVE_STATUSES and chat["pr_number"] and project["github_repo"]:
+                if project and chat and chat["status"] not in ACTIVE_STATUSES and chat["pr_number"] and project["github_repo"]:
                     await self._check(project, chat)
                     await self._clear_note(project)
         except (GithubError, GitError) as exc:
