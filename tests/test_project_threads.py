@@ -1,5 +1,6 @@
 """Projects: storage, confined file tools, git copies, merging and the run loop."""
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -378,6 +379,126 @@ async def test_errors_and_loops_end_the_run(setup):
     assert "repeating" in runner.store.get_chat(broken["id"])["error"]
 
 
+def looped():
+    """The stop of llm_core itself, so a change of its text shows up here."""
+    from src.llm_core import _DegenerateStreamGuard
+    block = " ".join(f"word_{index}" for index in range(40)) + " "
+    return [{"delta": block}, json.loads(_DegenerateStreamGuard("m").check(block * 2).split("data: ", 1)[1])]
+
+
+async def test_a_model_that_repeats_itself_gets_one_new_try(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), [call("list_files")], looped(), [{"delta": "Found it"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert (runner.store.get_chat(chat["id"])["status"], len(fake.requests)) == ("done", 4)
+    first, second, _, fourth = [messages for _, messages, _ in fake.requests]
+    assert [m["role"] for m in second] == [m["role"] for m in first]
+    assert second[-1]["content"].startswith(first[-1]["content"]) and "repeated the same text" in second[-1]["content"]
+    assert [m["role"] for m in fourth[-2:]] == ["tool", "user"]
+    stored = [m["content"] for m in runner.store.list_messages(chat["id"])]
+    assert stored[-1] == "Found it" and not any("word_1" in text or "Note from Odysseus" in text for text in stored)
+
+
+async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), looped()]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    stopped = runner.store.get_chat(chat["id"])
+    assert (stopped["status"], len(fake.requests)) == ("error", 2)
+    assert "also on a second try" in stopped["error"] and "temperature" not in stopped["error"]
+    fake.script["thread"] = [[{"delta": "Done"}]]
+    runner.send(chat["id"], "continue")
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+
+
+PLAN = [{"text": "Look at  the code", "status": "completed"}, {"text": "Change it", "status": "in progress"}, "Explain it"]
+
+
+async def test_a_thread_shows_its_steps(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[call("update_steps", steps=PLAN)], [call("update_steps", steps=[])], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    tools = [m["meta"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"]
+    assert tools[0]["steps"] == [{"text": "Look at the code", "status": "done"}, {"text": "Change it", "status": "doing"},
+                                 {"text": "Explain it", "status": "todo"}]
+    assert (tools[1]["ok"], "steps" in tools[1]) == (False, False)
+    fake.script["main"] = [[call("read_thread", thread_id=chat["id"])], [{"delta": "Fine"}]]
+    main = runner.store.main_chat(project["id"])
+    runner.send(main["id"], "How far is it?")
+    await settle(runner)
+    assert "Step: Change it, doing" in runner.store.list_messages(main["id"])[-2]["content"]
+    assert "update_steps" not in fake.requests[-1][2]
+
+
+async def test_a_thread_is_reminded_of_its_steps(setup):
+    runner, project, fake = setup
+    reads = [[call("search_files", text=f"word{index}")] for index in range(20)]
+    fake.script["thread"] = [*reads[:4], [call("update_steps", steps=PLAN)], *reads[4:11], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    notes = [index for index, (_, messages, _) in enumerate(fake.requests) if "Note from Odysseus" in str(messages[-1]["content"])]
+    assert notes == [3, 11]
+    assert "cannot follow" in fake.requests[3][1][-1]["content"]
+    assert "- Change it: doing" in fake.requests[11][1][-1]["content"]
+    assert "Note from Odysseus" not in str(runner.store.list_messages(chat["id"]))
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 20
+
+
+def pictures_in(messages):
+    return [part["image_url"]["url"] for message in messages if isinstance(message["content"], list)
+            for part in message["content"] if part["type"] == "image_url"]
+
+
+async def test_the_model_sees_the_newest_pictures(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    fake.script["main"] = [[{"delta": "I see it"}] for _ in range(3)]
+    for index in range(3):
+        sent = runner.send(main["id"], "" if index else "Look", pictures=[("a.png", PNG), ("a.png", PNG + bytes([index]))])
+        await settle(runner)
+    assert [item["name"] for item in sent["meta"]["pictures"]] == ["a 5.png", "a 6.png"]
+    messages = fake.requests[-1][1]
+    assert len(pictures_in(messages)) == context.MAX_PICTURES
+    assert pictures_in(messages)[-1] == "data:image/png;base64," + base64.b64encode(PNG + b"\x02").decode()
+    assert messages[1]["content"] == "Look\n[Picture that you cannot see now: a.png]\n[Picture that you cannot see now: a 2.png]"
+
+
+async def test_a_model_without_eyes_goes_on_with_the_text(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    refusal = "local is having an outage (HTTP 500). image input is not supported - hint: if this is unexpected, " \
+              "you may need to provide the mmproj"
+    fake.script["main"] = [[{"error": refusal}], [{"delta": "I cannot see pictures"}], [{"delta": "Still not"}]]
+    runner.send(main["id"], "Look", pictures=[("a.png", PNG)])
+    await settle(runner)
+    runner.send(main["id"], "And now?")
+    await settle(runner)
+    assert runner.store.get_chat(main["id"])["error"] == ""
+    assert [len(pictures_in(messages)) for _, messages, _ in fake.requests] == [1, 0, 0]
+    assert "cannot see now: a.png" in fake.requests[1][1][-1]["content"]
+
+
+async def test_a_thread_gets_the_pictures_of_the_question(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    fake.script["main"] = [[call("start_thread", title="Fix", task="Fix what the picture shows")], [{"delta": "Started"}]]
+    fake.script["thread"] = [[{"delta": "Fixed"}]]
+    runner.send(main["id"], "Fix this", pictures=[("a.png", PNG)])
+    await settle(runner)
+    [seen] = [messages for kind, messages, _ in fake.requests if kind == "thread"]
+    assert len(pictures_in(seen)) == 1
+    files = runner.store.list_shown_files(project["id"])
+    assert [file["kind"] for file in files] == ["sent", "sent"] and len({file["chat_id"] for file in files}) == 2
+    runner.store.delete_project(project["id"])
+    assert not any(os.path.exists(runner.store.shown_path(file["id"])) for file in files)
+
+
 async def test_restart_marks_busy_chats(setup):
     runner, project, _ = setup
     thread = runner.store.create_thread(project["id"], "T")
@@ -488,6 +609,22 @@ def test_api_is_closed_for_others(client, setup):
         assert api.request(method, base + path, json=body).status_code == 404
     who["admin"] = False
     assert api.get(base + "/projects").status_code == 403
+
+
+def test_api_takes_pictures(client, setup):
+    api, _, fake = client
+    chat = setup[0].store.main_chat(setup[1]["id"])
+    path = f"/api/project-threads/chats/{chat['id']}/messages"
+    fake.script["main"] = [[{"delta": "Nice"}]]
+    data = base64.b64encode(PNG).decode()
+    for wrong in ({"text": ""}, {"pictures": [{"name": "x.png", "data": "no"}]},
+                  {"pictures": [{"name": "x.svg", "data": base64.b64encode(b"<svg/>").decode()}]}):
+        assert api.post(path, json=wrong).status_code == 400
+    assert api.post(path, json={"pictures": [{"name": "x", "data": data}] * 5}).status_code == 422
+    sent = api.post(path, json={"pictures": [{"name": "C:\\\\shots/../één foto.webp", "data": data}]}).json()
+    [picture] = sent["meta"]["pictures"]
+    assert picture["name"] == "één foto.png"
+    assert api.get(f"/api/project-threads/files/{picture['id']}").content == PNG
 
 
 def test_api_shown_file_is_a_download_for_its_owner(client, setup):

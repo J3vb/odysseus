@@ -20,6 +20,9 @@ const SPLIT_DEFAULT = 0.55;
 const MIN_SIDE = 280;
 const AT_END = 60;
 const MAX_TEXT_FILE = 60_000;
+const MAX_PICTURES = 4;
+const PICTURE_SIDE = 1920;
+const PICTURE_BYTES = 3_000_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
   stopped: 'stopped', error: 'error', merged: 'merged',
@@ -41,6 +44,19 @@ const PULLS = {
   closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', why: 'its pull request was closed', retry: 'Open a new pull request' },
   merged: { dot: 'merged', now: 'Merged' },
 };
+const STEP_MARKS = { done: ['check', 'done'], doing: ['busy', 'working on it'], todo: ['open', 'not done'] };
+const ACTIONS = {
+  list_files: [name => (name ? `Looked in ${name}` : 'Looked at the files'), count => `Looked in ${count} folders`],
+  read_file: [name => `Read ${name}`, count => `Read ${count} files`],
+  search_files: [text => `Searched the code for "${text}"`, count => `Searched the code for ${count} words`],
+  write_file: [name => `Wrote ${name}`, count => `Wrote ${count} files`],
+  edit_file: [name => `Changed ${name}`, count => `Changed ${count} files`],
+  delete_file: [name => `Deleted ${name}`, count => `Deleted ${count} files`],
+  list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
+  read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
+};
+// These show something in the chat themselves, so they need no line in the list.
+const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps'];
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
   ['Needs you', chat => isReady(chat)],
@@ -64,6 +80,9 @@ const ICONS = {
   down: '<path d="m6 9 6 6 6-6"/>',
   right: '<path d="m9 6 6 6-6 6"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+  check: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m7 12.5 3.5 3.5L17 9"/>',
+  open: '<circle cx="12" cy="12" r="9.5"/>',
+  busy: '<circle cx="12" cy="12" r="9.5" stroke-width="3" stroke-dasharray="3 4.46"/>',
   merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
 };
 
@@ -85,6 +104,7 @@ let _opening = 0;
 let _navAll = false;
 let _read = { seen: {}, cleared: {} };
 const _drafts = {};
+const _draftPictures = {};
 
 // ── Helpers ──
 
@@ -148,6 +168,7 @@ async function attempt(work) {
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
+const madeFiles = () => _files.filter(file => file.kind !== 'sent');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
 const isOnGithub = chat => !isBusy(chat) && ['testing', 'landing'].includes(chat.pull?.state);
 const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
@@ -236,6 +257,88 @@ function markdown(text) {
   return h('div', { class: 'projects-text' }, holder.content);
 }
 
+// ── Pictures that the user sends ──
+
+// Local models work with small tiles, so a larger picture only costs time. This also makes one of two known formats of it.
+async function readPicture(file) {
+  const image = await createImageBitmap(file).catch(() => null);
+  if (!image) throw new Error(`${file.name} is not a picture that this browser can read.`);
+  const scale = Math.min(1, PICTURE_SIDE / Math.max(image.width, image.height));
+  const canvas = h('canvas', { width: Math.max(1, Math.round(image.width * scale)), height: Math.max(1, Math.round(image.height * scale)) });
+  const paper = canvas.getContext('2d');
+  const draw = () => paper.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const made = (type, quality) => new Promise(done => canvas.toBlob(done, type, quality));
+  draw();
+  let blob = await made('image/png');
+  if (blob.size > PICTURE_BYTES) {
+    paper.fillStyle = '#fff';
+    paper.fillRect(0, 0, canvas.width, canvas.height);
+    draw();
+    blob = await made('image/jpeg', 0.88);
+  }
+  const url = await new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(reader.result);
+    reader.onerror = () => fail(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(blob);
+  });
+  return { name: file.name || 'picture', url, data: url.slice(url.indexOf(',') + 1) };
+}
+
+class PictureTray {
+  constructor(pictures = []) {
+    this.pictures = pictures;
+    this.node = h('div', { class: 'projects-tray' });
+    this.draw();
+  }
+
+  async add(files) {
+    for (const file of files) {
+      if (this.pictures.length >= MAX_PICTURES) throw new Error(`One message can have ${MAX_PICTURES} pictures.`);
+      this.pictures.push(await readPicture(file));
+      this.draw();
+    }
+  }
+
+  // Pasting text keeps working: only a paste with nothing but a picture is taken over.
+  listen(node, dropped = files => this.add(files)) {
+    node.addEventListener('paste', event => {
+      const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
+      if (!files.length || event.clipboardData.types.includes('text/plain')) return;
+      event.preventDefault();
+      attempt(() => this.add(files));
+    });
+    const hasFiles = event => event.dataTransfer.types.includes('Files');
+    node.addEventListener('dragover', event => hasFiles(event) && event.preventDefault());
+    node.addEventListener('drop', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      attempt(() => dropped([...event.dataTransfer.files]));
+    });
+  }
+
+  draw() {
+    this.node.replaceChildren(...this.pictures.map(picture => h('span', { class: 'projects-tray-item' },
+      h('img', { src: picture.url, alt: picture.name }),
+      h('button', {
+        type: 'button', title: 'Remove', 'aria-label': `Remove ${picture.name}`,
+        onclick: () => {
+          this.pictures.splice(this.pictures.indexOf(picture), 1);
+          this.draw();
+        },
+      }, icon('close', 12)))));
+  }
+
+  sent() {
+    return this.pictures.map(({ name, data }) => ({ name, data }));
+  }
+
+  clear() {
+    this.pictures.length = 0;
+    this.draw();
+  }
+}
+
 // ── A chat: used for the main chat and for an open thread ──
 
 class ChatPane {
@@ -243,6 +346,7 @@ class ChatPane {
     this.chatId = chatId;
     this.messages = [];
     this.nodes = new Map();
+    this.unfolded = new Set();
     this.liveText = '';
     this.following = true;
     this.position = 0;
@@ -266,14 +370,16 @@ class ChatPane {
         }
       },
     });
-    this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addFiles()) });
+    this.tray = new PictureTray(_draftPictures[chatId] ||= []);
+    this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addPicked()) });
     this.sendButton = h('button', { type: 'button', class: 'projects-send', title: 'Send', 'aria-label': 'Send', onclick: () => this.send() }, icon('send'));
     this.stopButton = button('Stop', () => this.stop(), { symbol: 'stop', hidden: true });
     this.node = h('div', { class: 'projects-pane' }, this.scroller,
       h('div', { class: 'projects-foot' }, this.toNewest, this.activity,
-        h('div', { class: 'projects-composer' },
-          iconButton('Add a text file', 'plus', () => this.picker.click()), this.picker,
+        h('div', { class: 'projects-composer' }, this.tray.node,
+          iconButton('Add a picture or a text file', 'plus', () => this.picker.click()), this.picker,
           this.input, this.stopButton, this.sendButton)));
+    this.tray.listen(this.node, files => this.addFiles(files));
     // Text that is still growing, a picture that loads late and a chat that comes back on the screen all change a size.
     const sizes = new ResizeObserver(() => this.keepPlace());
     sizes.observe(this.box);
@@ -309,13 +415,19 @@ class ChatPane {
     this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
   }
 
-  async addFiles() {
+  addPicked() {
     const files = [...this.picker.files];
     this.picker.value = '';
-    for (const file of files) {
+    return this.addFiles(files);
+  }
+
+  async addFiles(files) {
+    const isPicture = file => file.type.startsWith('image/') && file.type !== 'image/svg+xml';
+    await this.tray.add(files.filter(isPicture));
+    for (const file of files.filter(item => !isPicture(item))) {
       const text = file.size <= MAX_TEXT_FILE ? await file.text() : '';
       if (!text || text.includes('\0')) {
-        throw new Error(`${file.name} cannot be added. Only text files up to ${MAX_TEXT_FILE / 1000} KB work here.`);
+        throw new Error(`${file.name} cannot be added. Only pictures and text files up to ${MAX_TEXT_FILE / 1000} KB work here.`);
       }
       this.input.value = `${this.input.value.trimEnd()}\n\n${file.name}:\n\`\`\`\n${text.trimEnd()}\n\`\`\`\n`.trimStart();
     }
@@ -345,18 +457,20 @@ class ChatPane {
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
     const reports = new Map(this.messages.filter(message => message.role === 'report')
       .map(message => [message.meta.chat_id, message.id]));
+    const turns = splitTurns(this.messages);
     // Messages do not change, so a node is only made again when the files or threads it shows did.
-    const nodes = this.messages.map(message => {
+    const nodes = this.messages.flatMap(message => {
+      if (message.role === 'tool') return this.toolNodes(message, calls, turns);
       const thread = message.role === 'report' && reports.get(message.meta.chat_id) === message.id
         ? chatById(message.meta.chat_id) : null;
       const why = needsUser(thread);
       const shows = message.role === 'report'
-        ? [why, why && thread.title, why && _files.filter(file => file.chat_id === thread.id).map(file => file.id)]
-        : [message.meta.name === 'show_file' && _files.map(file => file.id)];
+        ? [why, why && thread.title, why && madeFiles().filter(file => file.chat_id === thread.id).map(file => file.id)]
+        : (message.meta.pictures || []).map(picture => _files.some(file => file.id === picture.id));
       const key = JSON.stringify(shows);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, calls, this.chatId);
+      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message);
       this.nodes.set(message.id, { key, node });
       return node;
     }).filter(Boolean);
@@ -373,6 +487,58 @@ class ChatPane {
     if (this.following) this.keepPlace();
   }
 
+  // The tools of one turn become one list of steps, at the place of the first tool.
+  toolNodes(message, calls, turns) {
+    const turn = turns.find(item => item.tools.includes(message));
+    const result = [];
+    if (turn.tools[0] === message) {
+      const busy = turn === turns[turns.length - 1] && isBusy(chatById(this.chatId));
+      const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, turn.answered, this.unfolded.has(message.id)],
+        () => this.stepsNode(turn, calls, busy));
+      if (card) result.push(card);
+    }
+    const thread = startedThread(message);
+    const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
+    const shown = this.keep(message.id, [file?.id, thread && [thread.title, thread.status, dotKind(thread)]], () => {
+      if (thread) return startedRow(thread);
+      if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+      return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
+    });
+    if (shown) result.push(shown);
+    return result;
+  }
+
+  keep(id, shows, make) {
+    const key = JSON.stringify(shows);
+    if (this.nodes.get(id)?.key !== key) this.nodes.set(id, { key, node: make() });
+    return this.nodes.get(id).node;
+  }
+
+  stepsNode(turn, calls, busy) {
+    const first = turn.tools[0].id;
+    const unfolded = this.unfolded.has(first);
+    const { steps, actions } = turnSteps(turn, busy);
+    const done = turn.tools.filter(message => message.meta.name !== 'update_steps');
+    if (!steps.length && !actions.length && !done.length) return null;
+    const quiet = done.every(message => message.meta.ok && OWN_PLACE.includes(message.meta.name));
+    if (!steps.length && quiet) return null;
+    const raw = messages => unfolded && messages.length > 0 && h('div', { class: 'projects-steps-raw' },
+      messages.map(message => this.keep(`raw-${message.id}`, [], () => toolRow(message, calls.get(message.meta.call_id)))));
+    const rows = steps.length
+      ? steps.map(step => stepRow(step, raw(step.tools)))
+      : [...actions.map(text => stepRow({ text, status: 'done' })), busy && stepRow({ text: 'Working', status: 'doing' }), raw(done)];
+    return h('div', { class: `projects-steps ${steps.length ? '' : 'is-auto'}`, 'data-steps': first },
+      h('div', { role: 'list' }, rows),
+      done.length > 0 && h('button', {
+        type: 'button', class: 'projects-steps-more', 'aria-expanded': String(unfolded),
+        onclick: () => {
+          this.unfolded[unfolded ? 'delete' : 'add'](first);
+          this.render();
+          this.box.querySelector(`[data-steps="${first}"] .projects-steps-more`)?.focus();
+        },
+      }, unfolded ? 'Hide details' : 'Show details'));
+  }
+
   renderActivity() {
     const chat = chatById(this.chatId);
     if (!chat) return;
@@ -387,10 +553,15 @@ class ChatPane {
 
   async send() {
     const text = this.input.value.trim();
-    if (!text || isBusy(chatById(this.chatId))) return;
-    if (!await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text }))) return;
+    const pictures = this.tray.sent();
+    if ((!text && !pictures.length) || this.sending || isBusy(chatById(this.chatId))) return;
+    this.sending = true;
+    const done = await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text, pictures }));
+    this.sending = false;
+    if (!done) return;
     _drafts[this.chatId] = '';
     this.input.value = '';
+    this.tray.clear();
     this.fitInput();
     await attempt(refresh);
     this.render(true);
@@ -404,27 +575,97 @@ class ChatPane {
   }
 }
 
+// ── What a chat did, as a list of steps ──
+
+function splitTurns(messages) {
+  const turns = [];
+  for (const message of messages) {
+    if (message.role === 'user' || !turns.length) turns.push({ tools: [], calls: new Map() });
+    const turn = turns[turns.length - 1];
+    if (message.role === 'tool') turn.tools.push(message);
+    for (const call of message.meta.tool_calls || []) turn.calls.set(call.id, call);
+    if (message.role === 'assistant') turn.answered = !message.meta.tool_calls && !message.meta.stopped;
+  }
+  return turns;
+}
+
+// The plan of the model. Without one the actions that really happened, in plain words.
+function turnSteps(turn, busy) {
+  const plan = turn.tools.filter(message => message.meta.steps).pop()?.meta.steps;
+  if (!plan) return { steps: [], actions: actionLines(turn.tools, turn.calls) };
+  const steps = plan.map(step => ({ ...step, tools: [] }));
+  let now = 0;
+  for (const message of turn.tools) {
+    const sent = message.meta.steps;
+    if (sent) {
+      const doing = sent.findIndex(step => step.status === 'doing');
+      const open = doing >= 0 ? doing : sent.findIndex(step => step.status === 'todo');
+      now = open >= 0 ? open : sent.length - 1;
+    } else if (message.meta.name !== 'update_steps') steps[Math.min(now, steps.length - 1)].tools.push(message);
+  }
+  for (const step of steps.filter(item => item.status === 'doing')) {
+    // The answer itself is often the last step, and a model does not tick it off after that.
+    if (!busy) step.status = turn.answered ? 'done' : 'todo';
+    else step.note = actionLines(step.tools, turn.calls).pop();
+  }
+  return { steps, actions: [] };
+}
+
+function actionLines(tools, calls) {
+  const groups = [];
+  for (const message of tools) {
+    const { name, ok } = message.meta;
+    if (!ok || OWN_PLACE.includes(name)) continue;
+    const detail = toolDetail(calls.get(message.meta.call_id));
+    const last = groups[groups.length - 1];
+    if (last?.name === name) last.details.add(detail);
+    else groups.push({ name, details: new Set([detail]) });
+  }
+  return groups.map(({ name, details }) => {
+    const [one, many] = ACTIONS[name] || [() => `Used ${name}`, () => `Used ${name}`];
+    return details.size === 1 ? one([...details][0]) : many(details.size);
+  });
+}
+
+function stepRow({ text, status, note }, raw) {
+  const mark = h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': STEP_MARKS[status][1] }, icon(STEP_MARKS[status][0], 18));
+  return h('div', { class: `projects-step is-${status}`, role: 'listitem' }, mark,
+    h('div', {}, h('span', { class: 'projects-step-text' }, text), note && h('small', {}, note), raw));
+}
+
+function startedThread(message) {
+  if (message.meta.name !== 'start_thread' || !message.meta.ok) return null;
+  return chatById(message.content.match(/ with id (\w+)/)?.[1]);
+}
+
+function startedRow(chat) {
+  return h('button', { type: 'button', class: 'projects-needs-open is-started', onclick: () => attempt(() => openThread(chat.id)) },
+    statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title)),
+    h('small', {}, isReady(chat) ? 'ready' : STATUS_LABELS[chat.status]), icon('right', 14));
+}
+
 function shownBy(message, call, chatId) {
   if (message.meta.name !== 'show_file' || !message.meta.ok) return null;
   try {
     const name = JSON.parse(call.function.arguments).name.split(/[\\/]/).pop().trim().slice(0, 80);
-    return _files.find(item => item.chat_id === chatId && item.name === name);
+    return _files.find(item => item.chat_id === chatId && item.name === name && item.kind !== 'sent');
   } catch {
     return null;
   }
 }
 
-function toolRow(message, calls, chatId) {
-  const call = calls.get(message.meta.call_id);
-  let detail = '';
+function toolDetail(call) {
   try {
     const values = JSON.parse(call?.function.arguments || '{}');
-    detail = values.path || values.name || values.title || values.text || '';
-  } catch { /* the model sent broken arguments, the output says so */ }
-  const file = shownBy(message, call, chatId);
-  if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+    return String(values.path || values.name || values.title || values.text || '');
+  } catch {
+    return ''; // the model sent broken arguments, the output says so
+  }
+}
+
+function toolRow(message, call) {
   return h('details', { class: message.meta.ok ? '' : 'is-failed' },
-    h('summary', {}, `${message.meta.name} ${detail}`),
+    h('summary', {}, `${message.meta.name} ${toolDetail(call)}`),
     h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
 }
 
@@ -434,21 +675,25 @@ function shownFile(file) {
 
 function needsLine(chat, why) {
   if (!why) return null;
-  const files = _files.filter(file => file.chat_id === chat.id).slice(0, 4);
+  const files = madeFiles().filter(file => file.chat_id === chat.id).slice(0, 4);
   return h('div', { class: 'projects-needs' },
     h('button', { type: 'button', class: 'projects-needs-open', onclick: () => attempt(() => openThread(chat.id)) },
       statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title), ` needs you: ${why}`), icon('right', 14)),
     h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
 }
 
-function messageNode(message, calls, chatId) {
-  if (message.role === 'tool') return toolRow(message, calls, chatId);
-  if (!message.content) return null;
+function messageNode(message) {
+  const pictures = (message.meta.pictures || []).map(({ id, name }) => {
+    const file = _files.find(item => item.id === id);
+    return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
+  });
+  if (!message.content && !pictures.length) return null;
   if (message.meta.from === 'github') {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
   return h('div', { class: `projects-message is-${message.role}` },
-    message.role === 'user' ? h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
+    pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
+    message.role === 'user' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
 
 // ── Loading ──
@@ -678,18 +923,19 @@ function renderThreads() {
   }
   if (body.dataset.layout === layout && body.childElementCount) return;
   body.dataset.layout = layout;
-  if (!list.length && !_files.length) {
+  const made = madeFiles();
+  if (!list.length && !made.length) {
     body.replaceChildren(h('div', { class: 'projects-empty' }, threads().length
       ? 'No open threads. The log keeps what you cleared.'
       : 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
     return;
   }
-  const newest = _files.slice(0, 3);
+  const newest = made.slice(0, 3);
   const isShown = name => !folded.includes(name);
   body.replaceChildren(
-    ...(newest.length ? [groupSection('Made by threads', _files.length, isShown('Made by threads'),
+    ...(newest.length ? [groupSection('Made by threads', made.length, isShown('Made by threads'),
       h('div', { class: 'projects-strip' }, newest.map(file => fileCard(file)),
-        _files.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
+        made.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
     ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => groupSection(name, chats.length, isShown(name),
       chats.map(chat => _rows.get(chat.id).node),
       name === 'Done' && canClear && h('button', {
@@ -728,7 +974,7 @@ function threadRow(id) {
         changes.dataset.count = count;
         changes.replaceChildren(...(count ? [icon('merge', 13), count] : []));
       }
-      const files = _files.filter(file => file.chat_id === id).slice(0, 3);
+      const files = madeFiles().filter(file => file.chat_id === id).slice(0, 3);
       const key = files.map(file => file.id).join();
       if (cards.dataset.key !== key) {
         cards.dataset.key = key;
@@ -915,7 +1161,7 @@ function fileContent(file) {
 }
 
 function filePreview(file, small) {
-  const holder = h('span', { class: `projects-preview is-${file.kind}${small ? ' is-small' : ''}` });
+  const holder = h('span', { class: `projects-preview is-${file.kind === 'page' ? 'page' : 'image'}${small ? ' is-small' : ''}` });
   if (file.kind === 'page' && !small) {
     const frame = h('iframe', { title: file.name, referrerPolicy: 'no-referrer' });
     frame.setAttribute('sandbox', 'allow-scripts');
@@ -945,7 +1191,7 @@ function renderFiles() {
   const body = part('body');
   body.replaceChildren(_files.length
     ? h('div', { class: 'projects-strip is-wrapped' }, _files.map(file => fileCard(file)))
-    : h('div', { class: 'projects-empty' }, 'Pictures and pages that a thread makes appear here.'));
+    : h('div', { class: 'projects-empty' }, 'Pictures and pages that a thread makes, and pictures that you send, appear here.'));
 }
 
 function openFile(file) {
@@ -1080,11 +1326,13 @@ function renderNewProject(body) {
 function renderNewThread(body) {
   const title = textInput('', { required: true, maxLength: 80 });
   const task = textArea('', 8, { required: true });
+  const tray = new PictureTray();
+  tray.listen(task);
   const model = modelSelect('', '', `${_project.thread_model || 'none chosen'}, from the project`);
-  form(body, 'New thread', [field('Title', title), field('Task', task), field('Model', model)], 'Start thread', async () => {
+  form(body, 'New thread', [field('Title', title), field('Task', task), tray.node, field('Model', model)], 'Start thread', async () => {
     const [endpoint_id, modelName] = readModel(model);
     const chat = await api(`/projects/${_project.id}/threads`, 'POST',
-      { title: title.value, task: task.value, endpoint_id, model: modelName });
+      { title: title.value, task: task.value, endpoint_id, model: modelName, pictures: tray.sent() });
     _chats.push(chat);
     await openThread(chat.id);
   });
