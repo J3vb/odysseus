@@ -23,6 +23,8 @@ services:
       - ./routes/odysseus_update_routes.py:/app/routes/odysseus_update_routes.py:ro
       - ./static/js/odysseusUpdate.js:/app/static/js/odysseusUpdate.js:ro
       - ./static/css/odysseus-update.css:/app/static/css/odysseus-update.css:ro
+      # Local models; scripts/companion_models.py runs them on Windows.
+      - ./routes/laptop_models_routes.py:/app/routes/laptop_models_routes.py:ro
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro
       - ./src/project_threads:/app/src/project_threads:ro

@@ -522,7 +522,9 @@ class Models:
             "engine": self._engine_state,
             "port": PORT,
             "free_bytes": shutil.disk_usage(self.folder).free,
-            "room_bytes": self._settings.get("room") or self._measure(),
+            # What one model could have with the others unloaded.
+            "room_bytes": self._measure()
+            + sum(model["memory"] or 0 for model in models if model["status"] in IN_MEMORY),
             "models": models,
             "found": [
                 {
