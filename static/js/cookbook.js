@@ -3423,7 +3423,7 @@ function _renderRecipes() {
     wrap._cleanupEnginePicker?.();
   });
   body.innerHTML = html;
-  mountLaptop(body, () => { _resetGpuToggleState(); _hwfitFetch(true); });
+  mountLaptop(body, (fresh) => { _resetGpuToggleState(); _hwfitFetch(fresh); });
   _wireTabEvents(body);
 
   // Auto-init What Fits

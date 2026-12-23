@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import companion_gguf as gguf
+import companion_gpu
 import companion_models as companion
 
 GB = 1 << 30
@@ -365,6 +366,39 @@ def test_new_engine_that_does_not_start_is_undone(models, monkeypatch):
     assert models.server.number == 100 and models.server.running
     assert models.engine.builds() == [100]
     assert "old one is back" in models.state()["error"]
+
+
+def test_update_says_what_happened(models, monkeypatch):
+    have(models, QWEN)
+    models.server.running = True
+    models.server.loaded = [QWEN]
+    monkeypatch.setattr(models.engine, "builds", lambda: [100])
+    monkeypatch.setattr(models.engine, "install", lambda on_change, cancelled: 100)
+    models.handle({"action": "update"})
+    assert models.state()["notice"] == "You already have the newest llama.cpp (100)."
+    assert models.server.loaded == [QWEN]
+    monkeypatch.setattr(models.engine, "install", lambda on_change, cancelled: 101)
+    models.handle({"action": "update"})
+    assert models.state()["notice"].startswith("llama.cpp is updated to 101. Your models were unloaded")
+    models.handle({"action": "nothing"})
+    assert models.state()["notice"] == ""
+
+
+def test_graphics_memory_is_divided_over_programs(tmp_path):
+    ours, hermes = tmp_path / "Odysseus" / "engine", tmp_path / "hermes"
+    programs = {
+        1: ours / "100" / "llama-server.exe",
+        2: ours / "100" / "llama-server.exe",
+        3: hermes / "runtimes" / "llama-server.exe",
+        4: tmp_path / "opera.exe",
+        5: tmp_path / "dwm.exe",
+        7: tmp_path / "small.exe",
+    }
+    lines = [("pid_1_luid_0x0_0x1_phys_0", GB), ("pid_1_luid_0x0_0x2_phys_0", GB), ("pid_2_luid", 5 * GB)]
+    lines += [("pid_3_x", 24 * GB), ("pid_4_x", GB), ("pid_5_x", GB), ("pid_6_x", GB), ("pid_7_x", 5), (None, 9)]
+    use = companion_gpu.split(companion_gpu.add_up(lines), programs.get, ours, hermes)
+    assert (use["ours"], use["hermes"]) == (7 * GB, 24 * GB)
+    assert use["others"] == [{"name": "Windows", "bytes": 2 * GB}, {"name": "opera", "bytes": GB}]
 
 
 def test_engine_is_unpacked_into_one_folder(tmp_path, monkeypatch):

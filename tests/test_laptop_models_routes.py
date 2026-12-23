@@ -153,6 +153,65 @@ def test_versions_are_shown_with_their_fit(world, monkeypatch):
     assert world.client.get("/api/laptop-models/versions?repo=x").status_code == 422
 
 
+def test_changed_versions_of_a_model_are_left_out():
+    found = [
+        "Mungert/DMind-3-GGUF",
+        "MaziyarPanahi/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF",
+        "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "unsloth/Llama-3.1-8B-Instruct-GGUF",
+    ]
+    assert routes.same_model(found, "meta-llama/Llama-3.1-8B-Instruct") == [found[4], found[3], found[1]]
+    assert routes.same_model(["bartowski/openai_gpt-oss-20b-GGUF"], "openai/gpt-oss-20b")
+
+
+def test_helper_files_are_not_versions():
+    names = ["eagle3-gpt-oss-20b-Q8_0.gguf", "gpt-oss-20b-MXFP4.gguf", "MTP/mtp-x-Q8_0.gguf"]
+    found = routes.group_versions([{"rfilename": name, "size": 1} for name in names])
+    assert [version["quant"] for version in found] == ["MXFP4"]
+
+
+def test_gguf_version_of_someone_else_is_found(world, monkeypatch):
+    async def files(repo):
+        if repo == "gone/M-GGUF":
+            raise routes.HTTPException(404)
+        name = "M-Q4_K_M.gguf" if repo == "good/M-GGUF" else "model.safetensors"
+        return [{"rfilename": name, "size": GB}]
+
+    async def others(repo):
+        return ["gone/M-GGUF", "empty/M-GGUF", "good/M-GGUF"] if repo == "maker/M" else []
+
+    monkeypatch.setattr(routes, "hub_files", files)
+    monkeypatch.setattr(routes, "gguf_repos", others)
+    found = world.client.get("/api/laptop-models/versions", params={"repo": "maker/M"}).json()
+    assert (found["repo"], found["versions"][0]["quant"]) == ("good/M-GGUF", "Q4_K_M")
+    nothing = world.client.get("/api/laptop-models/versions", params={"repo": "maker/N"}).json()
+    assert (nothing["repo"], nothing["versions"]) == ("maker/N", [])
+
+
+def test_moving_chats_needs_a_running_server(world):
+    moved = []
+
+    class Switch:
+        def count_elsewhere(self, url, models):
+            return {"server": "Hermes", "models": models, "projects": 1, "chats": 0}
+
+        def move_here(self, url, models):
+            moved.append((url, models))
+
+    world.models._switch = Switch()
+    (world.folder / "key").write_text("secret")
+    assert world.client.post("/api/laptop-models/move-here").status_code == 409
+    world.tell(server="stopped")
+    assert world.client.get("/api/laptop-models").json()["elsewhere"] is None
+    world.now += 1
+    world.tell(time=2)
+    found = world.client.get("/api/laptop-models").json()["elsewhere"]
+    assert found["server"] == "Hermes"
+    assert world.client.post("/api/laptop-models/move-here").status_code == 200
+    assert moved == [("http://host.docker.internal:18460/v1", found["models"])]
+
+
 def test_cookbook_ranks_for_the_laptop_only_while_companion_runs(world):
     container = {"has_gpu": False, "gpu_vram_gb": 0, "total_ram_gb": 31.3, "cpu_cores": 20}
     assert world.models.hardware(container) is container
