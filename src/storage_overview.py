@@ -10,6 +10,7 @@ import uuid
 from typing import Optional
 
 from src.project_threads.git_ops import GitError
+from src.project_threads.runner import MIN_FREE_BYTES
 from src.project_threads.store import ACTIVE_STATUSES
 
 LAPTOP_FILE = "laptop-meter.json"
@@ -154,7 +155,7 @@ class Storage:
             "rest": sizes["rest"],
         }
         return {"disk": disk_space(self._data), "parts": parts, "used": sum(size or 0 for size in parts.values()),
-                "model_count": len(models), "projects": shown,
+                "model_count": len(models), "projects": shown, "least_free": MIN_FREE_BYTES,
                 "spare": {"count": len(spare), "size": sum(thread["size"] for thread in spare)}}
 
     async def clean_up(self, owner: str) -> dict:

@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 from collections import namedtuple
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -272,3 +273,36 @@ def test_companion_measures_the_disk_and_the_backups(tmp_path):
     (tmp_path / "odysseus-backups" / "update-1.tar").write_bytes(b"12345")
     disk = laptop_meter.read_disk(output)
     assert disk["backups"] == 5 and 0 < disk["free"] <= disk["total"]
+
+
+def test_the_page_writes_numbers_the_same_way_everywhere():
+    source = (Path(__file__).resolve().parents[1] / "static/js/usageStorage.js").read_text(encoding="utf-8")
+    helpers = source[source.index("function money("):source.index("// ── Loading ──")]
+    script = helpers + """
+    const GB = 1024 ** 3;
+    console.log(JSON.stringify([
+      [0, 0.004, 0.019, 1234.5].map(money), [0.004, 0.015, 0.15].map(axisMoney),
+      [0, 999, 1000, 999_400, 999_600, 31_100_000].map(tokens),
+      [0, 1000, 5 * 1024 ** 2, 0.97 * GB, 52 * GB, 953 * GB].map(size),
+      [0, 0.003, 1.18, 1.6, 9, 10].map(roundTop),
+      [barLabel('2026-12-20', 1), barLabel('2026-10-28', 7)],
+    ]));
+    """
+    result = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    cash, axis, count, disk, top, day = json.loads(result.stdout)
+    assert cash == ["$0.00", "less than $0.01", "$0.02", "$1,234.50"]
+    assert axis == ["$0.004", "$0.015", "$0.15"]
+    assert count == ["0", "999", "1K", "999K", "1.0M", "31.1M"]
+    assert disk == ["0 MB", "less than 1 MB", "5 MB", "1.0 GB", "52.0 GB", "953 GB"]
+    assert top == pytest.approx([1, 0.003, 1.5, 2, 10, 10])
+    assert day == ["Sun 20 Dec", "28 Oct to 3 Nov"]
+
+
+def test_every_new_file_reaches_the_container():
+    root = Path(__file__).resolve().parents[1]
+    mounts = (root / "docker-compose.override.yml").read_text(encoding="utf-8")
+    page = (root / "static/index.html").read_text(encoding="utf-8")
+    for name in ("src/local_usage.py", "src/storage_overview.py", "routes/usage_storage_routes.py",
+                 "static/js/usageStorage.js", "static/css/usage-storage.css"):
+        assert (root / name).is_file() and f"./{name}:/app/{name}:ro" in mounts
+    assert "/static/js/usageStorage.js" in page and 'id="usage-storage-btn"' in page and 'id="rail-usage-storage"' in page

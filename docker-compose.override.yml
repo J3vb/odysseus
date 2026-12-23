@@ -36,3 +36,5 @@ services:
       - ./src/local_usage.py:/app/src/local_usage.py:ro
       - ./src/storage_overview.py:/app/src/storage_overview.py:ro
       - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro
+      - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
+      - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
