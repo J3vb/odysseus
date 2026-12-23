@@ -31,6 +31,12 @@ services:
       # Tested on the laptop, 2026-12-23: google, brave and duckduckgo refuse automated searches and bing gives
       # unrelated results. These two answer well.
       - SEARXNG_GENERAL_ENGINES=duckduckgo web,seznam
+      # The same page with https, so other computers at home can use the microphone. See src/home_https.py.
+      - ODYSSEUS_HTTPS_PORT=${APP_HTTPS_PORT:-7012}
+      # http and https share one login, so its cookie has to work on both.
+      - SECURE_COOKIES=${SECURE_COOKIES:-false}
+    ports:
+      - "${APP_BIND:-127.0.0.1}:${APP_HTTPS_PORT:-7012}:7012"
     volumes:
       - ./src/agent_loop.py:/app/src/agent_loop.py:ro
       - ./src/llm_core.py:/app/src/llm_core.py:ro
@@ -83,6 +89,8 @@ services:
       - ./static/js/projectVoice.js:/app/static/js/projectVoice.js:ro
       - ./static/js/projectVoiceSound.js:/app/static/js/projectVoiceSound.js:ro
       - ./static/css/project-voice.css:/app/static/css/project-voice.css:ro
+      - ./src/home_https.py:/app/src/home_https.py:ro
+      - ./routes/home_https_routes.py:/app/routes/home_https_routes.py:ro
 
   thread-commands:
     <<: *thread-commands
