@@ -1,6 +1,7 @@
 /* Local models: the Laptop tab and "This laptop" in the Download tab of the Cookbook. */
 .cookbook-group[data-backend-group="Laptop"]:not(.hidden), .lm-cards { display: flex; flex-direction: column; flex: 0 0 auto; gap: 20px; min-height: min-content; }
 .cookbook-group[data-backend-group="Laptop"] .admin-card { flex: 0 0 auto; margin: 0; }
+#laptop-pictures:empty { display: none; }
 .lm-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 .lm-head h2 { margin: 0; padding: 0; line-height: 1.2; }
 .lm-space { flex: 1; }

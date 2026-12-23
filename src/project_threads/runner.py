@@ -17,6 +17,7 @@ from .commands import RUN_COMMAND, Commands, WaitForUser
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
+from .pictures import Pictures
 from .pulls import Busy, PullRequests
 from .schedules import Schedules
 from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store, is_resolved
@@ -137,6 +138,7 @@ class Runner:
         self.pulls = PullRequests(self, connect)
         self.github_login = GithubLogin(store, connect)
         self.commands = Commands(self)
+        self.pictures = Pictures(self)
         self.schedules = Schedules(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
@@ -372,7 +374,8 @@ class Runner:
         except WaitForUser:
             await self._commit_leftovers(chat, "before a question")
             command = self.commands.asked(self.store.get_chat(chat_id))["command"]
-            self._finish(chat, WAITING, f"Wants to run a command: {command}")
+            self._finish(chat, WAITING, f"Wants to run a command: {command}" if command else
+                         "Waits for free memory to make pictures. It goes on by itself.")
         except asyncio.CancelledError:
             await asyncio.shield(self._commit_leftovers(chat, "stopped"))
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
@@ -487,7 +490,8 @@ class Runner:
                     extra.append(library.prompt_part(documents))
                 if can_run:
                     extra += self.commands.home.prompt(project, kind)
-                tools = schemas + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else [])
+                tools = schemas + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
+                    self.pictures.schemas(kind))
                 system = {"role": "system", "content": context.system_prompt(project, kind, can_run, extra)}
                 stored = self.store.list_messages(chat_id)
                 note = _plan_note(stored) if kind == "thread" else ""
@@ -529,11 +533,15 @@ class Runner:
                     raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
                 if function["name"] != "update_steps":
                     seen = {key: count for key, count in seen.items() if not key.startswith("update_steps")}
+                made: list[dict] = []
+                started = time.monotonic()
                 if asked:
                     result, ok = "Error: not done, the user has to answer your question first.", False
                 else:
-                    result, ok = await self._call_tool(project, chat, files, web, added, call)
+                    result, ok = await self._call_tool(project, chat, files, web, added, call, made)
                 meta = {"call_id": call["id"], "name": function["name"], "ok": ok}
+                if made:
+                    meta.update(pictures=made, seconds=round(time.monotonic() - started))
                 if ok and function["name"] == "update_steps":
                     meta["steps"] = clean_steps(parse_arguments(function["arguments"])["steps"])
                 if ok and function["name"] == "read_project_file":
@@ -632,7 +640,7 @@ class Runner:
         } for index, call in enumerate(calls)]
 
     async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
-                         added: library.LibraryTools, call: dict) -> tuple[str, bool]:
+                         added: library.LibraryTools, call: dict, made: list[dict]) -> tuple[str, bool]:
         function, ok = call["function"], True
         name = function["name"]
         self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
@@ -645,6 +653,9 @@ class Runner:
                 result = await asyncio.to_thread(added.call, name, arguments)
             elif name in web.names:
                 result = await web.call(name, arguments)
+            elif name in self.pictures.names:
+                result, pictures = await self.pictures.call(project, chat, files, call, arguments)
+                made.extend(pictures)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif name == "update_steps" and chat["kind"] == "thread":

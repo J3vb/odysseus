@@ -876,6 +876,9 @@ app.include_router(setup_laptop_meter_routes())
 from routes.laptop_models_routes import setup_laptop_models_routes
 app.include_router(setup_laptop_models_routes())
 
+from routes.laptop_pictures_routes import setup_laptop_pictures_routes
+app.include_router(setup_laptop_pictures_routes())
+
 from routes.usage_storage_routes import default_usage, setup_usage_storage_routes
 local_usage = default_usage()
 app.include_router(setup_usage_storage_routes(local_usage, project_thread_router.runner))

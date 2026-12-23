@@ -365,6 +365,11 @@ body.projects-open .chat-container { display: none; }
 .projects-strip { display: flex; gap: 12px; overflow-x: auto; }
 .projects-strip:empty { display: none; }
 .projects-messages > .projects-card { align-self: flex-start; }
+.projects-made { display: grid; gap: 10px; }
+.projects-made.is-many { grid-template-columns: 1fr 1fr; align-items: start; }
+.projects-made .projects-card { width: auto; max-width: 420px; }
+.projects-made .projects-preview.is-small { height: auto; min-height: 82px; }
+.projects-made .projects-preview.is-small img { height: auto; }
 .projects-strip.is-wrapped { flex-wrap: wrap; }
 .projects-card {
   width: 148px;
