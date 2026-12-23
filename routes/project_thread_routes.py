@@ -31,11 +31,13 @@ from src.tool_security import owner_is_admin_or_single_user
 
 _MAX_TEXT = 100_000
 _MAX_PICTURE_BYTES = 5_000_000
+MAX_GOAL_CHARS = 4_000
 NOT_FOUND = "This repository was not found. For a private one, connect GitHub in the settings of Odysseus first."
 
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    goal: str = Field(default="", max_length=MAX_GOAL_CHARS)
     repo_path: str = Field(default="", max_length=1000)
     branch: str = Field(default="", max_length=200)
     endpoint_id: str = Field(default="", max_length=100)
@@ -48,6 +50,9 @@ class ProjectUpdate(BaseModel):
     main_model: Optional[str] = Field(default=None, max_length=300)
     thread_endpoint_id: Optional[str] = Field(default=None, max_length=100)
     thread_model: Optional[str] = Field(default=None, max_length=300)
+    main_thinking: Optional[Literal["on", "off"]] = None
+    thread_thinking: Optional[Literal["on", "off"]] = None
+    goal: Optional[str] = Field(default=None, max_length=MAX_GOAL_CHARS)
     instructions: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
     overview: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
 
@@ -147,6 +152,7 @@ class ChatUpdate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=300)
     title: Optional[str] = Field(default=None, max_length=80)
     resolved: Optional[bool] = None
+    thinking: Optional[Literal["on", "off"]] = None
 
 
 class Schedule(BaseModel):
@@ -253,7 +259,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     def show_project(project: dict) -> dict:
         always, never = commands.rules_of(project)
-        return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections"))},
+        return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections", "messages_"))},
                 "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
                              "always": always, "never": never, "home": bool(project["commands_home"]),
                              "addresses": service().store.home_addresses(),
@@ -283,7 +289,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     def show_chat(chat: dict) -> dict:
         shown = {key: chat[key] for key in (
-            "id", "kind", "title", "error", "endpoint_id", "model", "branch", "summary", "change_count",
+            "id", "kind", "title", "error", "endpoint_id", "model", "thinking", "branch", "summary", "change_count",
             "created_at", "updated_at")}
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
@@ -294,8 +300,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             if chat["status"] == WAITING and asked and not asked.get("kind") else None
         shown["memory"] = service().pictures.shown(chat)
         shown["connection"] = service().connections.question(chat)
+        shown["outgoing"] = service().messages.question(chat)
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
-        shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""),
+        shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""), "project": item["meta"].get("project"),
                            "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
                           for item in json.loads(chat["inbox"])]
         live = service().live.get(chat["id"])
@@ -592,6 +599,31 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().connections.forget_always(project_id, server, tool)
         return {"always": service().connections.always(service().store.get_project(project_id))}
 
+    @router.post("/chats/{chat_id}/outgoing")
+    async def answer_outgoing(request: Request, chat_id: str, body: CommandAnswer):
+        """The user decides about a message to another project."""
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().messages.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/projects/{project_id}/messages")
+    def message_rules(request: Request, project_id: str):
+        """If this project and the others can write to each other, and which ones never ask any more."""
+        return service().messages.shown(project_for(request, project_id))
+
+    @router.put("/projects/{project_id}/messages")
+    def switch_messages(request: Request, project_id: str, body: Switch):
+        service().messages.switch(project_for(request, project_id), body.on)
+        return service().messages.shown(project_for(request, project_id))
+
+    @router.delete("/projects/{project_id}/messages/{other_id}")
+    def forget_allowed_project(request: Request, project_id: str, other_id: str):
+        service().messages.forget_always(project_for(request, project_id), other_id)
+        return service().messages.shown(project_for(request, project_id))
+
     @router.post("/projects/{project_id}/suggestions")
     async def start_suggestion(request: Request, project_id: str, body: Suggestion):
         """Start one thread that the main chat proposed, or all of them."""
@@ -680,7 +712,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except (GitError, GithubError) as exc:
             raise HTTPException(400, redact(str(exc))) from exc
         project = service().store.create_project(
-            owner, name, repo, branch, project_id,
+            owner, name, repo, branch, project_id, goal=body.goal.strip(),
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
         if service().store.github_login(owner):
@@ -692,6 +724,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                     # The project works without pull requests too, so this only leaves a note.
                     if linked:
                         service().store.update_project(project_id, github_note=redact(str(exc)))
+        if body.goal.strip():
+            remember_typed(service().store, project_id, body.goal)
+            if body.model:
+                service().begin(project)
         return show_project(service().store.get_project(project_id))
 
     @router.get("/projects/{project_id}")
@@ -908,6 +944,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if body.endpoint_id is not None and body.model is not None:
             await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
             store.mark_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
+        if body.thinking is not None and chat["kind"] == "thread":
+            store.mark_chat(chat_id, thinking=body.thinking)
         if body.title is not None:
             title = " ".join(body.title.split())
             if not title:

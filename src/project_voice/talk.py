@@ -367,6 +367,8 @@ class Conversation:
                 self._waits_for_main = False
                 self._news.append(f"The main chat stopped: {main['error']}" if main["status"] in ("error", "stopped") else
                                   f"The main chat asks the user: {self._question(main)}" if main["status"] == ASKING else
+                                  "The main chat wants to send a message to another project. The user can read it on the screen, "
+                                  "and allow or refuse it there." if main["status"] == WAITING else
                                   f"The main chat answered: {self._last_answer(self._main_id)[:3000]}")
             self._pass_on()
         states = self._thread_states()

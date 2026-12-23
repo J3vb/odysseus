@@ -172,6 +172,13 @@ _ADDED_COLUMNS = (
     ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
     ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "goal", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "main_thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("projects", "thread_thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("projects", "messages_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "messages_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -397,8 +404,8 @@ class Store:
         now = time.time()
         with self._db() as db:
             db.execute(
-                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, connections, created_at, updated_at) "
-                "SELECT ?, id, 'thread', ?, ?, ?, connections, ?, ? FROM projects WHERE id = ?",
+                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, connections, thinking, created_at, updated_at) "
+                "SELECT ?, id, 'thread', ?, ?, ?, connections, thread_thinking, ?, ? FROM projects WHERE id = ?",
                 (chat_id, title, endpoint_id, model, now, now, project_id))
         return self.get_chat(chat_id)
 
@@ -428,6 +435,10 @@ class Store:
             rows = db.execute("SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
                               "WHERE c.status = ? AND p.archived_at = 0", (WAITING,)).fetchall()
         return [dict(row) for row in rows]
+
+    def chats_with_inbox(self) -> list[str]:
+        with self._db() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM chats WHERE inbox != '[]' AND kind = 'main'")]
 
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
@@ -596,7 +607,7 @@ class Store:
                 "p.id AS project_id, p.name AS project, CASE c.kind WHEN 'main' THEN '' ELSE c.id END AS chat_id, "
                 "m.content AS text, m.created_at AS at FROM messages m JOIN chats c ON c.id = m.chat_id "
                 "JOIN projects p ON p.id = c.project_id WHERE p.owner = :owner AND m.role IN ('user', 'assistant') "
-                "AND m.meta NOT LIKE '%\"from\": \"github\"%' AND m.content LIKE :found ESCAPE '\\' "
+                "AND m.meta NOT LIKE '%\"from\": \"github\"%' AND m.meta NOT LIKE '%\"from\": \"start\"%' AND m.content LIKE :found ESCAPE '\\' "
                 "ORDER BY m.id DESC LIMIT :rest",
                 {"owner": owner, "found": found, "rest": limit - len(rows)}).fetchall()
         return [dict(row) for row in rows]

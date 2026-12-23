@@ -129,7 +129,7 @@ MAIN_TOOLS = [
     _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
-        "overview": _text("One page with the goal, the decisions and the current state")}, ("overview",)),
+        "overview": _text("One page with the decisions and the current state")}, ("overview",)),
 ]
 
 
