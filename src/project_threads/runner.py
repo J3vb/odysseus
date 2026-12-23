@@ -280,18 +280,46 @@ class Runner:
         title, task = " ".join(title.split())[:80], task.strip()
         if not title or not task:
             raise ToolError("A thread needs a title and a task")
-        self._check_archive(project["id"])
-        code = self.store.in_folder(project, folder)
-        if code is None or code["removed_at"]:
-            raise ToolError("This code folder is not in the project any more")
+        self._check_place(project, folder)
         waiting = [chat for chat in self.store.list_chats(project["id"])
                    if chat["kind"] == "thread" and chat["status"] in ACTIVE_STATUSES]
         if len(waiting) >= MAX_WAITING_THREADS:
             raise ToolError(f"There are already {len(waiting)} threads working or waiting")
         self.check_space()
+        chat = self._new_thread(project, title, endpoint_id, model, folder)
+        self.send(chat["id"], task, meta, pictures)
+        return self.store.get_chat(chat["id"])
+
+    def _check_place(self, project: dict, folder: str) -> None:
+        self._check_archive(project["id"])
+        code = self.store.in_folder(project, folder)
+        if code is None or code["removed_at"]:
+            raise ToolError("This code folder is not in the project any more")
+
+    def _new_thread(self, project: dict, title: str, endpoint_id: str, model: str, folder: str) -> dict:
         chat = self.store.create_thread(project["id"], title, endpoint_id, model, folder)
         self.store.update_chat(chat["id"], branch=f"odysseus/{_slug(title)}-{chat['id'][:6]}")
-        self.send(chat["id"], task, meta, pictures)
+        return chat
+
+    def move_here(self, project: dict, title: str, messages: Iterable[dict], folder: str = "") -> dict:
+        """Go on with a normal chat as a thread, see normal_chat.py. It starts when the user sends the next message."""
+        self._check_place(project, folder)
+        self.check_space()
+        chat = self._new_thread(project, title[:80] or "Moved chat", "", "", folder)
+        now, moved = time.time(), []
+        try:
+            for message in messages:
+                kind = "sent" if message["role"] == "user" else "image"
+                pictures = [self.store.add_picture(project["id"], chat["id"], *picture, kind) for picture in message["pictures"]]
+                moved.append({"role": message["role"], "content": message["content"], "created_at": message["created_at"] or now,
+                              "meta": {**message["meta"], "moved": now, **({"pictures": pictures} if pictures else {})}})
+            if not moved:
+                raise ToolError("This chat has no messages to move")
+            self.store.add_older_messages(chat["id"], moved)
+        except BaseException:
+            self.store.delete_thread(chat["id"])
+            raise
+        self.store.log(project["id"], chat["id"], "moved", text=f"{len(moved)} messages of a normal chat")
         return self.store.get_chat(chat["id"])
 
     def _launch(self, chat: dict) -> None:
@@ -585,8 +613,10 @@ class Runner:
                 room = budget - context.estimate_tokens([system]) - (offer.tokens if offer else 0)
                 pictures = await self._pictures(stored, room, target)
                 while True:
-                    history = context.fit(context.to_model_messages(stored, pictures.get),
-                                          room - len(pictures) * context.PICTURE_TOKENS)
+                    moved, own = context.split_moved(stored)
+                    older = context.to_model_messages(moved, pictures.get)
+                    history = context.fit([*older, *context.to_model_messages(own, pictures.get)],
+                                          room - len(pictures) * context.PICTURE_TOKENS, len(older))
                     if note:
                         history = context.with_note(history, note)
                     request = (project, chat, target, [system, *history], tools, answer_tokens, step)
