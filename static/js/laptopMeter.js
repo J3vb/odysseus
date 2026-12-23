@@ -10,6 +10,9 @@ const WARNING_ICON = '<svg class="laptop-meter-warning" hidden aria-hidden="true
 
 const ROWS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM']];
 const DETAILS = [['cpu', 'CPU'], ['gpu', 'GPU'], ['ram', 'RAM'], ['gpu_memory', 'GPU memory']];
+const NOT_RUNNING = 'Not updating: Odysseus Companion is not running';
+const SIGN_IN_AGAIN = 'Not updating: sign in to Odysseus again';
+const UNREACHABLE = 'Not updating: Odysseus cannot be reached';
 
 let button;
 let railButton;
@@ -142,6 +145,15 @@ function closePanel() {
   releaseEscape = null;
 }
 
+function setStale(reason) {
+  for (const element of [button, railButton]) {
+    element.classList.toggle('stale', Boolean(reason));
+    element.title = reason || '';
+    element.setAttribute('aria-label', reason || 'Laptop use');
+  }
+  panel.querySelector('h2').textContent = reason ? 'Laptop (not updating)' : 'Laptop';
+}
+
 function render(stats) {
   const parts = describe(stats);
   for (const [key] of ROWS) {
@@ -172,16 +184,18 @@ function render(stats) {
   }
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
-  const label = stats.stale ? 'Laptop use, not updating' : `Laptop use: ${spoken.join(', ')}`;
-  const notRunning = 'Not updating: Odysseus Companion is not running';
-  button.title = stats.stale ? notRunning : '';
-  railButton.title = stats.stale ? notRunning : spoken.join('\n');
-  for (const element of [button, railButton]) {
-    element.setAttribute('aria-label', label);
-    element.classList.toggle('stale', stats.stale);
-    element.hidden = false;
+  setStale(stats.stale ? NOT_RUNNING : '');
+  if (!stats.stale) {
+    const label = `Laptop use: ${spoken.join(', ')}`;
+    for (const element of [button, railButton]) element.setAttribute('aria-label', label);
+    railButton.title = spoken.join('\n');
+  } else {
+    for (const [key] of ROWS) {
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+    }
   }
-  panel.querySelector('h2').textContent = stats.stale ? 'Laptop (not updating)' : 'Laptop';
+  for (const element of [button, railButton]) element.hidden = false;
 }
 
 async function poll() {
@@ -189,18 +203,27 @@ async function poll() {
   let next = POLL_MS;
   try {
     const response = await fetch('/api/laptop-meter');
-    if (response.status === 401 || response.status === 403) return;
+    if (response.status === 401 || response.status === 403) {
+      setStale(SIGN_IN_AGAIN);
+      schedule(POLL_MS * 10);
+      return;
+    }
     const stats = response.ok ? await response.json() : { available: false };
     if (stats.available) {
       render(stats);
     } else {
       closePanel();
+      setStale('');
       button.hidden = true;
       railButton.hidden = true;
       next = POLL_MS * 10;
     }
   } catch {
-    for (const element of [button, railButton]) element.classList.add('stale');
+    setStale(UNREACHABLE);
+    for (const [key] of ROWS) {
+      button.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+      railButton.querySelector(`[data-key="${key}"] [data-value]`).textContent = '--';
+    }
   }
   schedule(next);
 }
