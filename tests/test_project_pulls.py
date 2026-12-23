@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.project_threads import models, pulls
-from src.project_threads.git_ops import Git, GitError
+from src.project_threads.git_ops import Git, GitError, OutOfStep
 from src.project_threads.github import Github, GithubError, clean_repo, shorten_log
 from src.project_threads.github_login import GithubLogin
 from src.project_threads.runner import Runner
@@ -323,6 +323,33 @@ async def test_own_work_is_set_aside_and_the_thread_goes_on(world, send):
     assert not runner.store.get_project(project["id"])["github_note"]
 
 
+async def test_two_projects_can_share_a_code_folder(world):
+    runner, project, _, github, repo = world
+    first = await linked(world)
+    second = runner.store.create_project("me", "Second", str(repo), "custom")
+    await runner.pulls.link(second, "me/code")
+    runner.store.update_project(second["id"], auto_merge=1)
+    second = runner.store.get_project(second["id"])
+    # The same title and the same file, in both projects at once.
+    one = await work(world, first, "Same", call("edit_file", path="app.py", old_text="one", new_text="1"))
+    two = await work(world, second, "Same", call("edit_file", path="app.py", old_text="three", new_text="3"))
+    assert one["branch"] != two["branch"] and runner.clone_path(one) != runner.clone_path(two)
+    assert (await look(world, one))["pr_state"] == "merged"
+    assert (await look(world, two))["pr_state"] == "testing"  # once more, with the work of the first project
+    assert (await look(world, two))["pr_state"] == "merged"
+    assert (repo / "app.py").read_text() == "1\ntwo\n3\n"
+
+    # Own work in the folder stops both, and is solved for both at once.
+    own_commit(repo)
+    blocked = [await work(world, item, "More", call("write_file", path=f"{index}.txt", content="x\n"))
+               for index, item in enumerate((first, second))]
+    assert [chat["pr_problem"] for chat in blocked] == ["folder", "folder"]
+    runner.pulls._tell(second, OutOfStep("out of step"))
+    await runner.pulls.solve(first, False)
+    assert [runner.store.get_chat(chat["id"])["pr_state"] for chat in blocked] == ["testing", "testing"]
+    assert not runner.store.get_project(second["id"])["github_note"]
+
+
 async def test_own_work_with_a_conflict_or_a_key_stays_with_the_user(world):
     runner, _, _, github, repo = world
     project = await linked(world, auto=False)
@@ -598,7 +625,8 @@ def test_api_clones_a_link_and_connects_it(client, world):
     api, _, shared = client
     base = "/api/project-threads"
     found = api.get(base + "/github/branches", params={"repo": "https://github.com/me/code"}).json()
-    assert found == {"repo": "me/code", "branches": ["custom"], "default": "custom", "folder": str(shared / "code")}
+    assert found == {"repo": "me/code", "branches": ["custom"], "default": "custom", "folder": str(shared / "code"),
+                     "exists": False}
     body = {"name": "X", "repo_path": "https://github.com/me/code", "branch": "custom"}
     project = api.post(base + "/projects", json=body).json()
     assert (project["repo_path"], project["base_branch"]) == (str(shared / "code"), "custom")
@@ -647,9 +675,9 @@ def test_api_connects_a_folder_to_its_own_repository(client, world):
     both = {"origin": "https://github.com/makers/code.git", "fork": "git@github.com:me/code.git"}
     project = create(folder("both", **both))
     assert project["github_repo"] == "me/code" and project["github_note"] == ""
-    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["makers/code", "me/code"]}
+    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["makers/code", "me/code"], "no_code": False}
     git(shared / "both", "config", "branch.custom.remote", "fork")
-    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["me/code", "makers/code"]}
+    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["me/code", "makers/code"], "no_code": False}
     # Nothing to connect to is no problem and gives no message.
     for path in (folder("other", origin="https://gitlab.example/me/code.git"),
                  folder("theirs", origin="https://github.com/makers/code"), folder("alone")):
@@ -657,6 +685,108 @@ def test_api_connects_a_folder_to_its_own_repository(client, world):
         assert project["github_repo"] == "" and project["github_note"] == ""
     who["name"] = "other"
     assert api.get(f"{base}/{project['id']}/github").status_code == 404
+
+
+def test_api_gives_a_project_without_code_the_folder_of_the_repository(client, world):
+    api, _, shared = client
+    base, github = "/api/project-threads/projects", world[3]
+    git(github.folder, "branch", "dev", "custom")
+
+    def create(**fields):
+        return api.post(base, json={"name": "X", **fields}).json()
+
+    empty = create()
+    link = f"{base}/{empty['id']}/github"
+    assert empty["base_branch"] == "main" and api.get(link).json() == {"repositories": [], "no_code": True}
+    # The branch of the makers is refused before anything is cloned.
+    answer = api.post(link, json={"repo": "me/code", "branch": "dev"})
+    assert answer.status_code == 400 and "belongs to the makers" in answer.json()["detail"]
+    assert not os.listdir(shared)
+    project = api.post(link, json={"repo": "me/code", "branch": "custom"}).json()
+    assert (project["repo_path"], project["base_branch"], project["github_repo"]) == (str(shared / "code"), "custom", "me/code")
+    # A second one finds the folder that is there, and its branch.
+    git(shared / "code", "remote", "set-url", "origin", "https://github.com/me/code.git")
+    found = api.get("/api/project-threads/github/branches", params={"repo": "me/code"}).json()
+    assert found["default"] == "custom" and found["exists"]
+    second = create()
+    project = api.post(f"{base}/{second['id']}/github", json={"repo": "me/code"}).json()
+    assert (project["repo_path"], project["base_branch"]) == (str(shared / "code"), "custom")
+    assert api.get(f"{base}/{second['id']}/github").json()["no_code"] is False
+
+
+def test_api_orders_projects(client, world):
+    api, who, _ = client
+    base = "/api/project-threads/projects"
+    first = world[1]["id"]
+    second, third = [api.post(base, json={"name": name}).json()["id"] for name in ("Second", "Third")]
+
+    def order():
+        return [item["id"] for item in api.get(base).json()["projects"]]
+
+    assert order() == [third, second, first]  # the last used one on top, until the user moves one
+    answer = api.put(base + "/order", json={"ids": [first, "unknown", third]}).json()
+    assert [item["id"] for item in answer["projects"]] == order() == [first, third, second]
+    api.patch(f"{base}/{second}", json={"name": "Used"})
+    assert order() == [first, third, second]
+    new = api.post(base, json={"name": "New"}).json()["id"]
+    assert order() == [new, first, third, second]
+    who["name"] = "other"
+    api.put(base + "/order", json={"ids": [second, first]})
+    who["name"] = "me"
+    assert order() == [new, first, third, second]
+
+
+async def test_a_deleted_project_is_gone_and_the_code_stays(world):
+    runner, _, fake, github, repo = world
+    project = await linked(world, auto=False)
+    other = runner.store.create_project("me", "Other", str(repo), "custom")
+    kept = runner.start_thread(other, "Stays", "do it")
+    await settle(runner)
+    chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
+    runner.store.show_file(project["id"], chat["id"], "a.html", "page", b"x")
+    shown = runner.store.shown_path(runner.store.list_shown_files(project["id"])[0]["id"])
+    before = git(repo, "rev-parse", "HEAD")
+    busy = runner.start_thread(project, "Busy", "do it")
+    assert busy["id"] in runner._tasks
+    await runner.delete_project(project)
+    store = runner.store
+    assert store.get_project(project["id"]) is None and store.get_chat(chat["id"]) is None and not runner._tasks
+    assert not store.list_messages(chat["id"]) and not store.list_log(project["id"]) and not store.usage(project["id"])
+    assert not os.path.exists(shown) and not os.path.exists(os.path.join(store.folder, "threads", project["id"]))
+    assert git(repo, "rev-parse", "HEAD") == before and (repo / "app.py").exists()
+    assert github.pulls[1]["state"] == "open" and github.head(chat["branch"])
+    assert store.get_chat(kept["id"]) and store.list_messages(kept["id"])
+    await runner.pulls.check(chat["id"])  # a look that was already waiting
+
+
+def test_api_deletes_a_project(client, world):
+    api, who, _ = client
+    base, store = "/api/project-threads/projects", world[0].store
+    empty = api.post(base, json={"name": "Empty"}).json()["id"]
+    used = api.post(base, json={"name": "Used"}).json()["id"]
+    folders = [Path(store.folder, "repos", item) for item in (empty, used)]
+    (folders[1] / "mine.txt").write_text("mine")
+    who["name"] = "other"
+    assert api.delete(f"{base}/{empty}").status_code == 404
+    who["name"] = "me"
+    assert [api.delete(f"{base}/{item}").status_code for item in (empty, used)] == [200, 200]
+    assert not folders[0].exists() and (folders[1] / "mine.txt").exists()
+    assert api.get(f"{base}/{empty}").status_code == 404
+
+
+def test_api_does_not_connect_other_code(client, world):
+    api, _, shared = client
+    base, runner = "/api/project-threads/projects", world[0]
+    empty = api.post(base, json={"name": "X"}).json()
+    folder = os.path.join(runner.store.folder, "repos", empty["id"])
+    Path(folder, "mine.txt").write_text("mine")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "mine")
+    git(folder, "branch", "-m", "custom")
+    runner.store.move_project(empty["id"], folder, "custom")
+    answer = api.post(f"{base}/{empty['id']}/github", json={"repo": "me/code", "branch": "custom"})
+    assert answer.status_code == 400 and "holds something else" in answer.json()["detail"]
+    assert api.get(f"{base}/{empty['id']}").json()["project"]["repo_path"].endswith(empty["id"])
 
 
 def test_api_solves_own_work(client, world):

@@ -5,13 +5,16 @@ Odysseus runs in Docker and only sees the memory of WSL, not that of Windows or
 the GPU. This helper runs on Windows itself and needs nothing but Python and
 nvidia-smi. It also shows an icon next to the Windows clock. Start it with
 scripts/install-laptop-meter.ps1. While the icon shows, it also looks for updates of
-Odysseus (companion_updates.py).
+Odysseus (companion_updates.py), runs the local models (companion_models.py) and voice
+(companion_voice.py), makes pictures (companion_pictures.py), shows notifications about
+threads and keeps the laptop awake while they work (companion_projects.py).
 """
 
 import argparse
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +24,7 @@ from pathlib import Path
 
 INTERVAL_SECONDS = 3
 HISTORY_POINTS = 100
+DISK_SECONDS = 60
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "data" / "laptop-meter.json"
 GPU_QUERY = [
     "nvidia-smi",
@@ -117,11 +121,31 @@ def read_gpu():
     return parse_gpu(result.stdout) if result.returncode == 0 else None
 
 
+def read_disk(output):
+    """Free space on the Windows drive, and the size of the back-ups of Odysseus.
+
+    The disk of WSL grows inside this drive, so inside WSL the free space looks bigger than it is.
+    """
+    try:
+        usage = shutil.disk_usage(os.environ.get("LOCALAPPDATA") or Path.home())
+    except OSError:
+        return None
+    disk = {"free": usage.free, "total": usage.total, "backups": None}
+    root = Path(output).resolve().parents[1]
+    try:
+        disk["backups"] = sum(
+            path.stat().st_size for path in (root.parent / f"{root.name}-backups").rglob("*") if path.is_file()
+        )
+    except OSError:
+        pass
+    return disk
+
+
 def share(part):
     return round(100 * part["used_mb"] / part["total_mb"]) if part else None
 
 
-def build_stats(cpu, ram, gpu, history):
+def build_stats(cpu, ram, gpu, history, disk=None):
     values = {
         "cpu": cpu,
         "gpu": gpu["percent"] if gpu else None,
@@ -136,6 +160,7 @@ def build_stats(cpu, ram, gpu, history):
         "cpu": {"percent": cpu, "cores": os.cpu_count()},
         "ram": {**ram, "percent": values["ram"]},
         "gpu": {**gpu, "memory_percent": values["gpu_memory"]} if gpu else None,
+        "disk": disk,
         "history": {name: list(points) for name, points in history.items()},
     }
 
@@ -160,10 +185,13 @@ def write_stats(path, stats):
 def measure(output, once=False, on_stats=None):
     history = new_history()
     before = read_cpu_times()
+    disk, disk_at = None, float("-inf")
     while True:
         time.sleep(INTERVAL_SECONDS)
+        if time.monotonic() - disk_at >= DISK_SECONDS:
+            disk, disk_at = read_disk(output), time.monotonic()
         after = read_cpu_times()
-        stats = build_stats(cpu_percent(before, after), read_ram(), read_gpu(), history)
+        stats = build_stats(cpu_percent(before, after), read_ram(), read_gpu(), history, disk)
         before = after
         write_stats(output, stats)
         if on_stats:
@@ -180,7 +208,11 @@ def main():
     parser.add_argument("--once", action="store_true", help="measure once and stop")
     args = parser.parse_args()
 
+    from companion_models import Models
+    from companion_pictures import Pictures
+    from companion_projects import Projects
     from companion_updates import Updates
+    from companion_voice import Voice
     from laptop_meter_tray import Tray, claim_single_instance, release_single_instance
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -191,10 +223,12 @@ def main():
     instance = claim_single_instance()
     if not instance:
         return
-    tray = Tray(args.url)
+    projects = Projects(args.output.parent, args.url)
+    tray = Tray(args.url, lambda: projects.note)
     threading.Thread(
         target=measure, args=(args.output,), kwargs={"on_stats": tray.update}, daemon=True
     ).start()
+    projects.start()
     new_version = threading.Event()
 
     def make_way():
@@ -202,6 +236,12 @@ def main():
         tray.close()
 
     Updates(Path(__file__).resolve().parent, args.output.parent, make_way).start()
+    for part in (Models, Voice, Pictures):
+        try:
+            part(args.output.parent).run()
+        except OSError:
+            # The meter and the updates must keep working when the models cannot.
+            pass
     tray.run()
     if new_version.is_set():
         release_single_instance(instance)

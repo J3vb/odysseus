@@ -2,31 +2,42 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
+import threading
 import uuid
-from typing import Literal, Optional
+from pathlib import Path
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
-from src.project_threads import models
+from src.constants import DATA_DIR, PROJECT_THREADS_DIR
+from src.project_threads import code_folders, commands, home, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
-from src.project_threads.pulls import MERGEABLE, RETRY
-from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
-from src.project_threads.store import ACTIVE_STATUSES, Store, redact
+from src.project_threads.laptop import LaptopNews
+from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
+from src.project_threads.runner import ARCHIVED, JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
+from src.project_threads.store import ASKING, CODE_FIELDS, OPEN_STATUSES, WAITING, Store, is_resolved, redact
 from src.project_threads.tools import ToolError
+from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
 
 _MAX_TEXT = 100_000
+_MAX_PICTURE_BYTES = 5_000_000
+MAX_GOAL_CHARS = 4_000
 NOT_FOUND = "This repository was not found. For a private one, connect GitHub in the settings of Odysseus first."
 
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    goal: str = Field(default="", max_length=MAX_GOAL_CHARS)
     repo_path: str = Field(default="", max_length=1000)
     branch: str = Field(default="", max_length=200)
     endpoint_id: str = Field(default="", max_length=100)
@@ -39,12 +50,25 @@ class ProjectUpdate(BaseModel):
     main_model: Optional[str] = Field(default=None, max_length=300)
     thread_endpoint_id: Optional[str] = Field(default=None, max_length=100)
     thread_model: Optional[str] = Field(default=None, max_length=300)
+    main_thinking: Optional[Literal["on", "off"]] = None
+    thread_thinking: Optional[Literal["on", "off"]] = None
+    goal: Optional[str] = Field(default=None, max_length=MAX_GOAL_CHARS)
     instructions: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
     overview: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
 
 
+class ProjectOrder(BaseModel):
+    ids: list[str] = Field(max_length=1000)
+
+
+class FolderAdd(BaseModel):
+    repo_path: str = Field(min_length=1, max_length=1000)
+    branch: str = Field(default="", max_length=200)
+
+
 class RepoLink(BaseModel):
     repo: str = Field(max_length=300)
+    branch: str = Field(default="", max_length=200)
 
 
 class MergeRules(BaseModel):
@@ -56,8 +80,68 @@ class PullAction(BaseModel):
     action: Literal["retry", "close"]
 
 
+class CommandRules(BaseModel):
+    on: Optional[bool] = None
+    ask: Optional[bool] = None
+    home: Optional[bool] = None
+    always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+    never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class HomeAddress(BaseModel):
+    address: str = Field(max_length=100)
+    name: str = Field(default="", max_length=200)
+
+
+class HomeAddresses(BaseModel):
+    addresses: list[HomeAddress] = Field(max_length=home.MAX_ADDRESSES)
+
+
+class ProjectKey(BaseModel):
+    name: str = Field(max_length=100)
+    value: str = Field(max_length=10_000)
+
+
+class WithoutPictures(BaseModel):
+    id: str = Field(max_length=64)
+
+
+class CommandAnswer(BaseModel):
+    id: str = Field(max_length=64)
+    answer: Literal["once", "always", "no"]
+
+
+class ConnectionChoice(BaseModel):
+    id: str = Field(max_length=100)
+    on: bool
+
+
+class Suggestion(BaseModel):
+    message_id: int
+    index: Optional[int] = None
+
+
 class OwnWork(BaseModel):
     send: bool = False
+
+
+class Picture(BaseModel):
+    name: str = Field(max_length=200)
+    data: str = Field(max_length=_MAX_PICTURE_BYTES * 4 // 3 + 8)
+
+    def read(self) -> tuple[str, bytes]:
+        try:
+            content = base64.b64decode(self.data, validate=True)
+        except (binascii.Error, ValueError):
+            content = b""
+        extension = ".png" if content.startswith(PNG) else ".jpg" if content.startswith(JPEG) else ""
+        if not extension:
+            raise HTTPException(400, "Only .png and .jpg pictures can be sent")
+        name = os.path.splitext(os.path.basename(self.name.replace("\\", "/")))[0].strip()[:60]
+        return (name or "picture") + extension, content
+
+
+Pictures = Annotated[list[Picture], Field(default_factory=list, max_length=4)]
 
 
 class ThreadCreate(BaseModel):
@@ -65,35 +149,87 @@ class ThreadCreate(BaseModel):
     task: str = Field(min_length=1, max_length=_MAX_TEXT)
     endpoint_id: str = Field(default="", max_length=100)
     model: str = Field(default="", max_length=300)
+    folder: str = Field(default="", max_length=64)
+    pictures: Pictures
 
 
 class ChatUpdate(BaseModel):
-    endpoint_id: str = Field(max_length=100)
-    model: str = Field(max_length=300)
+    endpoint_id: Optional[str] = Field(default=None, max_length=100)
+    model: Optional[str] = Field(default=None, max_length=300)
+    title: Optional[str] = Field(default=None, max_length=80)
+    resolved: Optional[bool] = None
+    thinking: Optional[Literal["on", "off"]] = None
+
+
+class Schedule(BaseModel):
+    task: str = Field(max_length=_MAX_TEXT)
+    repeat: Literal[schedules.REPEATS]
+    at: str = Field(pattern=r"^\d\d:\d\d$")
+    day: str = Field(default="", max_length=10)
+    zone: str = Field(max_length=100)
+    target: Literal["thread", "main"]
+
+
+class Switch(BaseModel):
+    on: bool
 
 
 class Message(BaseModel):
-    text: str = Field(min_length=1, max_length=_MAX_TEXT)
+    text: str = Field(default="", max_length=_MAX_TEXT)
+    pictures: Pictures
+
+
+class Note(BaseModel):
+    text: str = Field(max_length=2_000)
+
+
+class SkillChoice(BaseModel):
+    name: str = Field(max_length=200)
+    on: bool
+
+
+class Answer(BaseModel):
+    message_id: int
+    option: int = Field(ge=0, le=3)
 
 
 class Merge(BaseModel):
     head_commit: str = Field(min_length=40, max_length=64)
 
 
+def around(content: str, text: str, room: int = 60) -> str:
+    """The part of a message where the text is."""
+    content = " ".join(content.split())
+    start = max(0, content.lower().find(text.lower()) - room)
+    end = start + len(text) + 4 * room
+    return ("…" if start else "") + content[start:end] + ("…" if end < len(content) else "")
+
+
 def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[Runner] = None) -> APIRouter:
     router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
     pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
+    creating = threading.Lock()
 
     def service() -> Runner:
-        if "runner" not in created:
-            from src.constants import PROJECT_THREADS_DIR
-            target = folder or PROJECT_THREADS_DIR
-            created["runner"] = Runner(Store(target), Git(target))
-            created["runner"].store.prune_log()
-            created["runner"].recover()
-            created["runner"].github_login.clean_up()
-        return created["runner"]
+        with creating:
+            if "runner" not in created:
+                from src.storage_overview import disk_space
+                target = folder or PROJECT_THREADS_DIR
+                new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
+                new.pictures.laptop = open_laptop()
+                new.store.prune_log()
+                new.recover()
+                new.github_login.clean_up()
+                created["runner"] = new
+            return created["runner"]
+
+    def used_store() -> Optional[Store]:
+        """The projects, or None when nobody has used them yet."""
+        used = "runner" in created or os.path.exists(os.path.join(folder or PROJECT_THREADS_DIR, "projects.db"))
+        return service().store if used else None
+
+    laptop_news = LaptopNews(used_store, Path(folder or DATA_DIR))
 
     def user(request: Request) -> str:
         owner = require_user(request)
@@ -101,19 +237,32 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(403, "Projects are only for admins")
         return owner
 
-    def project_for(request: Request, project_id: str) -> dict:
+    def check_archive(request: Request, project: dict) -> dict:
+        """An archived project can only be read."""
+        if project["archived_at"] and request.method != "GET":
+            raise HTTPException(409, ARCHIVED)
+        return project
+
+    def project_for(request: Request, project_id: str, also_archived: bool = False) -> dict:
         project = service().store.get_project(project_id, user(request))
         if project is None:
             raise HTTPException(404, "Project not found")
-        return project
+        return project if also_archived else check_archive(request, project)
 
     def chat_for(request: Request, chat_id: str) -> tuple[dict, dict]:
         owner = user(request)
         chat = service().store.get_chat(chat_id)
-        project = service().store.get_project(chat["project_id"], owner) if chat else None
-        if project is None:
+        project = service().store.code_of(chat) if chat else None
+        if project is None or project["owner"] != owner:
             raise HTTPException(404, "Chat not found")
-        return project, chat
+        return check_archive(request, project), chat
+
+    def code_for(request: Request, project_id: str, folder: str) -> dict:
+        """The project with the code folder that this is about."""
+        code = service().store.in_folder(project_for(request, project_id), folder)
+        if code is None:
+            raise HTTPException(404, "This code folder is not in the project")
+        return code
 
     def check_model(owner: str, endpoint_id: str, model: str) -> None:
         if endpoint_id or model:
@@ -121,11 +270,23 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             if (endpoint_id, model) not in known:
                 raise HTTPException(400, "This model is not available on a local model server")
 
+    def show_code(name: str, code: dict) -> dict:
+        return {"id": code["folder"], "name": name, "removed": bool(code["removed_at"]), "repo_path": shown_folder(code["repo_path"]),
+                **{key: code[key] for key in ("base_branch", "github_repo", "github_note", "github_problem")},
+                "auto_merge": bool(code["auto_merge"]), "github_public": bool(code["github_public"]),
+                "known_checks": json.loads(code["known_checks"]), "ignored_checks": json.loads(code["ignored_checks"])}
+
     def show_project(project: dict) -> dict:
-        return {**project, "repo_path": shown_folder(project["repo_path"]),
-                "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
-                "known_checks": json.loads(project["known_checks"]),
-                "ignored_checks": json.loads(project["ignored_checks"])}
+        always, never = commands.rules_of(project)
+        folders = code_folders.named(service().store.code_folders(project, also_removed=True))
+        shown = [show_code(name, code) for name, code in folders.items()]
+        return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections", "messages_"))},
+                **{key: shown[0][key] for key in CODE_FIELDS}, "folders": shown,
+                "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
+                             "always": always, "never": never, "home": bool(project["commands_home"]),
+                             "addresses": service().store.home_addresses(),
+                             "keys": list(service().store.project_keys(project["id"]))},
+                "skills": memory.chosen_skills(project)}
 
     def shown_folder(folder: str) -> str:
         """The name of a folder on the computer itself. In Docker it has another name for Odysseus."""
@@ -136,7 +297,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         return folder
 
     def show_pull(chat: dict) -> Optional[dict]:
-        project = service().store.get_project(chat["project_id"])
+        project = service().store.code_of(chat)
         if not project["github_repo"] or not chat["pr_state"]:
             return None
         number = chat["pr_number"]
@@ -147,11 +308,22 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     def show_chat(chat: dict) -> dict:
         shown = {key: chat[key] for key in (
-            "id", "kind", "title", "error", "endpoint_id", "model", "branch", "summary", "change_count",
+            "id", "kind", "title", "error", "endpoint_id", "model", "thinking", "folder", "branch", "summary", "change_count",
             "created_at", "updated_at")}
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
+        shown["resolved"] = is_resolved(chat)
         shown["pull"] = show_pull(chat)
+        asked = commands.Commands.asked(chat)
+        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} | {"home": asked.get("home", [])} \
+            if chat["status"] == WAITING and asked and not asked.get("kind") else None
+        shown["memory"] = service().pictures.shown(chat)
+        shown["connection"] = service().connections.question(chat)
+        shown["outgoing"] = service().messages.question(chat)
+        shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
+        shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""), "project": item["meta"].get("project"),
+                           "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
+                          for item in json.loads(chat["inbox"])]
         live = service().live.get(chat["id"])
         shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
         return shown
@@ -216,8 +388,18 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except GitError as exc:
             offline = any(word in str(exc) for word in ("resolve host", "connect to", "timed out", "took longer"))
             raise HTTPException(400, "GitHub could not be reached" if offline else NOT_FOUND) from exc
-        return {"repo": name, "branches": names, "default": first,
-                "folder": shown_folder(os.path.join(projects_folder(), name.split("/")[1]))}
+        folder = os.path.join(projects_folder(), name.split("/")[1])
+        current = await branch_here(folder, name)
+        return {"repo": name, "branches": names, "default": current if current in names else first,
+                "folder": shown_folder(folder), "exists": bool(current)}
+
+    async def branch_here(folder: str, name: str) -> str:
+        """The branch of a folder that already holds this repository, or ''."""
+        try:
+            current = await asyncio.to_thread(service().git.inspect, folder)
+            return current if name.casefold() in {repo.casefold() for repo in await repos_of(folder)} else ""
+        except GitError:
+            return ""
 
     def is_link(text: str) -> bool:
         return "github.com/" in text and not os.path.isabs(text.strip())
@@ -227,12 +409,19 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         git, name = service().git, clean_repo(link)
         github = github_for(owner, name)
         names, first = await asyncio.to_thread(git.branches, github.git_url, github.git_config())
-        branch = branch.strip() or first
-        if branch not in names:
-            raise GitError(f"{name} has no branch {branch}")
         parent = projects_folder()
         os.makedirs(parent, exist_ok=True)
         folder = os.path.join(parent, name.split("/")[1])
+        branch = branch.strip() or await branch_here(folder, name) or first
+        if branch not in names:
+            raise GitError(f"{name} has no branch {branch}")
+        if service().store.github_login(owner):
+            try:
+                await service().pulls.about(owner, name, branch)
+            except MakersBranch:
+                raise
+            except GithubError:
+                pass  # code of someone else can still be cloned
         if os.path.lexists(folder) and (not os.path.isdir(folder) or os.listdir(folder)):
             current = await asyncio.to_thread(git.inspect, folder)
             if name.casefold() not in {repo.casefold() for repo in await repos_of(folder)}:
@@ -255,55 +444,72 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                     pass
         return list(dict.fromkeys(found))
 
+    async def same_code(project: dict, repo: str) -> None:
+        """A folder with other code can never send its work to this repository."""
+        git, base = service().git, project["base_branch"]
+        await service().pulls.about(project["owner"], repo, base)
+        github = github_for(project["owner"], repo)
+        if not await asyncio.to_thread(github.branch_head, base):
+            return  # linking tells what is wrong
+        newest = await asyncio.to_thread(git.fetch_commit, project["repo_path"], github.git_url, github.git_config(), base)
+        if not await asyncio.to_thread(git.share_history, project["repo_path"], f"refs/heads/{base}", newest):
+            raise GitError(f"The code folder of this project holds something else than {repo}. "
+                           "Make a new project with the link of the repository.")
+
     @router.get("/projects/{project_id}/github")
-    async def repositories_of_project(request: Request, project_id: str):
-        project = project_for(request, project_id)
+    async def repositories_of_project(request: Request, project_id: str, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
-            return {"repositories": await repos_of(project["repo_path"], project["base_branch"])}
+            return {"repositories": await repos_of(project["repo_path"], project["base_branch"]),
+                    "no_code": await service().has_no_code(project)}
         except GitError as exc:
             raise HTTPException(400, redact(str(exc))) from exc
 
     @router.post("/projects/{project_id}/github")
-    async def link_repository(request: Request, project_id: str, body: RepoLink):
-        project = project_for(request, project_id)
+    async def link_repository(request: Request, project_id: str, body: RepoLink, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             repo = clean_repo(body.repo)
-            await service().pulls.link(project, repo)
-        except GithubError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        updated = service().store.get_project(project_id)
-        if project["github_repo"] and updated["github_repo"] != project["github_repo"]:
-            service().store.forget_pulls(project_id)
-        return show_project(updated)
+            if await service().has_no_code(project):
+                repo, path, branch = await get_from_github(project["owner"], repo, body.branch)
+                await service().pulls.link({**project, "base_branch": branch}, repo)
+                service().store.move_project(project_id, path, branch)
+            else:
+                await same_code(project, repo)
+                await service().pulls.link(project, repo)
+        except (GitError, GithubError) as exc:
+            raise HTTPException(400, redact(str(exc))) from exc
+        if project["github_repo"] and service().store.fresh(project)["github_repo"] != project["github_repo"]:
+            service().store.forget_pulls(project_id, folder)
+        return show_project(service().store.get_project(project_id))
 
     @router.delete("/projects/{project_id}/github")
-    async def unlink_repository(request: Request, project_id: str):
-        project_for(request, project_id)
-        store = service().store
-        store.forget_pulls(project_id)
-        store.update_project(project_id, github_repo="", github_note="", github_problem="", auto_merge=0,
-                             known_checks="[]", ignored_checks="[]")
+    async def unlink_repository(request: Request, project_id: str, folder: str = ""):
+        project, store = code_for(request, project_id, folder), service().store
+        store.forget_pulls(project_id, folder)
+        store.update_code(project, github_repo="", github_note="", github_problem="", auto_merge=0,
+                          known_checks="[]", ignored_checks="[]")
         return show_project(store.get_project(project_id))
 
     @router.get("/projects/{project_id}/own-work")
-    async def own_work(request: Request, project_id: str):
-        project = project_for(request, project_id)
+    async def own_work(request: Request, project_id: str, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             return await service().pulls.own_work(project)
         except (GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
 
     @router.post("/projects/{project_id}/own-work")
-    async def solve_own_work(request: Request, project_id: str, body: OwnWork):
-        project = project_for(request, project_id)
+    async def solve_own_work(request: Request, project_id: str, body: OwnWork, folder: str = ""):
+        project = code_for(request, project_id, folder)
         try:
             return {"branch": await service().pulls.solve(project, body.send)}
         except (GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
 
     @router.patch("/projects/{project_id}/merging")
-    async def change_merging(request: Request, project_id: str, body: MergeRules):
-        project = project_for(request, project_id)
+    async def change_merging(request: Request, project_id: str, body: MergeRules, folder: str = ""):
+        project = code_for(request, project_id, folder)
         if body.auto_merge and not project["github_repo"]:
             raise HTTPException(400, "Choose a GitHub repository first")
         fields = {}
@@ -311,17 +517,166 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             fields["auto_merge"] = int(body.auto_merge)
         if body.ignored_checks is not None:
             fields["ignored_checks"] = json.dumps(sorted({name[:300] for name in body.ignored_checks}))
-        service().store.update_project(project_id, **fields)
+        if fields:
+            service().store.update_code(project, **fields)
         service().pulls.wake()
         return show_project(service().store.get_project(project_id))
+
+    @router.get("/projects/{project_id}/commands")
+    async def commands_ready(request: Request, project_id: str):
+        """If commands can run on this computer now, without and with internet."""
+        project_for(request, project_id)
+        boxes = service().commands.boxes
+        return {"ready": await boxes.ready(), "internet_ready": await boxes.ready(commands.ONLINE),
+                "home_ready": await boxes.ready(commands.AT_HOME)}
+
+    @router.patch("/projects/{project_id}/commands")
+    async def change_commands(request: Request, project_id: str, body: CommandRules):
+        project_for(request, project_id)
+        fields = {}
+        if body.on is not None:
+            fields["commands_on"] = int(body.on)
+        if body.ask is not None:
+            fields["commands_ask"] = int(body.ask)
+        if body.home is not None:
+            fields["commands_home"] = int(body.home)
+        try:
+            for name in ("always", "never"):
+                if getattr(body, name) is not None:
+                    fields[f"commands_{name}"] = json.dumps(commands.clean_rules(getattr(body, name)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        service().store.update_project(project_id, **fields)
+        return show_project(service().store.get_project(project_id))
+
+    @router.put("/projects/{project_id}/home")
+    async def change_home(request: Request, project_id: str, body: HomeAddresses):
+        """The addresses at home that commands can reach. They count for every project."""
+        project = project_for(request, project_id)
+        try:
+            service().commands.home.set_addresses([item.model_dump() for item in body.addresses])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return show_project(project)
+
+    @router.post("/projects/{project_id}/keys")
+    async def save_key(request: Request, project_id: str, body: ProjectKey):
+        project = project_for(request, project_id)
+        try:
+            service().commands.home.save_key(project_id, body.name, body.value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return show_project(project)
+
+    @router.delete("/projects/{project_id}/keys/{name}")
+    async def forget_key(request: Request, project_id: str, name: str):
+        project = project_for(request, project_id)
+        service().store.forget_project_key(project_id, name)
+        return show_project(project)
+
+    @router.post("/chats/{chat_id}/command")
+    async def answer_command(request: Request, chat_id: str, body: CommandAnswer):
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().commands.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/chats/{chat_id}/connections")
+    def list_connections(request: Request, chat_id: str):
+        _, chat = chat_for(request, chat_id)
+        return {"connections": service().connections.shown(chat)}
+
+    @router.put("/chats/{chat_id}/connections")
+    def choose_connection(request: Request, chat_id: str, body: ConnectionChoice):
+        _, chat = chat_for(request, chat_id)
+        try:
+            return {"connections": service().connections.choose(chat, body.id, body.on)}
+        except GitError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/connection")
+    async def answer_connection(request: Request, chat_id: str, body: CommandAnswer):
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().connections.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/projects/{project_id}/connections")
+    def allowed_changes(request: Request, project_id: str):
+        """The changes in connections that never ask any more."""
+        return {"always": service().connections.always(project_for(request, project_id))}
+
+    @router.delete("/projects/{project_id}/connections")
+    def forget_allowed_change(request: Request, project_id: str, server: str = Query(max_length=100),
+                              tool: str = Query(max_length=300)):
+        project_for(request, project_id)
+        service().connections.forget_always(project_id, server, tool)
+        return {"always": service().connections.always(service().store.get_project(project_id))}
+
+    @router.post("/chats/{chat_id}/outgoing")
+    async def answer_outgoing(request: Request, chat_id: str, body: CommandAnswer):
+        """The user decides about a message to another project."""
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().messages.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/projects/{project_id}/messages")
+    def message_rules(request: Request, project_id: str):
+        """If this project and the others can write to each other, and which ones never ask any more."""
+        return service().messages.shown(project_for(request, project_id))
+
+    @router.put("/projects/{project_id}/messages")
+    def switch_messages(request: Request, project_id: str, body: Switch):
+        service().messages.switch(project_for(request, project_id), body.on)
+        return service().messages.shown(project_for(request, project_id))
+
+    @router.delete("/projects/{project_id}/messages/{other_id}")
+    def forget_allowed_project(request: Request, project_id: str, other_id: str):
+        service().messages.forget_always(project_for(request, project_id), other_id)
+        return service().messages.shown(project_for(request, project_id))
+
+    @router.post("/projects/{project_id}/suggestions")
+    async def start_suggestion(request: Request, project_id: str, body: Suggestion):
+        """Start one thread that the main chat proposed, or all of them."""
+        project = project_for(request, project_id)
+        try:
+            return service().start_suggested(project, body.message_id, body.index)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/projects/{project_id}/archive")
+    async def archive_project(request: Request, project_id: str, body: Switch):
+        try:
+            await service().archive_project(project_for(request, project_id, also_archived=True), body.on)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_project(service().store.get_project(project_id))
+
+    @router.post("/chats/{chat_id}/without-pictures")
+    async def go_on_without_pictures(request: Request, chat_id: str, body: WithoutPictures):
+        chat_for(request, chat_id)
+        try:
+            service().pictures.go_on_without(chat_id, body.id)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
 
     @router.post("/chats/{chat_id}/pull-request")
     async def pull_request(request: Request, chat_id: str, body: PullAction):
         project, chat = chat_for(request, chat_id)
         if chat["kind"] != "thread" or not project["github_repo"]:
             raise HTTPException(400, "This thread has no pull request")
-        if chat["status"] in ACTIVE_STATUSES:
-            raise HTTPException(409, "This thread is still working")
+        if chat["status"] in OPEN_STATUSES:
+            raise HTTPException(409, "This thread is still working, or waits for your answer")
         try:
             await getattr(service().pulls, body.action)(project, chat_id)
         except (Busy, GitError, GithubError) as exc:
@@ -333,8 +688,68 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         owner = user(request)
         # After a restart the first visit makes Odysseus follow the open pull requests again.
         service().pulls.wake()
-        return {"projects": [{key: item[key] for key in ("id", "name", "active", "working", "ready")}
-                             for item in service().store.list_projects(owner)]}
+        return {"projects": [{**{key: item[key] for key in ("id", "name", "active", "working", "ready")},
+                              "archived": bool(item["archived_at"])} for item in service().store.list_projects(owner)]}
+
+    @router.get("/search")
+    def search_projects(request: Request, q: str = Query(default="", max_length=200)):
+        owner, text = user(request), " ".join(q.split())
+        store = service().store
+        found = store.search(owner, text) if text else []
+        return {"results": [{**item, "text": around(item["text"], text),
+                             "chat": show_chat(store.get_chat(item["chat_id"])) if item["kind"] == "thread" else None}
+                            for item in found]}
+
+    @router.put("/projects/order")
+    async def order_projects(request: Request, body: ProjectOrder):
+        service().store.order_projects(user(request), body.ids)
+        return await list_projects(request)
+
+    async def find_code(owner: str, text: str, branch: str) -> tuple[str, str, str]:
+        """The GitHub repository when it was a link, the folder and the branch."""
+        if is_link(text):
+            return await get_from_github(owner, text, branch)
+        from src.tool_execution import vet_workspace
+        from src.workspace_paths import backend_workspace_path
+        repo = vet_workspace(backend_workspace_path(text))
+        if repo is None:
+            raise HTTPException(400, "Odysseus cannot use this folder. In Docker the folder must be "
+                                     "visible in the container, see docker/host-workspace.yml.")
+        return "", repo, await asyncio.to_thread(service().git.inspect, repo)
+
+    async def link_itself(project: dict, linked: str) -> None:
+        """Connect a new code folder to its GitHub repository when that is possible."""
+        if not service().store.github_login(project["owner"]):
+            return
+        for candidate in [linked] if linked else await repos_of(project["repo_path"], project["base_branch"]):
+            try:
+                await service().pulls.link(project, candidate)
+                break
+            except GithubError as exc:
+                # The project works without pull requests too, so this only leaves a note.
+                if linked:
+                    service().store.update_code(project, github_note=redact(str(exc)))
+
+    @router.post("/projects/{project_id}/folders")
+    async def add_folder(request: Request, project_id: str, body: FolderAdd):
+        project, store = project_for(request, project_id), service().store
+        try:
+            linked, repo, branch = await find_code(project["owner"], body.repo_path, body.branch)
+        except (GitError, GithubError) as exc:
+            raise HTTPException(400, redact(str(exc))) from exc
+        if repo in [os.path.realpath(code["repo_path"]) for code in store.code_folders(project)]:
+            raise HTTPException(400, "This folder is already in the project")
+        code = store.add_folder(project, repo, branch)
+        if not code["github_repo"]:
+            await link_itself(code, linked)
+        return show_project(store.get_project(project_id))
+
+    @router.delete("/projects/{project_id}/folders/{folder}")
+    async def take_folder_out(request: Request, project_id: str, folder: str):
+        """The folder itself and GitHub stay as they are, and threads that work in it can finish."""
+        code_for(request, project_id, folder)
+        service().store.take_folder_out(folder)
+        return show_project(service().store.get_project(project_id))
 
     @router.post("/projects")
     async def create_project(request: Request, body: ProjectCreate):
@@ -343,36 +758,24 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if not name:
             raise HTTPException(400, "Give the project a name")
         await asyncio.to_thread(check_model, owner, body.endpoint_id, body.model)
-        project_id, git, linked = uuid.uuid4().hex, service().git, ""
+        project_id, linked = uuid.uuid4().hex, ""
         try:
-            if is_link(body.repo_path):
-                linked, repo, branch = await get_from_github(owner, body.repo_path, body.branch)
-            elif body.repo_path.strip():
-                from src.tool_execution import vet_workspace
-                from src.workspace_paths import backend_workspace_path
-                repo = vet_workspace(backend_workspace_path(body.repo_path))
-                if repo is None:
-                    raise HTTPException(400, "Odysseus cannot use this folder. In Docker the folder must be "
-                                             "visible in the container, see docker/host-workspace.yml.")
-                branch = await asyncio.to_thread(git.inspect, repo)
+            if body.repo_path.strip():
+                linked, repo, branch = await find_code(owner, body.repo_path, body.branch)
             else:
                 repo = os.path.join(service().store.folder, "repos", project_id)
-                branch = await asyncio.to_thread(git.create_repo, repo)
+                branch = await asyncio.to_thread(service().git.create_repo, repo)
         except (GitError, GithubError) as exc:
             raise HTTPException(400, redact(str(exc))) from exc
         project = service().store.create_project(
-            owner, name, repo, branch, project_id,
+            owner, name, repo, branch, project_id, goal=body.goal.strip(),
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
-        if service().store.github_login(owner):
-            for candidate in [linked] if linked else await repos_of(repo, branch):
-                try:
-                    await service().pulls.link(project, candidate)
-                    break
-                except GithubError as exc:
-                    # The project works without pull requests too, so this only leaves a note.
-                    if linked:
-                        service().store.update_project(project_id, github_note=redact(str(exc)))
+        await link_itself(project, linked)
+        if body.goal.strip():
+            remember_typed(service().store, project_id, body.goal)
+            if body.model:
+                service().begin(project)
         return show_project(service().store.get_project(project_id))
 
     @router.get("/projects/{project_id}")
@@ -380,7 +783,130 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = project_for(request, project_id)
         store = service().store
         return {"project": show_project(project), "chats": [show_chat(chat) for chat in store.list_chats(project_id)],
-                "files": [show_file(item) for item in store.list_shown_files(project_id)]}
+                "files": [show_file(item) for item in store.list_shown_files(project_id)],
+                "documents": [show_document(item) for item in store.list_documents(project_id)],
+                "schedules": store.list_schedules(project_id)}
+
+    # Files that the user adds
+
+    def show_document(item: dict) -> dict:
+        return {key: item[key] for key in ("id", "name", "kind", "size", "created_at")}
+
+    @router.post("/projects/{project_id}/documents")
+    async def add_document(request: Request, project_id: str, name: str = Query(max_length=1000)):
+        project_for(request, project_id)
+        content = bytearray()
+        async for chunk in request.stream():
+            content += chunk
+            if len(content) > library.MAX_FILE_BYTES:
+                raise HTTPException(413, f"A file can be {library.MAX_FILE_BYTES // 1_000_000} MB at most")
+        try:
+            service().check_space()
+            return show_document(await asyncio.to_thread(library.add, service().store, project_id, name, bytes(content)))
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.delete("/projects/{project_id}/documents")
+    def delete_documents(request: Request, project_id: str, name: str = Query(max_length=1000)):
+        project_for(request, project_id)
+        return {"deleted": service().store.delete_documents(project_id, name)}
+
+    @router.get("/documents/{document_id}")
+    def get_document(request: Request, document_id: str):
+        owner = user(request)
+        item = service().store.get_document(document_id)
+        if item is None or service().store.get_project(item["project_id"], owner) is None:
+            raise HTTPException(404, "File not found")
+        return FileResponse(service().store.document_path(document_id), media_type="application/octet-stream",
+                            filename=item["name"].rsplit("/", 1)[-1], headers={"X-Content-Type-Options": "nosniff"})
+
+    # Scheduled tasks
+
+    def schedule_for(request: Request, schedule_id: int) -> dict:
+        owner = user(request)
+        item = service().store.get_schedule(schedule_id)
+        project = service().store.get_project(item["project_id"], owner) if item else None
+        if project is None:
+            raise HTTPException(404, "This scheduled task does not exist")
+        check_archive(request, project)
+        return item
+
+    def save_schedule(project_id: str, body: Schedule, schedule_id: int = 0) -> dict:
+        if not body.task.strip():
+            raise HTTPException(400, "Write what has to be done")
+        try:
+            saved = service().schedules.save(project_id, schedule_id, **{**body.model_dump(), "task": body.task.strip()})
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        remember_typed(service().store, project_id, body.task)
+        return saved
+
+    @router.post("/projects/{project_id}/schedules")
+    async def add_schedule(request: Request, project_id: str, body: Schedule):
+        project_for(request, project_id)
+        return save_schedule(project_id, body)
+
+    @router.put("/schedules/{schedule_id}")
+    async def change_schedule(request: Request, schedule_id: int, body: Schedule):
+        return save_schedule(schedule_for(request, schedule_id)["project_id"], body, schedule_id)
+
+    @router.patch("/schedules/{schedule_id}")
+    async def switch_schedule(request: Request, schedule_id: int, body: Switch):
+        try:
+            return service().schedules.switch(schedule_for(request, schedule_id), body.on)
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/schedules/{schedule_id}/run")
+    async def run_schedule(request: Request, schedule_id: int):
+        try:
+            return {"chat_id": service().schedules.run(schedule_for(request, schedule_id))}
+        except (ToolError, Busy, GitError) as exc:
+            raise HTTPException(409, f"Not started: {exc}") from exc
+
+    @router.delete("/schedules/{schedule_id}")
+    async def delete_schedule(request: Request, schedule_id: int):
+        service().store.delete_schedule(schedule_for(request, schedule_id)["id"])
+        return {"deleted": schedule_id}
+
+    @router.get("/projects/{project_id}/memory")
+    def get_memory(request: Request, project_id: str):
+        project = project_for(request, project_id)
+        return {"notes": service().store.list_notes(project_id), "skills": memory.list_skills(project)}
+
+    def save_note(request: Request, project_id: str, text: str, replaces: Optional[int] = None) -> dict:
+        project_for(request, project_id)
+        try:
+            return memory.save_note(service().store, project_id, text, memory.BY_USER, replaces)
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/projects/{project_id}/memory")
+    def add_note(request: Request, project_id: str, body: Note):
+        note = save_note(request, project_id, body.text)
+        remember_typed(service().store, project_id, body.text)
+        return note
+
+    @router.put("/projects/{project_id}/memory/{note_id}")
+    def change_note(request: Request, project_id: str, note_id: int, body: Note):
+        return save_note(request, project_id, body.text, note_id)
+
+    @router.delete("/projects/{project_id}/memory/{note_id}")
+    def delete_note(request: Request, project_id: str, note_id: int):
+        project_for(request, project_id)
+        service().store.delete_note(project_id, note_id)
+        return {"deleted": note_id}
+
+    @router.put("/projects/{project_id}/skills")
+    def choose_skill(request: Request, project_id: str, body: SkillChoice):
+        project = project_for(request, project_id)
+        chosen = set(memory.chosen_skills(project)) - {body.name}
+        if body.on:
+            if body.name not in [skill["name"] for skill in memory.list_skills(project)]:
+                raise HTTPException(404, "This skill does not exist")
+            chosen.add(body.name)
+        service().store.update_project(project_id, skills=json.dumps(sorted(chosen)))
+        return {"skills": sorted(chosen)}
 
     @router.get("/projects/{project_id}/usage")
     def get_usage(request: Request, project_id: str):
@@ -420,7 +946,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.patch("/projects/{project_id}")
     async def update_project(request: Request, project_id: str, body: ProjectUpdate):
-        project = project_for(request, project_id)
+        project = project_for(request, project_id, also_archived=set(body.model_fields_set) == {"name"})
         fields = {key: value.strip() for key, value in body.model_dump(exclude_none=True).items()}
         if fields.get("name") == "":
             raise HTTPException(400, "Give the project a name")
@@ -432,12 +958,23 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().store.update_project(project_id, **fields)
         return show_project(service().store.get_project(project_id))
 
+    @router.delete("/projects/{project_id}")
+    async def delete_project(request: Request, project_id: str):
+        try:
+            await service().delete_project(project_for(request, project_id, also_archived=True))
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"deleted": project_id}
+
     @router.post("/projects/{project_id}/threads")
     async def create_thread(request: Request, project_id: str, body: ThreadCreate):
         project = project_for(request, project_id)
         await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+        pictures = [picture.read() for picture in body.pictures]
+        remember_typed(service().store, project_id, body.task)
         try:
-            return show_chat(service().start_thread(project, body.title, body.task, body.endpoint_id, body.model))
+            return show_chat(service().start_thread(
+                project, body.title, body.task, body.endpoint_id, body.model, pictures, folder=body.folder))
         except ToolError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -448,27 +985,68 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.patch("/chats/{chat_id}")
     async def update_chat(request: Request, chat_id: str, body: ChatUpdate):
-        project, _ = chat_for(request, chat_id)
-        await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
-        service().store.update_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
-        return show_chat(service().store.get_chat(chat_id))
+        project, chat = chat_for(request, chat_id)
+        store = service().store
+        if chat["kind"] != "thread" and (body.title is not None or body.resolved is not None):
+            raise HTTPException(400, "This is only for threads")
+        if body.endpoint_id is not None and body.model is not None:
+            await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+            store.mark_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)
+        if body.thinking is not None and chat["kind"] == "thread":
+            store.mark_chat(chat_id, thinking=body.thinking)
+        if body.title is not None:
+            title = " ".join(body.title.split())
+            if not title:
+                raise HTTPException(400, "Give the thread a name")
+            store.mark_chat(chat_id, title=title)
+        if body.resolved is not None:
+            try:
+                service().resolve_thread(chat_id, body.resolved)
+            except Busy as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return show_chat(store.get_chat(chat_id))
+
+    @router.delete("/chats/{chat_id}")
+    async def delete_thread(request: Request, chat_id: str):
+        project, chat = chat_for(request, chat_id)
+        if chat["kind"] != "thread":
+            raise HTTPException(400, "Only a thread can be deleted")
+        try:
+            await service().delete_thread(project, chat_id)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"deleted": chat_id}
 
     @router.get("/chats/{chat_id}/messages")
     async def get_messages(request: Request, chat_id: str, after: int = 0):
         _, chat = chat_for(request, chat_id)
+        if chat["kind"] == "thread":
+            laptop_news.looked_at(chat_id)
         live = service().live.get(chat_id)
         return {"messages": service().store.list_messages(chat_id, after), "chat": show_chat(chat),
                 "text": live["text"] if live else ""}
 
     @router.post("/chats/{chat_id}/messages")
     async def send_message(request: Request, chat_id: str, body: Message):
-        chat_for(request, chat_id)
-        if not body.text.strip():
+        project, _ = chat_for(request, chat_id)
+        if not body.text.strip() and not body.pictures:
             raise HTTPException(400, "The message is empty")
+        pictures = [picture.read() for picture in body.pictures]
+        remember_typed(service().store, project["id"], body.text)
         try:
-            return service().send(chat_id, body.text.strip())
+            return service().tell(chat_id, body.text.strip(), pictures=pictures) or {"waiting": True}
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/answer")
+    async def answer_question(request: Request, chat_id: str, body: Answer):
+        chat_for(request, chat_id)
+        try:
+            return service().answer(chat_id, body.message_id, body.option)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @router.post("/chats/{chat_id}/stop")
     async def stop_chat(request: Request, chat_id: str):
@@ -504,4 +1082,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.include_router(router)
     both.include_router(pages)
     both.stop_running_work = stop_running_work
+    both.runner = service
+    both.laptop_news = laptop_news
+    both.watch_schedules = lambda: schedules.watch(lambda: service() if used_store() else None)
     return both

@@ -36,6 +36,7 @@ import uiModule from './ui.js?v=20260916largetoolscroll1';
 import spinnerModule from './spinner.js';
 import { _loadTasks, _tmuxGracefulKill, _nextAvailablePort, _taskPort } from './cookbookRunning.js';
 import { openCookbookDependencies } from './cookbook-diagnosis.js';
+import { laptopPanel, laptopRows, markLaptopRows } from './cookbookLaptop.js';
 
 // Map a serve-backend code (vllm / sglang / llamacpp / mlx) → the package name
 // the Dependencies API reports. Used to look up "is this backend installed
@@ -293,7 +294,7 @@ export function _renderGpuToggles(system) {
   if (container._activeCount === undefined) {
     const ramGb = Number(system.total_ram_gb) || 0;
     const vramGb = Number(system.gpu_vram_gb) || 0;
-    if (ramGb > vramGb) {
+    if (ramGb > vramGb && !system.laptop) {
       container._activeCount = 0;
     } else if (validCounts.length) {
       container._activeCount = maxGpu;
@@ -503,6 +504,7 @@ function _scanSig() {
     gg: (tc && tc._activeGroup) ? String(tc._activeGroup) : '',
     m: _manualHwParams(),
     d: Array.from(_dismissedHwChips).sort(),
+    f: localStorage.getItem('hwfit_fit_only_v1') === '1',
   });
 }
 
@@ -1393,7 +1395,7 @@ function _sortHwfitRows(models) {
 
 export function _hwfitRenderList(el, models) {
   if (!el) return;
-  models = _sortHwfitRows(models);
+  models = laptopRows(_sortHwfitRows(models), _hwfitCache?.system, document.getElementById('hwfit-search')?.value);
   const shouldPlayDomino = !el.querySelector('.hwfit-row[data-model]');
   el.classList.remove('cookbook-hwfit-models-just-loaded');
   clearTimeout(el._hwfitDominoTimer);
@@ -1412,6 +1414,7 @@ export function _hwfitRenderList(el, models) {
     else if (hasHw) msg = 'No models fit — the hardware probe may have under-reported. Try Rescan.';
     else msg = 'No models fit your hardware';
     el.innerHTML = `<div class="hwfit-loading">${msg}</div>`;
+    markLaptopRows(el, models, _hwfitCache?.system);
     return;
   }
   const sortSel = document.getElementById('hwfit-sort');
@@ -1503,6 +1506,7 @@ export function _hwfitRenderList(el, models) {
     html += `</div>`;
   }
   el.innerHTML = html;
+  markLaptopRows(el, models, _hwfitCache?.system);
   // Paint the complete table first, then let it settle in on the next frame.
   // This avoids the large unstyled-looking text flash when a remote scan
   // finishes, while keeping sorting/rerendering synchronous.
@@ -1524,7 +1528,7 @@ export function _hwfitRenderList(el, models) {
     row.addEventListener('click', () => {
       const name = row.dataset.model;
       if (!name) return;
-      const modelData = (_hwfitCache?.models || []).find(m => m.name === name);
+      const modelData = models.find(m => m.name === name);
       if (!modelData) return;
       if (modelData._isOllama) {
         // Force-open the Download card if it's been collapsed — otherwise
@@ -1741,6 +1745,8 @@ export function _expandModelRow(row, modelData) {
 
   row.insertAdjacentHTML('afterend', html);
   const panel = row.nextElementSibling;
+
+  if (laptopPanel(panel, modelData, dlSource.repo, _hwfitCache?.system)) return;
 
   // Wire download button
   const dlBtn = panel.querySelector('.hwfit-dl-btn');

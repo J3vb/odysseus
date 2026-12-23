@@ -226,6 +226,9 @@ def setup_hwfit_routes():
         from services.hwfit.models import get_models, refresh_dynamic_catalogs
         host, ssh_port = _validate_detection_target(host, ssh_port)
         system = deepcopy(detect_system(host=host, ssh_port=ssh_port, platform=platform, fresh=fresh))
+        if not host:
+            from routes.laptop_models_routes import laptop_models
+            system = laptop_models.hardware(system)
         if system.get("error"):
             return {"system": system, "models": [], "error": system["error"]}
         catalog_refresh = None

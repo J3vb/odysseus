@@ -74,6 +74,8 @@ _PASSIVE_PREFIXES = (
     "/api/chat/stream_status",
     "/api/health",
     "/api/prefs",
+    # Sound of the microphone, four times a second. The heartbeat already tells the page is open.
+    "/api/project-voice",
 )
 
 

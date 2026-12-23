@@ -7,10 +7,18 @@
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
+import { commandParts } from './projectCommands.js';
+import { connectionParts } from './projectConnections.js';
+import { messageParts } from './projectMessages.js';
+import { bindMenuDismiss } from './escMenuStack.js';
+import { ProjectVoice } from './projectVoice.js';
+import { fileParts } from './projectFiles.js';
+import { scheduleParts } from './projectSchedules.js';
 
 const API = `${window.location.origin}/api/project-threads`;
 const LAST_PROJECT_KEY = 'odysseus-last-project';
 const NAV_FOLDED_KEY = 'odysseus-projects-folded';
+const ARCHIVE_OPEN_KEY = 'odysseus-projects-archive-open';
 const GROUPS_FOLDED_KEY = 'odysseus-projects-groups-folded';
 const SPLIT_KEY = 'odysseus-projects-split';
 const READ_KEY = 'odysseus-projects-read';
@@ -19,15 +27,19 @@ const SPLIT_DEFAULT = 0.55;
 const MIN_SIDE = 280;
 const AT_END = 60;
 const MAX_TEXT_FILE = 60_000;
+const MAX_PICTURES = 4;
+const PICTURE_SIDE = 1920;
+const PICTURE_BYTES = 3_000_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
-  stopped: 'stopped', error: 'error', merged: 'merged',
+  stopped: 'stopped', error: 'error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
 };
 const LOG_LABELS = {
   message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
-  done: 'Done', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
+  done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
+  command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive', project: 'Other project',
 };
-const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
+const TABS = [['threads', 'Threads'], ['files', 'Files'], ['schedules', 'Scheduled'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
 const PULLS = {
   testing: { dot: 'running', now: 'Tests are running on GitHub' },
   landing: { dot: 'done', now: 'Tests are green. Merges by itself.' },
@@ -40,14 +52,41 @@ const PULLS = {
   closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', why: 'its pull request was closed', retry: 'Open a new pull request' },
   merged: { dot: 'merged', now: 'Merged' },
 };
+const STEP_MARKS = { done: ['check', 'done'], doing: ['busy', 'working on it'], todo: ['open', 'not done'], failed: ['cross', 'failed'] };
+const ACTIONS = {
+  list_files: [name => (name ? `Looked in ${name}` : 'Looked at the files'), count => `Looked in ${count} folders`],
+  read_file: [name => `Read ${name}`, count => `Read ${count} files`],
+  search_files: [text => `Searched the code for "${text}"`, count => `Searched the code for ${count} words`],
+  write_file: [name => `Wrote ${name}`, count => `Wrote ${count} files`],
+  edit_file: [name => `Changed ${name}`, count => `Changed ${count} files`],
+  delete_file: [name => `Deleted ${name}`, count => `Deleted ${count} files`],
+  web_search: [text => `Searched the web for "${text}"`, count => `Searched the web for ${count} questions`],
+  read_page: [url => `Read ${siteName(url)}`, count => `Read ${count} web pages`],
+  read_project_file: [name => `Read ${name}`, count => `Read ${count} project files`],
+  search_project_files: [text => `Searched the project files for "${text}"`, count => `Searched the project files for ${count} words`],
+  save_picture: [name => `Put ${name} in the code`, count => `Put ${count} pictures in the code`],
+  copy_project_file: [name => `Copied ${name} into the code`, count => `Copied ${count} files into the code`],
+  list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
+  read_skill: [name => `Read the skill ${name}`, count => `Read ${count} skills`],
+  stop_thread: [() => 'Stopped a thread', count => `Stopped ${count} threads`],
+  message_thread: [() => 'Sent a message to a thread', count => `Sent ${count} messages to threads`],
+  read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
+};
+// These show something in the chat themselves, so they need no line in the list.
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project'];
+const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
+const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
+const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
+const RESOLVED = 'Resolved';
 const GROUPS = [
-  ['Needs you', chat => isReady(chat)],
+  ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat)],
   ['On GitHub', chat => isOnGithub(chat)],
   ['Working', chat => isBusy(chat)],
   ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
   ['Done', chat => isDone(chat)],
   ['Merged', chat => chat.status === 'merged'],
+  [RESOLVED, () => false],
 ];
 const IMAGE_TYPES = {
   svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
@@ -61,12 +100,24 @@ const ICONS = {
   send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
+  start: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   right: '<path d="m9 6 6 6-6 6"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  voice: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
+  play: '<path d="M8 5l11 7-11 7z"/>',
+  laptop: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>',
+  check: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m7 12.5 3.5 3.5L17 9"/>',
+  cross: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="m8 8 8 8M16 8l-8 8"/>',
+  open: '<circle cx="12" cy="12" r="9.5"/>',
+  busy: '<circle cx="12" cy="12" r="9.5" stroke-width="3" stroke-dasharray="3 4.46"/>',
   merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
 };
 
 let _view = null;
+let _dragging = false;
 let _timer = null;
 let _tick = 0;
 let _models = [];
@@ -74,7 +125,11 @@ let _projects = [];
 let _project = null;
 let _chats = [];
 let _files = [];
+let _documents = [];
+let _schedules = [];
+const _openFolders = new Set();
 let _mainPane = null;
+let _voice = null;
 let _threadPane = null;
 let _tab = 'threads';
 let _rows = new Map();
@@ -83,13 +138,14 @@ let _opening = 0;
 let _navAll = false;
 let _read = { seen: {}, cleared: {} };
 const _drafts = {};
+const _draftPictures = {};
 
 // ── Helpers ──
 
 // These cannot be set as a property: `list` and `form` are read-only in every browser.
 const ATTRIBUTES = ['role', 'list', 'form'];
 
-function h(tag, props = {}, ...children) {
+export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
     if (value === undefined || value === null || value === false) continue;
@@ -102,27 +158,28 @@ function h(tag, props = {}, ...children) {
   return node;
 }
 
-function icon(name, size = 16) {
+export function icon(name, size = 16) {
   const holder = document.createElement('template');
   holder.innerHTML = `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
   return holder.content.firstElementChild;
 }
 
-function button(label, onclick, options = {}) {
+export function button(label, onclick, options = {}) {
   const { kind = '', symbol = '', ...props } = options;
   return h('button', { type: 'button', class: `projects-btn ${kind}`, onclick, ...props }, symbol && icon(symbol, 14), label);
 }
 
-function iconButton(label, symbol, onclick, props = {}) {
+export function iconButton(label, symbol, onclick, props = {}) {
   return h('button', { type: 'button', class: 'projects-icon-btn', title: label, 'aria-label': label, onclick, ...props }, icon(symbol, 18));
 }
 
 async function request(path, method = 'GET', body = undefined) {
+  const isFile = body instanceof Blob;
   const response = await fetch(API + path, {
     method,
     credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
+    headers: body ? { 'Content-Type': isFile ? 'application/octet-stream' : 'application/json' } : {},
+    body: body && !isFile ? JSON.stringify(body) : body,
   });
   if (!response.ok) {
     const { detail } = await response.json().catch(() => ({}));
@@ -143,14 +200,29 @@ async function attempt(work) {
   }
 }
 
+const commands = commandParts({ h, button, api, attempt });
+const projectMessages = messageParts({ h, api, attempt });
+const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
+
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
+const isAsking = chat => chat?.status === 'asking';
+// The thread stopped halfway with a question about a command.
+const isWaiting = chat => chat?.status === 'waiting';
+const waitsFor = chat => (chat.memory ? 'waits for free memory' : chat.connection ? `wants to use ${chat.connection.server}`
+  : chat.outgoing ? 'waits for your answer' : 'wants to run a command');
+const isArchived = () => Boolean(_project?.archived_at);
+const isOpen = chat => isBusy(chat) || isAsking(chat) || isWaiting(chat);
+const madeFiles = () => _files.filter(file => file.kind !== 'sent');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
-const isOnGithub = chat => !isBusy(chat) && ['testing', 'landing'].includes(chat.pull?.state);
+const isOnGithub = chat => !isOpen(chat) && ['testing', 'landing'].includes(chat.pull?.state);
 const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
 const isDone = chat => !isReady(chat) && !isOnGithub(chat) && (chat.status === 'done' || chat.status === 'idle');
-const needsPull = chat => Boolean(_project.github_repo) && !chat.pull && chat.has_changes && !isBusy(chat);
+// The code folder that a thread works in. The first one belongs to the project itself.
+const codeOf = chat => _project.folders.find(code => code.id === chat?.folder) || _project.folders[0];
+const openFolders = () => _project.folders.filter(code => !code.removed);
+const needsPull = chat => Boolean(codeOf(chat).github_repo) && !chat.pull && chat.has_changes && !isOpen(chat);
 
 function stored(key, fallback) {
   try {
@@ -184,10 +256,13 @@ function markSeen(...chats) {
 }
 
 const isSeen = chat => _read.seen[chat.id] === chat.updated_at;
-const isCleared = chat => isDone(chat) && _read.cleared[chat.id] === chat.updated_at;
+// Before threads could be resolved, clearing was only kept in this browser.
+const isResolved = chat => chat.resolved || (isDone(chat) && _read.cleared[chat.id] === chat.updated_at);
 
 function needsUser(chat) {
-  if (!chat || isBusy(chat)) return '';
+  if (!chat || isArchived() || isBusy(chat) || isResolved(chat)) return '';
+  if (isAsking(chat)) return `question ${chat.question?.message_id}`;
+  if (isWaiting(chat)) return waitsFor(chat);
   if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
   if (isSeen(chat) || isOnGithub(chat) || chat.status === 'merged') return '';
   if (chat.pull?.state === 'closed') return PULLS.closed.why;
@@ -212,14 +287,16 @@ function statusDot(status) {
   return h('span', { class: `projects-dot is-${status}` });
 }
 
-// Blue is only for work that can be merged.
+// Blue is only for work that can be merged and for a question.
 function dotKind(chat) {
-  if (chat.pull && (isReady(chat) || isOnGithub(chat))) return PULLS[chat.pull.state].dot;
+  if (isAsking(chat)) return 'done';
+  if (chat.pull && !isWaiting(chat) && (isReady(chat) || isOnGithub(chat))) return PULLS[chat.pull.state].dot;
   return isDone(chat) ? 'stopped' : chat.status;
 }
 
 function stateText(chat) {
-  if (chat.pull && !isBusy(chat) && chat.status !== 'error') return PULLS[chat.pull.state].now;
+  if (chat.pull && !isOpen(chat) && chat.status !== 'error') return PULLS[chat.pull.state].now;
+  if (chat.memory) return 'waits for memory';
   return isReady(chat) && !needsPull(chat) ? 'ready to merge' : STATUS_LABELS[chat.status];
 }
 
@@ -234,13 +311,97 @@ function markdown(text) {
   return h('div', { class: 'projects-text' }, holder.content);
 }
 
+// ── Pictures that the user sends ──
+
+// Local models work with small tiles, so a larger picture only costs time. This also makes one of two known formats of it.
+async function readPicture(file) {
+  const image = await createImageBitmap(file).catch(() => null);
+  if (!image) throw new Error(`${file.name} is not a picture that this browser can read.`);
+  const scale = Math.min(1, PICTURE_SIDE / Math.max(image.width, image.height));
+  const canvas = h('canvas', { width: Math.max(1, Math.round(image.width * scale)), height: Math.max(1, Math.round(image.height * scale)) });
+  const paper = canvas.getContext('2d');
+  const draw = () => paper.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const made = (type, quality) => new Promise(done => canvas.toBlob(done, type, quality));
+  draw();
+  let blob = await made('image/png');
+  if (blob.size > PICTURE_BYTES) {
+    paper.fillStyle = '#fff';
+    paper.fillRect(0, 0, canvas.width, canvas.height);
+    draw();
+    blob = await made('image/jpeg', 0.88);
+  }
+  const url = await new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(reader.result);
+    reader.onerror = () => fail(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(blob);
+  });
+  return { name: file.name || 'picture', url, data: url.slice(url.indexOf(',') + 1) };
+}
+
+class PictureTray {
+  constructor(pictures = []) {
+    this.pictures = pictures;
+    this.node = h('div', { class: 'projects-tray' });
+    this.draw();
+  }
+
+  async add(files) {
+    for (const file of files) {
+      if (this.pictures.length >= MAX_PICTURES) throw new Error(`One message can have ${MAX_PICTURES} pictures.`);
+      this.pictures.push(await readPicture(file));
+      this.draw();
+    }
+  }
+
+  // Pasting text keeps working: only a paste with nothing but a picture is taken over.
+  listen(node, dropped = files => this.add(files)) {
+    node.addEventListener('paste', event => {
+      const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
+      if (!files.length || event.clipboardData.types.includes('text/plain')) return;
+      event.preventDefault();
+      attempt(() => this.add(files));
+    });
+    const hasFiles = event => event.dataTransfer.types.includes('Files');
+    node.addEventListener('dragover', event => hasFiles(event) && event.preventDefault());
+    node.addEventListener('drop', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      attempt(() => dropped([...event.dataTransfer.files]));
+    });
+  }
+
+  draw() {
+    this.node.replaceChildren(...this.pictures.map(picture => h('span', { class: 'projects-tray-item' },
+      h('img', { src: picture.url, alt: picture.name }),
+      h('button', {
+        type: 'button', title: 'Remove', 'aria-label': `Remove ${picture.name}`,
+        onclick: () => {
+          this.pictures.splice(this.pictures.indexOf(picture), 1);
+          this.draw();
+        },
+      }, icon('close', 12)))));
+  }
+
+  sent() {
+    return this.pictures.map(({ name, data }) => ({ name, data }));
+  }
+
+  clear() {
+    this.pictures.length = 0;
+    this.draw();
+  }
+}
+
 // ── A chat: used for the main chat and for an open thread ──
 
 class ChatPane {
   constructor(chatId, placeholder) {
     this.chatId = chatId;
+    this.between = () => []; // what stands after a message, such as a voice conversation
     this.messages = [];
     this.nodes = new Map();
+    this.unfolded = new Set();
     this.liveText = '';
     this.following = true;
     this.position = 0;
@@ -251,6 +412,8 @@ class ChatPane {
       symbol: 'down', kind: 'projects-newest', title: 'Go to the newest message', hidden: true,
     });
     this.activity = h('div', { class: 'projects-activity' });
+    this.question = h('div', { hidden: true });
+    this.placeholder = placeholder;
     this.input = h('textarea', {
       class: 'projects-input', rows: 1, value: _drafts[chatId] || '', placeholder, 'aria-label': placeholder,
       oninput: () => {
@@ -264,14 +427,21 @@ class ChatPane {
         }
       },
     });
-    this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addFiles()) });
+    this.tray = new PictureTray(_draftPictures[chatId] ||= []);
+    this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addPicked()) });
     this.sendButton = h('button', { type: 'button', class: 'projects-send', title: 'Send', 'aria-label': 'Send', onclick: () => this.send() }, icon('send'));
     this.stopButton = button('Stop', () => this.stop(), { symbol: 'stop', hidden: true });
+    this.plus = iconButton('Add a file or a connection', 'plus', () => connections.menu(
+      this.plus, this.composer, chatId, chatById(chatId).kind === 'thread', () => this.picker.click()), { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
+    this.archived = h('div', { class: 'projects-ask projects-archived', hidden: true }, h('div', { class: 'projects-ask-text' }, 'This project is archived'),
+      h('small', {}, 'You can still read everything. Threads and scheduled tasks do not run.'),
+      button('Unarchive', () => archiveProject(_project, false), { kind: 'is-main' }));
     this.node = h('div', { class: 'projects-pane' }, this.scroller,
-      h('div', { class: 'projects-foot' }, this.toNewest, this.activity,
-        h('div', { class: 'projects-composer' },
-          iconButton('Add a text file', 'plus', () => this.picker.click()), this.picker,
-          this.input, this.stopButton, this.sendButton)));
+      this.foot = h('div', { class: 'projects-foot' }, this.toNewest, this.activity, this.question,
+        this.composer = h('div', { class: 'projects-composer' }, this.tray.node,
+          this.plus, this.picker, this.input, this.stopButton, this.sendButton),
+        this.archived));
+    this.tray.listen(this.node, files => this.addFiles(files));
     // Text that is still growing, a picture that loads late and a chat that comes back on the screen all change a size.
     const sizes = new ResizeObserver(() => this.keepPlace());
     sizes.observe(this.box);
@@ -307,13 +477,19 @@ class ChatPane {
     this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
   }
 
-  async addFiles() {
+  addPicked() {
     const files = [...this.picker.files];
     this.picker.value = '';
-    for (const file of files) {
+    return this.addFiles(files);
+  }
+
+  async addFiles(files) {
+    const isPicture = file => file.type.startsWith('image/') && file.type !== 'image/svg+xml';
+    await this.tray.add(files.filter(isPicture));
+    for (const file of files.filter(item => !isPicture(item))) {
       const text = file.size <= MAX_TEXT_FILE ? await file.text() : '';
       if (!text || text.includes('\0')) {
-        throw new Error(`${file.name} cannot be added. Only text files up to ${MAX_TEXT_FILE / 1000} KB work here.`);
+        throw new Error(`${file.name} cannot be added. Only pictures and text files up to ${MAX_TEXT_FILE / 1000} KB work here.`);
       }
       this.input.value = `${this.input.value.trimEnd()}\n\n${file.name}:\n\`\`\`\n${text.trimEnd()}\n\`\`\`\n`.trimStart();
     }
@@ -335,7 +511,7 @@ class ChatPane {
   }
 
   needsKey() {
-    return JSON.stringify([threads().map(needsUser), _files.length]);
+    return JSON.stringify([threads().map(needsUser), isArchived(), _files.length, chatById(this.chatId)?.inbox]);
   }
 
   render(forceScroll = false) {
@@ -343,22 +519,30 @@ class ChatPane {
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
     const reports = new Map(this.messages.filter(message => message.role === 'report')
       .map(message => [message.meta.chat_id, message.id]));
+    const turns = splitTurns(this.messages);
     // Messages do not change, so a node is only made again when the files or threads it shows did.
-    const nodes = this.messages.map(message => {
+    const nodeOf = message => {
+      if (message.role === 'tool') return this.toolNodes(message, calls, turns);
       const thread = message.role === 'report' && reports.get(message.meta.chat_id) === message.id
         ? chatById(message.meta.chat_id) : null;
       const why = needsUser(thread);
       const shows = message.role === 'report'
-        ? [why, why && thread.title, why && _files.filter(file => file.chat_id === thread.id).map(file => file.id)]
-        : [message.meta.name === 'show_file' && _files.map(file => file.id)];
+        ? [why, why && thread.title, why && madeFiles().filter(file => file.chat_id === thread.id).map(file => file.id)]
+        : (message.meta.pictures || []).map(picture => _files.some(file => file.id === picture.id));
       const key = JSON.stringify(shows);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, calls, this.chatId);
+      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message);
       this.nodes.set(message.id, { key, node });
       return node;
-    }).filter(Boolean);
+    };
+    const nodes = [...this.between(0), ...this.messages.flatMap(message => [nodeOf(message), this.between(message.id)].flat())].filter(Boolean);
     if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
+    for (const item of chatById(this.chatId)?.inbox || []) {
+      nodes.push(h('div', { class: 'projects-message is-user is-waiting' },
+        h('div', { class: 'projects-from-main' }, sentBy(item) ? `${sentBy(item)}, read ${item.project ? 'after this' : 'at the next step'}` : 'Read at the next step'),
+        h('div', { class: 'projects-text projects-plain' }, [item.text, ...item.pictures].filter(Boolean).join('\n'))));
+    }
     if (!nodes.length) {
       nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
     }
@@ -371,6 +555,77 @@ class ChatPane {
     if (this.following) this.keepPlace();
   }
 
+  // The tools of one turn become one list of steps, at the place of the first tool.
+  toolNodes(message, calls, turns) {
+    const turn = turns.find(item => item.tools.includes(message));
+    const result = [];
+    if (turn.tools[0] === message) {
+      const chat = chatById(this.chatId);
+      const busy = turn === turns[turns.length - 1] && (chat?.memory ? 'Making pictures' : isWaiting(chat) ? capital(waitsFor(chat)) : isBusy(chat) && 'Working');
+      const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, !!chat?.memory, turn.answered, this.unfolded.has(message.id)],
+        () => this.stepsNode(turn, calls, busy));
+      if (card) result.push(card);
+    }
+    const thread = startedThread(message);
+    const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
+    const made = message.meta.name === 'make_pictures'
+      ? (message.meta.pictures || []).map(picture => _files.find(item => item.id === picture.id)).filter(Boolean) : [];
+    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), thread && [thread.title, thread.status, dotKind(thread)]], () => {
+      if (thread) return startedRow(thread);
+      if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+      if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
+      if (message.meta.sent_to) return projectMessages.sent(message, calls.get(message.meta.call_id));
+      if (message.meta.ok && message.meta.name === 'remember') {
+        return h('div', { class: 'projects-aside' }, `Saved to the memory: ${message.content.replace(/^.*?: /, '')}`);
+      }
+      return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
+    });
+    if (shown) result.push(shown);
+    const { suggested } = message.meta;
+    if (suggested) {
+      const started = suggested.map(item => chatById(item.chat_id)).map(chat => chat && [chat.title, chat.status, dotKind(chat)]);
+      result.push(this.keep(`suggested-${message.id}`, [suggested, started, isArchived()], () => suggestedNode(this, message)));
+    }
+    if (message.meta.ask) {
+      const reply = this.messages.find(item => item.id > message.id && item.role === 'user');
+      result.push(this.keep(`ask-${message.id}`, [reply?.id], () => (reply
+        ? answeredNode(message.meta.ask, reply.meta.answer_to === message.id && reply.content)
+        : askNode(this.chatId, { message_id: message.id, ...message.meta.ask }))));
+    }
+    return result;
+  }
+
+  keep(id, shows, make) {
+    const key = JSON.stringify(shows);
+    if (this.nodes.get(id)?.key !== key) this.nodes.set(id, { key, node: make() });
+    return this.nodes.get(id).node;
+  }
+
+  stepsNode(turn, calls, busy) {
+    const first = turn.tools[0].id;
+    const unfolded = this.unfolded.has(first);
+    const { steps, actions } = turnSteps(turn, busy);
+    const done = turn.tools.filter(message => message.meta.name !== 'update_steps');
+    if (!steps.length && !actions.length && !done.length) return null;
+    const quiet = done.every(message => message.meta.ok && OWN_PLACE.includes(message.meta.name));
+    if (!steps.length && quiet) return null;
+    const raw = messages => unfolded && messages.length > 0 && h('div', { class: 'projects-steps-raw' },
+      messages.map(message => this.keep(`raw-${message.id}`, [], () => toolRow(message, calls.get(message.meta.call_id)))));
+    const rows = steps.length
+      ? steps.map(step => stepRow(step, raw(step.tools)))
+      : [...actions.map(action => stepRow(action)), busy && stepRow({ text: busy, status: 'doing', note: chatById(this.chatId)?.memory && 'waiting for memory' }), raw(done)];
+    return h('div', { class: `projects-steps ${steps.length ? '' : 'is-auto'}`, 'data-steps': first },
+      h('div', { role: 'list' }, rows),
+      done.length > 0 && h('button', {
+        type: 'button', class: 'projects-steps-more', 'aria-expanded': String(unfolded),
+        onclick: () => {
+          this.unfolded[unfolded ? 'delete' : 'add'](first);
+          this.render();
+          this.box.querySelector(`[data-steps="${first}"] .projects-steps-more`)?.focus();
+        },
+      }, unfolded ? 'Hide details' : 'Show details'));
+  }
+
   renderActivity() {
     const chat = chatById(this.chatId);
     if (!chat) return;
@@ -379,16 +634,39 @@ class ChatPane {
     const doing = chat.status === 'queued' ? STATUS_LABELS.queued : chat.live?.activity || 'working';
     this.activity.textContent = busy ? `${doing}, ${seconds}s` : chat.error;
     this.activity.classList.toggle('is-error', !busy && chat.status === 'error');
-    this.sendButton.hidden = busy;
+    this.renderQuestion(chat);
     this.stopButton.hidden = !busy;
+    this.foot.classList.toggle('is-archived', isArchived());
+    this.archived.hidden = !isArchived();
+  }
+
+  renderQuestion(chat) {
+    const id = isWaiting(chat) ? (chat.asked || chat.memory || chat.connection || chat.outgoing)?.id || '' : '';
+    if ((this.question.dataset.id || '') === id) {
+      if (id && chat.memory) this.question.querySelector('small').textContent = memoryText(chat.memory);
+      return;
+    }
+    this.question.dataset.id = id;
+    this.question.hidden = !id;
+    const done = () => attempt(refresh);
+    this.question.replaceChildren(...(id ? [chat.memory ? memoryNode(chat)
+      : chat.connection ? connections.question(chat, done)
+        : chat.outgoing ? projectMessages.question(chat, done) : commands.question(chat, done)] : []));
+    this.input.placeholder = id ? (chat.outgoing ? 'Or say what has to change' : 'Or tell this thread what to do instead') : this.placeholder;
+    this.input.setAttribute('aria-label', this.input.placeholder);
   }
 
   async send() {
     const text = this.input.value.trim();
-    if (!text || isBusy(chatById(this.chatId))) return;
-    if (!await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text }))) return;
+    const pictures = this.tray.sent();
+    if ((!text && !pictures.length) || this.sending) return;
+    this.sending = true;
+    const done = await attempt(() => api(`/chats/${this.chatId}/messages`, 'POST', { text, pictures }));
+    this.sending = false;
+    if (!done) return;
     _drafts[this.chatId] = '';
     this.input.value = '';
+    this.tray.clear();
     this.fitInput();
     await attempt(refresh);
     this.render(true);
@@ -402,51 +680,253 @@ class ChatPane {
   }
 }
 
+// ── What a chat did, as a list of steps ──
+
+function splitTurns(messages) {
+  const turns = [];
+  for (const message of messages) {
+    if ((message.role === 'user' && !message.meta.during) || !turns.length) turns.push({ tools: [], calls: new Map() });
+    const turn = turns[turns.length - 1];
+    if (message.role === 'tool') turn.tools.push(message);
+    for (const call of message.meta.tool_calls || []) turn.calls.set(call.id, call);
+    if (message.role === 'assistant') turn.answered = !message.meta.tool_calls && !message.meta.stopped;
+  }
+  return turns;
+}
+
+// The plan of the model. Without one the actions that really happened, in plain words.
+function turnSteps(turn, busy) {
+  const plan = turn.tools.filter(message => message.meta.steps).pop()?.meta.steps;
+  if (!plan) return { steps: [], actions: actionLines(turn.tools, turn.calls) };
+  const steps = plan.map(step => ({ ...step, tools: [] }));
+  let now = 0;
+  for (const message of turn.tools) {
+    const sent = message.meta.steps;
+    if (sent) {
+      const doing = sent.findIndex(step => step.status === 'doing');
+      const open = doing >= 0 ? doing : sent.findIndex(step => step.status === 'todo');
+      now = open >= 0 ? open : sent.length - 1;
+    } else if (message.meta.name !== 'update_steps') steps[Math.min(now, steps.length - 1)].tools.push(message);
+  }
+  for (const step of steps.filter(item => item.status === 'doing')) {
+    // The answer itself is often the last step, and a model does not tick it off after that.
+    if (!busy) step.status = turn.answered ? 'done' : 'todo';
+    else {
+      const last = actionLines(step.tools, turn.calls).pop();
+      step.note = busy === 'Working' ? last && [last.plain || last.text, last.note].filter(Boolean).join(', ') : busy;
+    }
+  }
+  return { steps, actions: [] };
+}
+
+function actionLines(tools, calls) {
+  const groups = [];
+  for (const message of tools) {
+    const { name, ok } = message.meta;
+    if (name === 'run_command') {
+      groups.push({ line: commands.line(message, calls.get(message.meta.call_id)) });
+      continue;
+    }
+    if (name === 'make_pictures' && ok) {
+      const count = message.meta.pictures.length;
+      groups.push({ line: { text: count === 1 ? 'Made a picture' : `Made ${count} pictures`, status: 'done', note: `${message.meta.seconds} s` } });
+      continue;
+    }
+    if (message.meta.connection) {
+      const text = connections.what(message.meta.connection);
+      if (groups[groups.length - 1]?.line?.text !== text) groups.push({ line: { text, status: ok ? 'done' : 'failed' } });
+      continue;
+    }
+    if (name === 'message_project' && !ok) {
+      groups.push({ line: { text: 'The message to another project was not sent', status: 'failed' } });
+      continue;
+    }
+    if (!ok || OWN_PLACE.includes(name)) continue;
+    const detail = toolDetail(calls.get(message.meta.call_id));
+    const last = groups[groups.length - 1];
+    if (last?.name === name) last.details.add(detail);
+    else groups.push({ name, details: new Set([detail]) });
+  }
+  return groups.map(({ name, details, line }) => {
+    if (line) return line;
+    const [one, many] = ACTIONS[name] || [() => `Used ${name}`, () => `Used ${name}`];
+    return { text: details.size === 1 ? one([...details][0]) : many(details.size), status: 'done' };
+  });
+}
+
+function stepRow({ text, status, note }, raw) {
+  const mark = h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': STEP_MARKS[status][1] }, icon(STEP_MARKS[status][0], 18));
+  return h('div', { class: `projects-step is-${status}`, role: 'listitem' }, mark,
+    h('div', {}, h('span', { class: 'projects-step-text' }, text), note && h('small', {}, note), raw));
+}
+
+function startedThread(message) {
+  if (!['start_thread', 'message_thread'].includes(message.meta.name) || !message.meta.ok) return null;
+  return chatById(message.content.match(/ with id (\w+)/)?.[1]);
+}
+
+function startedRow(chat) {
+  return h('button', { type: 'button', class: 'projects-needs-open is-started', onclick: () => attempt(() => openThread(chat.id)) },
+    statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title)),
+    h('small', {}, isReady(chat) ? 'ready' : STATUS_LABELS[chat.status]), icon('right', 14));
+}
+
+// Threads that the main chat proposes. Nothing starts before the user presses a button.
+function suggestedNode(pane, message) {
+  const { suggested } = message.meta;
+  const open = suggested.filter(item => !item.chat_id).length;
+  const start = index => attempt(async () => {
+    const buttons = [...node.querySelectorAll('.projects-suggested-start, footer button')];
+    buttons.forEach(item => { item.disabled = true; });
+    try {
+      await api(`/projects/${_project.id}/suggestions`, 'POST', { message_id: message.id, index });
+    } finally {
+      // Also after an error, because a part can have started, here or in another window.
+      const { messages } = await api(`/chats/${pane.chatId}/messages?after=${message.id - 1}`);
+      Object.assign(message, messages[0]);
+      buttons.forEach(item => { item.disabled = false; });
+      await refresh();
+      pane.render();
+    }
+  });
+  const node = h('section', { class: 'projects-suggested', 'aria-label': 'Suggested threads' }, h('h4', {}, 'Suggested threads'),
+    suggested.map((item, index) => {
+      const chat = chatById(item.chat_id);
+      if (chat) return h('div', {}, startedRow(chat));
+      return h('div', {}, h('span', {}, h('strong', {}, item.title), h('small', {}, item.chat_id ? 'This thread is deleted' : [item.why,
+        _project.folders.length > 1 && `In ${codeOf(item).name}.`].filter(Boolean).join(' '))),
+        !item.chat_id && !isArchived() && h('button', {
+          type: 'button', class: 'projects-icon-btn projects-suggested-start', title: 'Start this thread',
+          'aria-label': `Start ${item.title}`, onclick: () => start(index),
+        }, icon('start', 16)));
+    }),
+    open > 1 && !isArchived() && h('footer', {}, button(`Start all ${open}`, () => start(null), { kind: 'is-main' })));
+  return node;
+}
+
 function shownBy(message, call, chatId) {
   if (message.meta.name !== 'show_file' || !message.meta.ok) return null;
   try {
     const name = JSON.parse(call.function.arguments).name.split(/[\\/]/).pop().trim().slice(0, 80);
-    return _files.find(item => item.chat_id === chatId && item.name === name);
+    return _files.find(item => item.chat_id === chatId && item.name === name && item.kind !== 'sent');
   } catch {
     return null;
   }
 }
 
-function toolRow(message, calls, chatId) {
-  const call = calls.get(message.meta.call_id);
-  let detail = '';
+function toolDetail(call) {
   try {
     const values = JSON.parse(call?.function.arguments || '{}');
-    detail = values.path || values.name || values.title || values.text || '';
-  } catch { /* the model sent broken arguments, the output says so */ }
-  const file = shownBy(message, call, chatId);
-  if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
+    return String(values.path || values.name || values.title || values.text || values.query || values.url || '');
+  } catch {
+    return ''; // the model sent broken arguments, the output says so
+  }
+}
+
+function siteName(url) {
+  try {
+    return new URL(url.includes('://') ? url : `https://${url}`).hostname.replace(/^www\./, '');
+  } catch {
+    return 'a web page';
+  }
+}
+
+function toolRow(message, call) {
+  if (message.meta.name === 'run_command') return commands.row(message, call);
   return h('details', { class: message.meta.ok ? '' : 'is-failed' },
-    h('summary', {}, `${message.meta.name} ${detail}`),
+    h('summary', {}, message.meta.connection ? connections.what(message.meta.connection) : `${message.meta.name} ${toolDetail(call)}`),
     h('pre', {}, call ? `${call.function.arguments}\n\n${message.content}` : message.content));
+}
+
+function madeCard(file) {
+  return h('button', { type: 'button', class: 'projects-card', title: file.name, onclick: () => openFile(file) },
+    filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, file.name)));
+}
+
+const inGb = bytes => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`;
+const memoryText = ({ free, need }) => (need
+  ? `${inGb(need)} must be free, now it is ${inGb(free)}. Close a large program, such as a game. The thread goes on by itself when there is room.`
+  : 'The laptop does not answer now. The thread goes on by itself when it is back and there is room.');
+
+function memoryNode(chat) {
+  const without = h('button', {
+    type: 'button', class: 'projects-ask-option', onclick: () => attempt(async () => {
+      without.disabled = true;
+      try {
+        await api(`/chats/${chat.id}/without-pictures`, 'POST', { id: chat.memory.id });
+      } catch (error) {
+        without.disabled = false;
+        throw error;
+      } finally {
+        await refresh();
+      }
+    }),
+  }, h('span', {}, 'Go on without pictures'));
+  return h('section', { class: 'projects-ask', 'aria-label': 'Waiting for memory' },
+    h('div', { class: 'projects-ask-text' }, 'Not enough free memory for pictures'), h('small', {}, memoryText(chat.memory)), without);
 }
 
 function shownFile(file) {
   return h('button', { type: 'button', class: 'projects-card is-large', title: file.name, onclick: () => openFile(file) }, filePreview(file, true));
 }
 
+// ── A question with buttons ──
+
+function askNode(chatId, ask, thread = null) {
+  const answer = option => attempt(async () => {
+    const buttons = [...node.querySelectorAll('.projects-ask-option')];
+    buttons.forEach(item => { item.disabled = true; });
+    try {
+      await api(`/chats/${chatId}/answer`, 'POST', { message_id: ask.message_id, option });
+    } catch (error) {
+      buttons.forEach(item => { item.disabled = false; });
+      throw error;
+    } finally {
+      await refresh();
+    }
+  });
+  const node = h('div', { class: 'projects-ask', role: 'group', 'aria-label': ask.question },
+    thread && h('button', { type: 'button', class: 'projects-ask-from', onclick: () => attempt(() => openThread(thread.id)) },
+      statusDot('done'), h('span', {}, h('strong', {}, thread.title), ' asks'), 'Open thread', icon('right', 14)),
+    h('div', { class: 'projects-ask-text' }, ask.question),
+    ask.options.map((option, index) => h('button', {
+      type: 'button', class: `projects-ask-option ${option.recommended ? 'is-advised' : ''}`, onclick: () => answer(index),
+    }, h('span', {}, option.label, option.detail && h('small', {}, option.detail)), option.recommended && h('em', {}, 'Recommended'))),
+    !thread && h('small', {}, 'Or type your own answer below'));
+  return node;
+}
+
+function answeredNode(ask, label) {
+  return h('div', { class: 'projects-ask is-answered' },
+    h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': 'answered' }, icon('check', 18)),
+    h('div', {}, label || 'Answered in your own words', h('small', {}, ask.question)));
+}
+
 function needsLine(chat, why) {
   if (!why) return null;
-  const files = _files.filter(file => file.chat_id === chat.id).slice(0, 4);
+  if (chat.question) return askNode(chat.id, chat.question, chat);
+  const files = madeFiles().filter(file => file.chat_id === chat.id).slice(0, 4);
   return h('div', { class: 'projects-needs' },
     h('button', { type: 'button', class: 'projects-needs-open', onclick: () => attempt(() => openThread(chat.id)) },
       statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title), ` needs you: ${why}`), icon('right', 14)),
     h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
 }
 
-function messageNode(message, calls, chatId) {
-  if (message.role === 'tool') return toolRow(message, calls, chatId);
-  if (!message.content) return null;
+function messageNode(message) {
+  if (message.meta.answer_to || message.meta.from === 'start') return null; // the question shows it, or nobody wrote it
+  const pictures = (message.meta.pictures || []).map(({ id, name }) => {
+    const file = _files.find(item => item.id === id);
+    return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
+  });
+  if (!message.content && !pictures.length) return null;
   if (message.meta.from === 'github') {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
   return h('div', { class: `projects-message is-${message.role}` },
-    message.role === 'user' ? h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
+    sentBy(message.meta) && h('div', { class: 'projects-from-main' }, sentBy(message.meta)),
+    message.meta.spoken && h('div', { class: 'voice-spoken' }, icon('mic', 13), 'Spoken'),
+    pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
+    message.role === 'user' && message.meta.from !== 'project' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
 
 // ── Loading ──
@@ -463,6 +943,8 @@ function takeProject(data) {
   _project = data.project;
   _chats = data.chats;
   _files = data.files;
+  _documents = data.documents;
+  _schedules = data.schedules;
 }
 
 async function openProject(id) {
@@ -478,6 +960,8 @@ async function openProject(id) {
   _tab = 'threads';
   _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, 'Ask something or give a task');
   part('chat').replaceChildren(_mainPane.node);
+  _voice?.close();
+  _voice = new ProjectVoice(id, _mainPane, { h, icon, button, attempt });
   renderAll();
   await _mainPane.load(true);
   _mainPane.input.focus();
@@ -486,7 +970,7 @@ async function openProject(id) {
 async function refresh() {
   if (!_view || !_project) return;
   const id = _project.id;
-  const seen = () => JSON.stringify([_chats.map(chat => [chat.id, chat.status, chat.has_changes, chat.pull?.state]), _files.map(file => file.id)]);
+  const seen = () => JSON.stringify([_chats.map(chat => [chat.id, chat.status, chat.has_changes, chat.pull?.state, chat.resolved]), _files.map(file => file.id), _documents.map(item => item.id)]);
   const before = seen();
   const data = await api(`/projects/${id}`);
   if (_project?.id !== id) return;
@@ -497,7 +981,9 @@ async function refresh() {
   renderModelLine();
   if (_tab === 'threads') renderThreads();
   else if (_tab === 'files' && changed) renderFiles();
+  else if (_tab === 'schedules') renderSchedules(true);
   else if (_tab === 'log') await renderLog(true);
+  else if (_tab === 'memory') await renderMemory(true);
   else if (_tab === 'thread') renderThreadHead();
   await Promise.all([_mainPane, _tab === 'thread' ? _threadPane : null].filter(Boolean).map(pane => pane.load()));
 }
@@ -520,6 +1006,7 @@ function schedule() {
 // ── Right side ──
 
 function show(tab) {
+  if (tab !== _tab && _view) part('body').scrollTop = 0;
   _tab = tab;
   renderAll();
 }
@@ -531,13 +1018,16 @@ function renderAll() {
   renderTabs();
   renderModelLine();
   _view.classList.toggle('is-empty', !_project);
+  _view.classList.toggle('is-archived', isArchived());
   const body = part('body');
   body.className = 'projects-body';
   if (!_project || _tab === 'new-project') renderNewProject(body);
   else if (_tab === 'new-thread') renderNewThread(body);
   else if (_tab === 'settings') renderSettings(body);
   else if (_tab === 'files') renderFiles();
+  else if (_tab === 'schedules') renderSchedules();
   else if (_tab === 'log') attempt(() => renderLog());
+  else if (_tab === 'memory') attempt(() => renderMemory());
   else if (_tab === 'thread') renderThread(body);
   else {
     body.replaceChildren();
@@ -549,7 +1039,7 @@ function renderProjectPicker() {
   const picker = part('project');
   if (!picker) return;
   picker.replaceChildren(
-    ..._projects.map(project => h('option', { value: project.id }, project.active ? `${project.name}, working` : project.name)),
+    ..._projects.filter(project => !project.archived || project.id === _project?.id).map(project => h('option', { value: project.id }, project.active ? `${project.name}, working` : project.name)),
     h('option', { value: '' }, 'New project'));
   picker.value = _tab === 'new-project' || !_project ? '' : _project.id;
 }
@@ -560,7 +1050,7 @@ function renderTabs() {
     type: 'button', role: 'tab', class: `projects-tab${tab === active ? ' active' : ''}`,
     'aria-selected': String(tab === active), onclick: () => show(tab),
   }, label)));
-  part('new-thread').hidden = !_project;
+  part('new-thread').hidden = !_project || isArchived();
 }
 
 function renderModelLine() {
@@ -574,18 +1064,21 @@ function renderModelLine() {
 
 function renderNote() {
   const note = part('note');
-  const { github_note: text, github_problem: problem } = _project || {};
-  const inThread = _tab === 'thread' && chatById(_threadPane?.chatId)?.pull?.problem === problem;
-  const state = JSON.stringify([_project?.id, text, problem, inThread]);
+  const folders = _project ? openFolders() : [];
+  const code = folders.find(item => item.github_note);
+  const { github_note: text, github_problem: problem } = code || {};
+  const shown = _tab === 'thread' && chatById(_threadPane?.chatId);
+  const inThread = shown && shown.pull?.problem === problem && codeOf(shown) === code;
+  const state = JSON.stringify([_project?.id, code?.id, folders.length, text, problem, inThread, isArchived()]);
   if (note.dataset.state === state) return;
   note.dataset.state = state;
-  note.hidden = !text;
+  note.hidden = !text || isArchived();
   note.replaceChildren(...[
-    text && h('div', { class: 'projects-note-line is-error' }, h('span', {}, `GitHub: ${text}`),
+    text && h('div', { class: 'projects-note-line is-error' }, h('span', {}, `GitHub${folders.length > 1 ? `, ${code.name}` : ''}: ${text}`),
       problem === 'login' && !inThread && signInButton(),
       problem === 'folder' && !inThread && button('Solve this', event => {
         event.currentTarget.remove();
-        note.append(ownWorkPanel());
+        note.append(ownWorkPanel(code));
       })),
   ].filter(Boolean));
 }
@@ -593,8 +1086,8 @@ function renderNote() {
 const signInButton = () => button('Sign in again', () => settingsModule.open('integrations'), { kind: 'is-main' });
 
 // The code folder has work that GitHub does not have. The user chooses what happens with it.
-function ownWorkPanel() {
-  const project = _project;
+function ownWorkPanel(code) {
+  const path = `/projects/${_project.id}/own-work?folder=${code.id}`;
   const panel = h('section', { class: 'projects-own', 'aria-label': 'Your code folder and GitHub are out of step' },
     h('div', { class: 'projects-muted' }, 'Looking at your code folder'));
   const choice = (title, text, label, send, kind) => h('div', { class: 'projects-own-choice' },
@@ -602,13 +1095,13 @@ function ownWorkPanel() {
     button(label, () => solve(send), { kind }));
   const solve = async send => {
     for (const node of panel.querySelectorAll('button')) node.disabled = true;
-    const done = await attempt(() => api(`/projects/${project.id}/own-work`, 'POST', { send }));
+    const done = await attempt(() => api(path, 'POST', { send }));
     for (const node of panel.querySelectorAll('button')) node.disabled = false;
     if (done) uiModule.showToast(done.branch ? `Kept in the branch ${done.branch}` : 'Your code folder is up to date');
     await attempt(refresh);
   };
   const show = ({ commits, files, changed }) => {
-    const waiting = _chats.some(chat => chat.pull?.problem === 'folder');
+    const waiting = _chats.some(chat => chat.pull?.problem === 'folder' && codeOf(chat).id === code.id);
     const total = commits.length + (changed.length ? 1 : 0);
     if (!total) {
       panel.replaceChildren(h('div', { class: 'projects-own-choice' }, h('div', {}, 'Your code folder has nothing of its own any more.'),
@@ -629,15 +1122,19 @@ function ownWorkPanel() {
       h('div', {}, h('div', { class: 'projects-muted' }, `Only in your folder: ${total} ${total === 1 ? 'change' : 'changes'}, ${files} ${files === 1 ? 'file' : 'files'}`), list),
       choice('Set it aside', `Nothing is lost. It stays on this computer in a branch of its own. Your folder gets the newest code from GitHub${waiting ? ', and the waiting thread is sent' : ''}.`,
         waiting ? 'Set aside and send' : 'Set aside', false, 'is-main'),
-      choice('Send it to GitHub too', `Also opens a pull request with this work.${_project.github_public ? ' The repository is public, so everyone can see it.' : ''}`,
+      choice('Send it to GitHub too', `Also opens a pull request with this work.${code.github_public ? ' The repository is public, so everyone can see it.' : ''}`,
         'Open a pull request', true, ''));
   };
-  api(`/projects/${project.id}/own-work`).then(show, error => panel.replaceChildren(h('div', { class: 'is-error', role: 'alert' }, error.message)));
+  api(path).then(show, error => panel.replaceChildren(h('div', { class: 'is-error', role: 'alert' }, error.message)));
   return panel;
 }
 
+// Resolved starts folded, also for someone who chose which groups are folded before it existed.
+const foldedGroups = () => stored(GROUPS_FOLDED_KEY, ['Merged']);
+const isShown = name => foldedGroups().includes(name) === (name === RESOLVED);
+
 function toggleGroup(name) {
-  const folded = stored(GROUPS_FOLDED_KEY, ['Merged']);
+  const folded = foldedGroups();
   localStorage.setItem(GROUPS_FOLDED_KEY, JSON.stringify(
     folded.includes(name) ? folded.filter(item => item !== name) : [...folded, name]));
   renderThreads();
@@ -654,45 +1151,41 @@ function groupSection(name, count, shown, content, extra = null) {
     shown && content);
 }
 
-function clearDone() {
-  for (const chat of threads()) {
-    if (isDone(chat) && isSeen(chat)) _read.cleared[chat.id] = chat.updated_at;
-  }
-  saveRead();
-  renderThreads();
+const canResolve = chat => isDone(chat) && isSeen(chat) && !isResolved(chat);
+
+async function resolveDone() {
+  await attempt(() => Promise.all(threads().filter(canResolve).map(chat => api(`/chats/${chat.id}`, 'PATCH', { resolved: true }))));
+  await attempt(refresh);
 }
 
 function renderThreads() {
   const body = part('body');
-  const list = threads().filter(chat => !isCleared(chat));
-  const folded = stored(GROUPS_FOLDED_KEY, ['Merged']);
+  const list = threads();
   const groups = GROUPS.map(([name]) => [name, []]);
-  for (const chat of list) groups[GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
-  const canClear = groups.some(([name, chats]) => name === 'Done' && chats.some(isSeen));
-  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id), folded, canClear]);
+  for (const chat of list) groups[isResolved(chat) ? GROUPS.length - 1 : GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
+  const canClear = !isArchived() && list.some(canResolve);
+  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id), foldedGroups(), canClear]);
   for (const chat of list) {
     if (!_rows.has(chat.id)) _rows.set(chat.id, threadRow(chat.id));
     _rows.get(chat.id).update(chat);
   }
   if (body.dataset.layout === layout && body.childElementCount) return;
   body.dataset.layout = layout;
-  if (!list.length && !_files.length) {
-    body.replaceChildren(h('div', { class: 'projects-empty' }, threads().length
-      ? 'No open threads. The log keeps what you cleared.'
-      : 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
+  const made = madeFiles();
+  if (!list.length && !made.length) {
+    body.replaceChildren(h('div', { class: 'projects-empty' }, 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
     return;
   }
-  const newest = _files.slice(0, 3);
-  const isShown = name => !folded.includes(name);
+  const newest = made.slice(0, 3);
   body.replaceChildren(
-    ...(newest.length ? [groupSection('Made by threads', _files.length, isShown('Made by threads'),
+    ...(newest.length ? [groupSection('Made by threads', made.length, isShown('Made by threads'),
       h('div', { class: 'projects-strip' }, newest.map(file => fileCard(file)),
-        _files.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
+        made.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
     ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => groupSection(name, chats.length, isShown(name),
       chats.map(chat => _rows.get(chat.id).node),
       name === 'Done' && canClear && h('button', {
-        type: 'button', class: 'projects-group-clear', title: 'Hide the threads you have read. The log keeps them.', onclick: clearDone,
-      }, 'Clear'))));
+        type: 'button', class: 'projects-group-clear', title: 'Move the threads that you have read to Resolved', onclick: resolveDone,
+      }, 'Resolve all'))));
 }
 
 function threadRow(id) {
@@ -708,25 +1201,29 @@ function threadRow(id) {
     onclick: event => !event.target.closest('.projects-card') && attempt(() => openThread(id)),
   }, dot, h('div', { class: 'projects-row-main' },
     h('button', { type: 'button', class: 'projects-row-open' }, title, when),
-    now, h('div', { class: 'projects-row-meta projects-muted' }, model, changes), cards));
+    now, h('div', { class: 'projects-row-meta projects-muted' }, model, changes), cards), threadMenuButton(id));
   return {
     node,
     update(chat) {
       dot.className = `projects-dot is-${dotKind(chat)}`;
       title.textContent = chat.title;
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
-      now.textContent = isBusy(chat)
+      const text = isBusy(chat)
         ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
-        : (!isDone(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
-          || chat.summary || chat.error || STATUS_LABELS[chat.status];
+        : chat.memory ? 'Waits for free memory to make pictures'
+        : isWaiting(chat) ? (chat.connection ? `Wants to use a connection: ${connections.what(chat.connection)}` : commands.wants(chat))
+          : (!isDone(chat) && !isAsking(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
+            || (isAsking(chat) ? `Asks: ${chat.question?.question || chat.summary}` : chat.summary) || chat.error || STATUS_LABELS[chat.status];
+      now.replaceChildren(...[text].flat());
       now.classList.toggle('is-error', chat.status === 'error');
-      model.textContent = `Local, ${chat.model || _project.thread_model || 'no model'}`;
+      model.textContent = `${_project.folders.length > 1 ? `${codeOf(chat).name}, local` : 'Local'}, ${
+        chat.model || _project.thread_model || 'no model'}`;
       const count = [chat.pull?.number && `#${chat.pull.number}`, changeText(chat)].filter(Boolean).join(', ');
       if (changes.dataset.count !== count) {
         changes.dataset.count = count;
         changes.replaceChildren(...(count ? [icon('merge', 13), count] : []));
       }
-      const files = _files.filter(file => file.chat_id === id).slice(0, 3);
+      const files = madeFiles().filter(file => file.chat_id === id).slice(0, 3);
       const key = files.map(file => file.id).join();
       if (cards.dataset.key !== key) {
         cards.dataset.key = key;
@@ -734,6 +1231,60 @@ function threadRow(id) {
       }
     },
   };
+}
+
+// ── What the user can do with a thread ──
+
+function threadMenuButton(id) {
+  return h('button', {
+    type: 'button', class: 'projects-more', title: 'Thread actions', 'aria-label': 'Thread actions', 'aria-haspopup': 'menu',
+    onclick: event => {
+      const chat = chatById(id);
+      popMenu(event, [
+        isResolved(chat) ? ['Reopen', () => resolveThread(chat, false)] : !isBusy(chat) && ['Mark as resolved', () => resolveThread(chat, true)],
+        ['Rename', () => renameThread(chat)],
+        ['Delete', () => deleteThread(chat), true],
+      ]);
+    },
+  }, icon('more', 16));
+}
+
+async function resolveThread(chat, resolved) {
+  const done = await attempt(() => api(`/chats/${chat.id}`, 'PATCH', { resolved }));
+  if (!done) return;
+  if (!resolved) {
+    delete _read.cleared[chat.id];
+    markSeen(done);
+  }
+  if (_tab === 'thread' && resolved) show('threads');
+  await attempt(refresh);
+}
+
+async function renameThread(chat) {
+  const title = (await uiModule.styledPrompt('', { title: 'Rename thread', defaultValue: chat.title, confirmText: 'Rename' }))?.trim();
+  if (!title || title === chat.title) return;
+  await attempt(() => api(`/chats/${chat.id}`, 'PATCH', { title }));
+  await attempt(refresh);
+}
+
+async function deleteThread(chat) {
+  const sent = chat.pull?.number > 0;
+  const yes = await confirmLines([
+    'The thread and its messages disappear from Odysseus. This cannot be undone.',
+    isBusy(chat) && 'It is still working. That work stops.',
+    chat.has_changes && !sent && `Its work (${changeText(chat)}) is not merged. That work is lost.`,
+    sent && !['merged', 'closed'].includes(chat.pull.state) && `Pull request #${chat.pull.number} on GitHub stays open, but Odysseus no longer follows it.`,
+    chat.status === 'merged' && `What was merged stays in ${codeOf(chat).base_branch}.`,
+  ], { title: `Delete ${chat.title}?`, confirmText: 'Delete thread', danger: true });
+  if (!yes || !await attempt(() => api(`/chats/${chat.id}`, 'DELETE'))) return;
+  delete _drafts[chat.id];
+  delete _draftPictures[chat.id];
+  if (_threadPane?.chatId === chat.id) {
+    if (_tab === 'thread') _tab = 'threads';
+    _threadPane = null;
+  }
+  await attempt(refresh);
+  renderAll();
 }
 
 // ── One thread ──
@@ -756,6 +1307,32 @@ function modelSelect(endpointId, model, emptyLabel, props = {}) {
     [['', emptyLabel], ...options].map(([key, label]) => h('option', { value: key, selected: key === value }, label)));
 }
 
+const canThink = (endpointId, model) => _models.some(item => item.endpoint_id === endpointId && item.model === model && item.thinks);
+
+function thinkingButton(chat) {
+  const choose = thinking => attempt(async () => {
+    await api(`/chats/${chat.id}`, 'PATCH', { thinking });
+    await refresh();
+  });
+  return h('button', {
+    type: 'button', class: 'projects-field-input projects-thinking', disabled: isBusy(chat) || isArchived(), 'aria-haspopup': 'menu',
+    onclick: event => popMenu(event, Object.entries(THINKING).map(([value, [label, detail]]) => [
+      h('span', { class: value === chat.thinking ? 'is-chosen' : '' }, label, h('small', {}, detail)), () => choose(value)])),
+  }, THINKING[chat.thinking][0], icon('down', 14));
+}
+
+const thinkingSelect = value => h('select', { class: 'projects-field-input' }, Object.entries(THINKING).map(([key, [label, detail]]) =>
+  h('option', { value: key, selected: key === value }, `${label}: ${detail.charAt(0).toLowerCase()}${detail.slice(1)}`)));
+
+// Only there when Odysseus can switch it for the chosen model.
+function thinkingField(label, select, model) {
+  const node = field(label, select);
+  const look = () => { node.hidden = !canThink(...readModel(model)); };
+  model.addEventListener('change', look);
+  look();
+  return node;
+}
+
 const readModel = select => (select.value ? JSON.parse(select.value) : ['', '']);
 
 function renderThread(body) {
@@ -770,11 +1347,11 @@ function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
-  const state = JSON.stringify([chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.pull, _threadPane.view]);
+  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, chat.pull, _threadPane.view]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
   const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
-    disabled: isBusy(chat), 'aria-label': 'Model of this thread',
+    disabled: isBusy(chat) || isArchived(), 'aria-label': 'Model of this thread',
     onchange: () => attempt(async () => {
       const [endpoint_id, model] = readModel(select);
       await api(`/chats/${chat.id}`, 'PATCH', { endpoint_id, model });
@@ -782,10 +1359,10 @@ function renderThreadHead() {
     }),
   });
   const onChanges = _threadPane.view === 'changes';
-  const canMerge = chat.has_changes && !isBusy(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
-  const problem = !isBusy(chat) && chat.pull?.problem;
-  const retry = !isBusy(chat) && problem !== 'folder' && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
-  const canClose = !isBusy(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
+  const canMerge = !isArchived() && chat.has_changes && !isOpen(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
+  const problem = !isOpen(chat) && chat.pull?.problem;
+  const retry = !isArchived() && !isOpen(chat) && problem !== 'folder' && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
+  const canClose = !isArchived() && !isOpen(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
   head.replaceChildren(...[
     h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
       h('h2', {}, chat.title),
@@ -794,14 +1371,17 @@ function renderThreadHead() {
           _threadPane.view = onChanges ? 'chat' : 'changes';
           renderAll();
         }),
-        canMerge && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
+        canMerge && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }),
+        threadMenuButton(chat.id))),
     h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
-      h('span', {}, stateText(chat)),
+      h('span', {}, isResolved(chat) ? `resolved, ${stateText(chat)}` : stateText(chat)),
       chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
-      chat.pull?.number > 0 && h('span', {}, `into ${_project.base_branch}`),
-      chat.has_changes && h('span', {}, changeText(chat)), select),
+      chat.pull?.number > 0 && h('span', {}, `into ${codeOf(chat).base_branch}`),
+      _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`),
+      chat.has_changes && h('span', {}, changeText(chat)), select,
+      canThink(chat.endpoint_id || _project.thread_endpoint_id, chat.model || _project.thread_model) && thinkingButton(chat)),
     pullPanel(chat),
-    problem === 'folder' && ownWorkPanel(),
+    problem === 'folder' && !isArchived() && ownWorkPanel(codeOf(chat)),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
       problem === 'login' && signInButton(),
       retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge || problem === 'login' ? '' : 'is-main' }),
@@ -878,13 +1458,14 @@ async function mergeThread(id) {
   const commit = _threadPane.shownCommit;
   if (!commit) return;
   const chat = chatById(id);
+  const branch = codeOf(chat).base_branch;
   const yes = await uiModule.styledConfirm(
-    `Merge "${chat.title}" (${changeText(chat)}) into ${_project.base_branch}${chat.pull ? ' on GitHub' : ''}?`, { title: 'Merge thread', confirmText: 'Merge' });
+    `Merge "${chat.title}" (${changeText(chat)}) into ${branch}${_project.folders.length > 1 ? ` of ${codeOf(chat).name}` : ''}${chat.pull ? ' on GitHub' : ''}?`, { title: 'Merge thread', confirmText: 'Merge' });
   if (!yes) return;
   try {
     const done = await api(`/chats/${id}/merge`, 'POST', { head_commit: commit });
-    uiModule.showToast(done.commit ? `Merged into ${_project.base_branch}`
-      : `The tests run once more with the newest ${_project.base_branch}. Then it merges by itself.`);
+    uiModule.showToast(done.commit ? `Merged into ${branch}`
+      : `The tests run once more with the newest ${branch}. Then it merges by itself.`);
     if (_threadPane?.chatId === id) _threadPane.view = 'chat';
   } finally {
     await refresh();
@@ -913,7 +1494,7 @@ function fileContent(file) {
 }
 
 function filePreview(file, small) {
-  const holder = h('span', { class: `projects-preview is-${file.kind}${small ? ' is-small' : ''}` });
+  const holder = h('span', { class: `projects-preview is-${file.kind === 'page' ? 'page' : 'image'}${small ? ' is-small' : ''}` });
   if (file.kind === 'page' && !small) {
     const frame = h('iframe', { title: file.name, referrerPolicy: 'no-referrer' });
     frame.setAttribute('sandbox', 'allow-scripts');
@@ -940,10 +1521,20 @@ function fileCard(file) {
 }
 
 function renderFiles() {
-  const body = part('body');
-  body.replaceChildren(_files.length
-    ? h('div', { class: 'projects-strip is-wrapped' }, _files.map(file => fileCard(file)))
-    : h('div', { class: 'projects-empty' }, 'Pictures and pages that a thread makes appear here.'));
+  const made = madeFiles();
+  const sent = _files.filter(file => file.kind === 'sent');
+  const group = (title, files) => files.length > 0 && h('section', { class: 'projects-files' },
+    h('div', { class: 'projects-files-head' }, h('h3', {}, `${title}, ${files.length}`)),
+    h('div', { class: 'projects-strip is-wrapped' }, files.map(file => fileCard(file))));
+  part('body').replaceChildren(...[
+    added.section(_project.id, _documents, _openFolders, refresh),
+    group('Made by threads', made), group('Pictures that you sent', sent),
+    !made.length && h('p', { class: 'projects-muted' }, 'Pictures and pages that a thread makes appear here too.'),
+  ].filter(Boolean));
+}
+
+function renderSchedules(onlyWhenNew = false) {
+  plans.render(part('body'), _project.id, _schedules, refresh, onlyWhenNew);
 }
 
 function openFile(file) {
@@ -967,6 +1558,55 @@ function logText(event) {
   if (event.kind === 'model') return `step ${data.step}, ${data.seconds}s, ${data.tokens_in ?? '?'} in, ${data.tokens_out ?? '?'} out ${data.error || ''}`;
   if (event.kind === 'tool') return `${data.name} ${data.arguments}`;
   return data.error || data.text || data.reason || [data.note, (data.commit || '').slice(0, 10)].filter(Boolean).join(' ');
+}
+
+async function renderMemory(onlyWhenNew = false) {
+  const body = part('body');
+  const id = _project.id;
+  const { notes, skills } = await api(`/projects/${id}/memory`);
+  if (_tab !== 'memory' || _project?.id !== id) return;
+  const shown = JSON.stringify([id, notes, skills]);
+  if (onlyWhenNew && body.dataset.memory === shown) return;
+  body.dataset.memory = shown;
+  const change = (path, method, data) => attempt(async () => {
+    try {
+      await api(`/projects/${id}${path}`, method, data);
+    } finally {
+      await renderMemory();
+    }
+  });
+  const edit = async note => {
+    const text = (await uiModule.styledPrompt('', { title: 'Change this note', defaultValue: note.text, confirmText: 'Save' }))?.trim();
+    if (text && text !== note.text) await change(`/memory/${note.id}`, 'PUT', { text });
+  };
+  const add = body.querySelector('.projects-memory-add') || h('form', {
+    class: 'projects-memory-add',
+    onsubmit: event => {
+      event.preventDefault();
+      const input = add.querySelector('input');
+      const text = input.value.trim();
+      if (text) attempt(async () => {
+        await api(`/projects/${_project.id}/memory`, 'POST', { text });
+        input.value = '';
+        await renderMemory();
+      });
+    },
+  }, textInput('', { placeholder: 'Add a note', 'aria-label': 'Add a note', maxLength: 300 }), h('button', { type: 'submit', class: 'projects-btn' }, 'Add'));
+  const typing = add.contains(document.activeElement);
+  body.replaceChildren(h('div', { class: 'projects-memory' },
+    h('section', {}, h('h2', {}, 'Memory'),
+      h('p', { class: 'projects-field' }, 'Every chat of this project reads these notes. Threads add to them when they learn something that is still useful later.'),
+      notes.map(note => h('div', { class: 'projects-memory-row' },
+        h('div', {}, note.text, h('small', {}, `${note.source}, ${new Date(note.created_at * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' })}`)),
+        iconButton('Change this note', 'pencil', () => edit(note)),
+        iconButton('Delete this note', 'close', () => change(`/memory/${note.id}`, 'DELETE')))), add),
+    h('section', {}, h('h2', {}, 'Skills'),
+      h('p', { class: 'projects-field' }, 'Choose which skills of Odysseus the chats of this project can use. They read a skill only when it fits the task.'),
+      skills.length ? skills.map(skill => h('label', { class: 'projects-memory-row' },
+        h('div', {}, skill.name, h('small', {}, skill.description)),
+        toggle(skill.name, skill.on, event => change('/skills', 'PUT', { name: skill.name, on: event.target.checked }))))
+        : h('div', { class: 'projects-muted' }, 'There are no approved skills yet. Add them under Skills in the sidebar.'))));
+  if (typing) add.querySelector('input').focus();
 }
 
 async function renderLog(onlyWhenNew = false) {
@@ -1017,64 +1657,78 @@ function noModels() {
   return _models.length ? null : h('div', { class: 'is-error' }, 'No local model found. Add your local model server in the settings of Odysseus first. Projects do not use cloud models yet.');
 }
 
-function renderNewProject(body) {
-  const name = textInput('', { required: true, maxLength: 80 });
-  const isLink = () => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(repo.value.trim());
+// A field for a repository, and the choice of its branch as soon as there is one.
+function repoWithBranch(value, isRepo, attrs, hint = '') {
   const branch = h('select', { class: 'projects-field-input' });
   const target = h('div', { class: 'projects-muted', 'aria-live': 'polite' });
   const cloning = h('div', { class: 'projects-clone', hidden: true }, field('Branch', branch), target);
   let waiting = null;
-  let asked = '';
+  let asked = null;
   const look = async () => {
     const link = repo.value.trim();
-    cloning.hidden = !isLink();
+    cloning.hidden = !isRepo(link) && !hint;
     if (link === asked) return;
     asked = link;
     branch.replaceChildren();
     branch.disabled = true;
-    if (!isLink()) return;
     target.className = 'projects-muted';
+    target.textContent = hint;
+    if (!isRepo(link)) return;
     target.textContent = 'Looking at GitHub';
     try {
       const found = await api(`/github/branches?repo=${encodeURIComponent(link)}`);
       if (link !== asked) return;
       branch.replaceChildren(...found.branches.map(item => h('option', { value: item, selected: item === found.default }, item)));
       branch.disabled = false;
-      target.textContent = `Odysseus clones ${found.repo} into ${found.folder}`;
+      target.textContent = found.exists ? `Uses the folder ${found.folder}` : `Odysseus clones ${found.repo} into ${found.folder}`;
     } catch (error) {
       if (link !== asked) return;
-      asked = '';
+      asked = null;
       target.className = 'is-error';
       target.textContent = error.message;
     }
   };
-  const repo = textInput('', {
-    placeholder: 'Empty: Odysseus makes a new folder', spellcheck: false, onchange: look,
+  const repo = textInput(value, {
+    ...attrs, spellcheck: false, onchange: look,
     oninput: () => {
       clearTimeout(waiting);
       waiting = setTimeout(look, 600);
     },
   });
+  if (value || hint) look();
+  return { repo, cloning, chosen: () => (isRepo(repo.value.trim()) ? branch.value : '') };
+}
+
+const isLink = text => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(text);
+
+function renderNewProject(body) {
+  const name = textInput('', { required: true, maxLength: 80 });
+  const goal = textArea('', 3, { maxLength: 4000 });
+  const { repo, cloning, chosen } = repoWithBranch('', isLink, { placeholder: 'Empty: Odysseus makes a new folder' });
   const model = modelSelect('', '', 'Choose later');
   if (_models.length === 1) model.selectedIndex = 1;
-  form(body, 'New project', [noModels(), field('Name', name), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
+  form(body, 'New project', [noModels(), field('Name', name), field('What do you want to work on? (optional)', goal), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
     'Create project', async () => {
       const [endpoint_id, modelName] = readModel(model);
-      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, branch: isLink() ? branch.value : '', endpoint_id, model: modelName });
+      const project = await api('/projects', 'POST', { name: name.value, goal: goal.value, repo_path: repo.value, branch: chosen(), endpoint_id, model: modelName });
       await loadProjects();
       await openProject(project.id);
-    }, () => (isLink() ? 'Cloning…' : 'Create project'));
+    }, () => (isLink(repo.value.trim()) ? 'Cloning…' : 'Create project'));
   name.focus();
 }
 
 function renderNewThread(body) {
   const title = textInput('', { required: true, maxLength: 80 });
   const task = textArea('', 8, { required: true });
+  const tray = new PictureTray();
+  tray.listen(task);
   const model = modelSelect('', '', `${_project.thread_model || 'none chosen'}, from the project`);
-  form(body, 'New thread', [field('Title', title), field('Task', task), field('Model', model)], 'Start thread', async () => {
+  const folders = openFolders();
+  const code = h('select', { class: 'projects-field-input' }, folders.map(item => h('option', { value: item.id }, item.name)));
+  form(body, 'New thread', [field('Title', title), folders.length > 1 && field('Code', code), field('Task', task), tray.node, field('Model', model)], 'Start thread', async () => {
     const [endpoint_id, modelName] = readModel(model);
     const chat = await api(`/projects/${_project.id}/threads`, 'POST',
-      { title: title.value, task: task.value, endpoint_id, model: modelName });
+      { title: title.value, task: task.value, endpoint_id, model: modelName, folder: code.value, pictures: tray.sent() });
     _chats.push(chat);
     await openThread(chat.id);
   });
@@ -1085,98 +1739,170 @@ function renderSettings(body) {
   const name = textInput(_project.name, { required: true, maxLength: 80 });
   const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None');
   const thread = modelSelect(_project.thread_endpoint_id, _project.thread_model, 'None');
+  const mainThinking = thinkingSelect(_project.main_thinking);
+  const threadThinking = thinkingSelect(_project.thread_thinking);
+  const goal = textArea(_project.goal, 3, { maxLength: 4000 });
   const instructions = textArea(_project.instructions, 4, { maxLength: 12000 });
   const overview = textArea(_project.overview, 8, { maxLength: 12000 });
   form(body, 'Settings', [
-    noModels(), field('Name', name), field('Model of the main chat', main), field('Model of the threads', thread),
-    field('Instructions for every chat', instructions), field('Goal, decisions and current state', overview),
-    h('div', { class: 'projects-muted' }, `Code: ${_project.repo_path}, branch ${_project.base_branch}`),
+    noModels(), field('Name', name), field('Goal', goal),
+    field('Model of the main chat', main), thinkingField('Thinking in the main chat', mainThinking, main),
+    field('Model of the threads', thread), thinkingField('Thinking in new threads', threadThinking, thread),
+    field('Instructions for every chat', instructions), field('Decisions and current state', overview),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);
     const [thread_endpoint_id, thread_model] = readModel(thread);
     _project = await api(`/projects/${_project.id}`, 'PATCH', {
       name: name.value, main_endpoint_id, main_model, thread_endpoint_id, thread_model,
+      main_thinking: mainThinking.value, thread_thinking: threadThinking.value, goal: goal.value,
       instructions: instructions.value, overview: overview.value,
     });
     uiModule.showToast('Project saved');
     renderModelLine();
     await loadProjects();
   });
-  const section = h('section', { class: 'projects-form projects-github' });
-  body.append(section);
-  renderGithub(section);
+  const own = _project.id;
+  const rules = h('section', { class: 'projects-form projects-github' });
+  commands.settings(rules, _project, project => {
+    if (_project?.id === own) _project = project;
+  });
+  const allowed = h('section', { class: 'projects-form projects-github' });
+  connections.settings(allowed, own);
+  const others = h('section', { class: 'projects-form projects-github' });
+  projectMessages.settings(others, own);
+  const code = h('section', { class: 'projects-form projects-github', 'data-part': 'folders' });
+  body.append(code, rules, allowed, others, h('div', { 'data-part': 'github' }));
+  renderFolders(code);
+  renderGithubs();
+}
+
+// The code folders of the project. A thread works in one of them.
+function renderFolders(section) {
+  const id = _project.id;
+  const change = async (path, method, body, done) => {
+    const project = await attempt(() => api(`/projects/${id}/folders${path}`, method, body));
+    if (!project || _project?.id !== id) return;
+    _project = project;
+    uiModule.showToast(done);
+    renderModelLine();
+    if (!section.isConnected) return;
+    renderFolders(section);
+    renderGithubs();
+  };
+  const remove = async code => {
+    const busy = _chats.some(chat => chat.folder === code.id && isOpen(chat));
+    const yes = await confirmLines(['The folder itself and everything on GitHub stay. New threads can no longer work in it.',
+      busy && 'Threads that already work in it can finish.'], { title: `Remove ${code.name} from this project?`, confirmText: 'Remove' });
+    if (yes) change(`/${code.id}`, 'DELETE', undefined, `${code.name} is removed from this project`);
+  };
+  const { repo, cloning, chosen } = repoWithBranch('', isLink, {
+    placeholder: 'Folder or GitHub link', 'aria-label': 'Folder or GitHub link', required: true, maxLength: 1000 });
+  const add = h('button', { type: 'submit', class: 'projects-btn' }, 'Add');
+  section.replaceChildren(h('h2', {}, 'Code folders'),
+    h('div', { class: 'projects-field' }, 'A thread works in one of these folders. The main chat chooses which one fits the task.'),
+    h('ul', { class: 'projects-code-folders' }, openFolders().map(code => h('li', {},
+      h('div', {}, code.name, h('small', {}, `${code.repo_path}, branch ${code.base_branch}`)),
+      code.id ? h('button', { type: 'button', class: 'projects-icon-btn', title: 'Remove', 'aria-label': `Remove ${code.name}`, onclick: () => remove(code) }, '✕')
+        : openFolders().length > 1 && h('span', { class: 'projects-muted', title: 'Scheduled tasks work in this folder' }, 'First choice')))),
+    h('form', {
+      class: 'projects-form',
+      onsubmit: async event => {
+        event.preventDefault();
+        add.disabled = true;
+        add.textContent = isLink(repo.value.trim()) ? 'Cloning…' : 'Add';
+        await change('', 'POST', { repo_path: repo.value, branch: chosen() }, 'The code folder is added');
+        add.disabled = false;
+        add.textContent = 'Add';
+      },
+    }, h('div', { class: 'projects-memory-add' }, repo, add), cloning));
+}
+
+function renderGithubs() {
+  part('github')?.replaceChildren(...openFolders().map(code => {
+    const section = h('section', { class: 'projects-form projects-github' });
+    renderGithub(section, code);
+    return section;
+  }));
 }
 
 function toggle(label, checked, onchange) {
   return h('input', { type: 'checkbox', role: 'switch', class: 'projects-switch', checked, 'aria-label': label, onchange });
 }
 
-async function changeGithub(section, path, method, body, done = '') {
+async function changeGithub(section, folder, path, method, body, done = '', onFail = null) {
   const id = _project.id;
-  const project = await attempt(() => api(`/projects/${id}${path}`, method, body));
+  const project = await attempt(() => api(`/projects/${id}${path}?folder=${folder}`, method, body));
   if (_project?.id !== id) return;
   if (project) {
+    const moved = project.repo_path !== _project.repo_path;
     _project = project;
+    if (moved && part('folders')) renderFolders(part('folders'));
     if (done) uiModule.showToast(done);
   }
   renderModelLine();
-  if (section.isConnected) renderGithub(section);
+  if (!project && onFail) onFail();
+  else if (section.isConnected) renderGithub(section, codeOf({ folder }));
 }
 
-function renderGithub(section) {
-  section.replaceChildren(h('h2', {}, 'GitHub'));
-  if (!_project.github_repo) {
-    attempt(() => renderGithubChoice(section));
+function renderGithub(section, code) {
+  section.replaceChildren(h('h2', {}, openFolders().length > 1 ? `GitHub for ${code.name}` : 'GitHub'));
+  if (!code.github_repo) {
+    attempt(() => renderGithubChoice(section, code));
     return;
   }
-  const names = _project.known_checks;
-  const flip = (name, counts) => changeGithub(section, '/merging', 'PATCH', {
-    ignored_checks: counts ? _project.ignored_checks.filter(item => item !== name) : [..._project.ignored_checks, name],
+  const names = code.known_checks;
+  const flip = (name, counts) => changeGithub(section, code.id, '/merging', 'PATCH', {
+    ignored_checks: counts ? code.ignored_checks.filter(item => item !== name) : [...code.ignored_checks, name],
   });
   section.append(...[
-    h('div', {}, h('a', { href: `https://github.com/${_project.github_repo}`, target: '_blank', rel: 'noopener noreferrer' }, _project.github_repo),
-      h('div', { class: 'projects-muted' }, `Pull requests go into ${_project.base_branch}`)),
-    _project.github_public && h('div', { class: 'projects-field' },
+    h('div', {}, h('a', { href: `https://github.com/${code.github_repo}`, target: '_blank', rel: 'noopener noreferrer' }, code.github_repo),
+      h('div', { class: 'projects-muted' }, `Pull requests go into ${code.base_branch}`)),
+    code.github_public && h('div', { class: 'projects-field' },
       'This repository is public. Everyone can see what a thread sends to GitHub.'),
     h('label', { class: 'projects-choice' },
       h('span', {}, h('strong', {}, 'Auto merge'),
         h('span', { class: 'projects-field' }, 'A pull request merges by itself when its tests are green. Off: you press Merge.')),
-      toggle('Auto merge', _project.auto_merge, event => changeGithub(section, '/merging', 'PATCH', { auto_merge: event.target.checked }))),
+      toggle('Auto merge', code.auto_merge, event => changeGithub(section, code.id, '/merging', 'PATCH', { auto_merge: event.target.checked }))),
     h('fieldset', { class: 'projects-needed' }, h('legend', {}, 'Tests that must be green'),
       names.length ? names.map(({ name, was_red }) => {
-        const counts = !_project.ignored_checks.includes(name);
+        const counts = !code.ignored_checks.includes(name);
         return h('label', {}, h('input', { type: 'checkbox', checked: counts, onchange: event => flip(name, event.target.checked) }),
           h('span', {}, name), was_red && h('span', { class: 'projects-muted' }, 'was already red before'));
       }) : h('div', { class: 'projects-muted' }, 'The list fills itself after the first pull request.')),
     h('div', {}, button('Disconnect', async () => {
-      const yes = await uiModule.styledConfirm('Stop using GitHub for this project? Open pull requests stay open on GitHub.',
+      const yes = await uiModule.styledConfirm(`Stop using GitHub for ${openFolders().length > 1 ? code.name : 'this project'}? Open pull requests stay open on GitHub.`,
         { title: 'Disconnect GitHub', confirmText: 'Disconnect' });
-      if (yes) changeGithub(section, '/github', 'DELETE', undefined, 'GitHub is disconnected from this project');
+      if (yes) changeGithub(section, code.id, '/github', 'DELETE', undefined, 'GitHub is disconnected');
     })),
   ].filter(Boolean));
 }
 
-async function renderGithubChoice(section) {
+async function renderGithubChoice(section, code) {
   const intro = h('div', { class: 'projects-field' }, 'Finished threads open a pull request, and the tests run on GitHub.');
   section.append(intro);
   const [{ login }, own] = await Promise.all([
-    api('/github'), api(`/projects/${_project.id}/github`).catch(() => ({ repositories: [] }))]);
+    api('/github'), api(`/projects/${_project.id}/github?folder=${code.id}`).catch(() => ({ repositories: [] }))]);
   if (!section.contains(intro)) return;
   if (!login) {
     section.append(h('div', {}, button('Sign in with GitHub in the settings', () => settingsModule.open('integrations'))));
     return;
   }
-  const names = h('datalist', { id: 'projects-repositories' });
-  const repo = textInput(own.repositories[0] || '', { placeholder: 'owner/repository', spellcheck: false, list: 'projects-repositories', required: true });
+  const names = h('datalist', { id: `projects-repositories-${code.id}` });
+  // Only a project without code can still get the folder and the branch of the repository.
+  const { repo, cloning, chosen } = repoWithBranch(own.repositories[0] || '', text => own.no_code && /[^\s/]\/[^\s/]/.test(text),
+    { placeholder: 'owner/repository', list: `projects-repositories-${code.id}`, required: true },
+    own.no_code ? 'Fill in the repository to see its branches' : '');
   const connect = h('button', { type: 'submit', class: 'projects-btn' }, 'Connect');
   section.append(h('form', {
     class: 'projects-form',
     onsubmit: event => {
       event.preventDefault();
       connect.disabled = true;
-      changeGithub(section, '/github', 'POST', { repo: repo.value }, 'GitHub is connected');
+      changeGithub(section, code.id, '/github', 'POST', { repo: repo.value, branch: chosen() }, 'GitHub is connected', () => { connect.disabled = false; });
     },
-  }, field('GitHub repository', repo), names, h('div', {}, connect)));
+  }, field('GitHub repository', repo), names,
+  own.no_code ? cloning : h('div', { class: 'projects-muted' }, `Pull requests go into ${code.base_branch}, the branch of your code folder`),
+  h('div', {}, connect)));
   const { repositories } = await api('/github/repositories').catch(() => ({ repositories: [] }));
   names.replaceChildren(...[...new Set([...own.repositories, ...repositories])].map(value => h('option', { value })));
 }
@@ -1251,33 +1977,203 @@ function navRow(project) {
   const count = (status, amount, label) => amount > 0 && h('span', { class: 'projects-nav-count', title: `${amount} ${label}` },
     statusDot(status), String(amount));
   return h('div', {
-    class: `list-item${open ? ' active' : ''}`, role: 'button', tabIndex: 0, title: project.name,
-    'aria-current': open ? 'page' : null, 'data-project': project.id,
-    onclick: () => openProjects(project.id),
+    class: `list-item${open ? ' active' : ''}${project.archived ? ' is-archived' : ''}`, role: 'button', tabIndex: 0, title: project.name,
+    'aria-current': open ? 'page' : null, [project.archived ? 'data-archived' : 'data-project']: project.id,
+    onclick: () => openProjects(project.id), onpointerdown: event => !project.archived && dragRow(event, project.id),
     onkeydown: event => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return;
       event.preventDefault();
       openProjects(project.id);
     },
   }, h('span', { class: 'grow' }, project.name),
-  count('running', project.working, 'working'), count('done', project.ready, 'waiting for you'));
+  !project.archived && [count('running', project.working, 'working'), count('done', project.ready, 'waiting for you')],
+  h('button', {
+    type: 'button', class: 'projects-nav-menu', title: 'Project actions', 'aria-label': `Actions for ${project.name}`, 'aria-haspopup': 'menu',
+    onclick: event => projectMenu(event, project),
+  }, icon('down', 12)));
+}
+
+// Each action is a label, what it does, and true when it deletes something.
+function popMenu(event, actions) {
+  const anchor = event.currentTarget;
+  event.stopPropagation(); // sessions.js hides every menu on a click that it sees
+  document.querySelector('.projects-menu')?._dismiss?.();
+  let dismiss = null;
+  const menu = h('div', { class: 'dropdown session-dropdown-menu projects-menu', role: 'menu' },
+    actions.filter(Boolean).map(([label, action, danger]) => h('button', {
+      type: 'button', role: 'menuitem', class: `dropdown-item-compact${danger ? ' dropdown-item-danger' : ''}`,
+      onclick: () => {
+        dismiss();
+        action();
+      },
+    }, label)));
+  document.body.append(menu);
+  menu.style.display = 'block';
+  const at = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.min(at.left - 8, window.innerWidth - menu.offsetWidth - 8)}px`;
+  menu.style.top = `${at.bottom + 4 + menu.offsetHeight > window.innerHeight ? Math.max(4, at.top - menu.offsetHeight - 4) : at.bottom + 4}px`;
+  dismiss = bindMenuDismiss(menu, () => menu.remove(), event => !menu.contains(event.target));
+  menu.querySelector('button').focus();
+}
+
+async function confirmLines(lines, options) {
+  const asked = uiModule.styledConfirm(lines.filter(Boolean).join('\n\n'), options);
+  const text = document.getElementById('styled-confirm-msg');
+  text.style.whiteSpace = 'pre-line';
+  const yes = await asked;
+  text.style.whiteSpace = '';
+  return yes;
+}
+
+const many = (amount, word) => `${amount} ${word}${amount === 1 ? '' : 's'}`;
+
+const activeProjects = () => _projects.filter(project => !project.archived);
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+
+async function archiveProject(project, on) {
+  const working = _projects.find(item => item.id === project.id)?.working || 0;
+  if (on && working && !await confirmLines([
+    `${many(working, 'thread')} still working. That work stops, and does not go on by itself when you take the project back.`,
+  ], { title: `Archive ${project.name}?`, confirmText: 'Archive' })) return;
+  if (!await attempt(() => api(`/projects/${project.id}/archive`, 'POST', { on }))) return;
+  uiModule.showToast(on ? `${project.name} is archived` : `${project.name} is back`);
+  await attempt(loadProjects);
+  if (_view && _project?.id === project.id) await attempt(() => openProject(project.id));
+}
+
+function projectMenu(event, project) {
+  if (project.archived) {
+    popMenu(event, [['Unarchive', () => archiveProject(project, false)], ['Rename', () => renameProject(project)], ['Delete', () => deleteProject(project), true]]);
+    return;
+  }
+  const active = activeProjects();
+  const place = active.findIndex(item => item.id === project.id);
+  const move = step => {
+    const ids = active.map(item => item.id);
+    ids.splice(place + step, 0, ...ids.splice(place, 1));
+    saveOrder(ids);
+  };
+  popMenu(event, [
+    ['Rename', () => renameProject(project)],
+    place > 0 && ['Move up', () => move(-1)],
+    place < active.length - 1 && ['Move down', () => move(1)],
+    ['Archive', () => archiveProject(project, true)],
+    ['Delete', () => deleteProject(project), true],
+  ]);
+}
+
+async function renameProject(project) {
+  const name = (await uiModule.styledPrompt('', { title: 'Rename project', defaultValue: project.name, confirmText: 'Rename' }))?.trim();
+  if (!name || name === project.name) return;
+  await attempt(async () => {
+    await api(`/projects/${project.id}`, 'PATCH', { name });
+    await loadProjects();
+    await refresh();
+  });
+}
+
+async function deleteProject(project) {
+  const found = await attempt(() => Promise.all([api(`/projects/${project.id}`), api(`/projects/${project.id}/github`)]));
+  if (!found) return;
+  const [{ project: { folders }, chats }, { no_code: noCode }] = found;
+  const threads = chats.filter(chat => chat.kind === 'thread');
+  const busy = threads.filter(isBusy).length;
+  const open = threads.filter(chat => chat.pull?.number > 0 && !['merged', 'closed'].includes(chat.pull.state)).length;
+  const lost = threads.filter(chat => (chat.has_changes || isBusy(chat)) && !(chat.pull?.number > 0));
+  const names = lost.slice(0, 3).map(chat => `"${chat.title}"`).join(', ') + (lost.length > 3 ? ` and ${lost.length - 3} more` : '');
+  const yes = await confirmLines([
+    `The project${threads.length ? `, its chats and its ${many(threads.length, 'thread')}` : ' and its chats'} disappear from Odysseus. This cannot be undone.`,
+    busy && `${many(busy, 'thread')} still working. That work stops.`,
+    lost.length && `Not merged yet: ${names}. That work is lost.`,
+    open && `${many(open, 'pull request')} on GitHub ${open === 1 ? 'stays' : 'stay'} open, but Odysseus no longer follows ${open === 1 ? 'it' : 'them'}.`,
+    noCode ? 'There is no code in it yet.' : `Your code ${folders.length > 1 ? 'folders' : 'folder'} ${folders.map(code => code.repo_path).join(', ')} and everything on GitHub stay.`,
+  ], { title: `Delete ${project.name}?`, confirmText: 'Delete project', danger: true });
+  if (!yes || !await attempt(() => api(`/projects/${project.id}`, 'DELETE'))) return;
+  uiModule.showToast(`${project.name} is deleted`);
+  await attempt(loadProjects);
+  if (_project?.id !== project.id) return;
+  const wasOpen = Boolean(_view);
+  closeProjects();
+  [_project, _chats, _files, _documents, _schedules] = [null, [], [], [], []];
+  localStorage.removeItem(LAST_PROJECT_KEY);
+  if (wasOpen) await openProjects();
+}
+
+async function saveOrder(shown) {
+  const ids = [...shown, ..._projects.map(project => project.id).filter(id => !shown.includes(id))];
+  _projects = ids.map(id => _projects.find(project => project.id === id));
+  renderProjectPicker();
+  renderNav();
+  await attempt(() => api('/projects/order', 'PUT', { ids }));
+  await attempt(loadProjects);
+}
+
+// Take a project with the mouse and move it up or down. On a touch screen the menu does this, because there it scrolls.
+function dragRow(event, id) {
+  if (event.button !== 0 || event.pointerType === 'touch' || event.target.closest('button')) return;
+  const row = event.currentTarget;
+  const list = row.parentElement;
+  const start = event.clientY;
+  const rows = () => [...list.querySelectorAll('[data-project]')];
+  const move = now => {
+    if (!_dragging && Math.abs(now.clientY - start) < 5) return;
+    _dragging = true;
+    row.classList.add('dragging');
+    const others = rows().filter(other => other !== row);
+    const next = others.find(other => now.clientY < other.getBoundingClientRect().top + other.offsetHeight / 2);
+    const before = next || others[others.length - 1]?.nextElementSibling || null;
+    if (before !== row && before !== row.nextElementSibling) list.insertBefore(row, before);
+  };
+  const stop = done => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', stop);
+    document.removeEventListener('pointercancel', stop);
+    if (!_dragging) return;
+    // The click that follows would open the project.
+    const noClick = click => {
+      click.stopPropagation();
+      click.preventDefault();
+    };
+    document.addEventListener('click', noClick, { capture: true, once: true });
+    setTimeout(() => document.removeEventListener('click', noClick, true), 0);
+    const shown = rows().map(other => other.dataset.project);
+    _dragging = false;
+    if (done.type === 'pointercancel') renderNav();
+    else saveOrder(shown);
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', stop);
+  document.addEventListener('pointercancel', stop);
 }
 
 function renderNav() {
   const list = document.getElementById('projects-nav-list');
-  if (!list) return;
+  if (!list || _dragging) return;
   const folded = localStorage.getItem(NAV_FOLDED_KEY) === '1';
-  const shown = _projects.filter((project, index) => _navAll || index < NAV_LIMIT || (_view && project.id === _project?.id));
+  const active = activeProjects();
+  const archived = _projects.filter(project => project.archived);
+  const shown = active.filter((project, index) => _navAll || index < NAV_LIMIT || (_view && project.id === _project?.id));
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.project : '';
   list.replaceChildren(...shown.map(navRow));
-  if (_projects.length > NAV_LIMIT) {
+  if (active.length > NAV_LIMIT) {
     list.append(h('button', {
       type: 'button', class: 'projects-nav-more',
       onclick: () => {
         _navAll = !_navAll;
         renderNav();
       },
-    }, _navAll ? 'Show less' : `Show all (${_projects.length})`));
+    }, _navAll ? 'Show less' : `Show all (${active.length})`));
+  }
+  if (archived.length) {
+    const open = localStorage.getItem(ARCHIVE_OPEN_KEY) === '1';
+    list.append(h('button', {
+      type: 'button', class: `projects-nav-more projects-nav-archive${open ? '' : ' is-folded'}`, 'aria-expanded': String(open),
+      onclick: () => {
+        localStorage.setItem(ARCHIVE_OPEN_KEY, open ? '0' : '1');
+        renderNav();
+        document.querySelector('.projects-nav-archive')?.focus();
+      },
+    }, `Archived, ${archived.length}`, icon('down', 12)), ...(open ? archived.map(navRow) : []));
   }
   list.hidden = folded || !_projects.length;
   if (focused) list.querySelector(`[data-project="${focused}"]`)?.focus();
@@ -1285,7 +2181,7 @@ function renderNav() {
   fold.hidden = !_projects.length;
   fold.classList.toggle('is-folded', folded);
   fold.setAttribute('aria-expanded', String(!folded));
-  document.getElementById('rail-projects')?.classList.toggle('has-ready', _projects.some(project => project.ready > 0));
+  document.getElementById('rail-projects')?.classList.toggle('has-ready', active.some(project => project.ready > 0));
 }
 
 function initNav() {
@@ -1304,7 +2200,20 @@ function initNav() {
   setInterval(() => !document.hidden && _projects.some(project => project.active) && load(), 5000);
 }
 
-function hideSidebarOnPhone() {
+const added = fileParts({
+  h, icon, button, api, attempt, popMenu, confirmLines, readPicture, showError: text => uiModule.showError(text),
+  day: seconds => {
+    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(seconds * 1000).setHours(0, 0, 0, 0)) / 86_400_000);
+    return days < 2 ? ['today', 'yesterday'][Math.max(0, days)] : new Date(seconds * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  },
+  address: item => `${API}/documents/${item.id}`,
+});
+const plans = scheduleParts({
+  h, icon, button, api, attempt, popMenu, confirmLines, toggle,
+  stateOf: id => chatById(id) && stateText(chatById(id)), openChat: id => attempt(() => openThread(id)),
+});
+
+export function hideSidebarOnPhone() {
   if (window.innerWidth >= 768) return;
   document.getElementById('sidebar')?.classList.add('hidden');
   document.getElementById('sidebar-backdrop')?.classList.remove('visible');
@@ -1395,6 +2304,7 @@ export async function openProjects(id = '', create = false) {
     else if (id) await attempt(() => openProject(id));
     return;
   }
+  document.dispatchEvent(new Event('projects-opened'));
   _view = buildView();
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('projects-open');
@@ -1404,11 +2314,32 @@ export async function openProjects(id = '', create = false) {
     [_models] = await Promise.all([api('/models').then(data => data.models), loadProjects()]);
     if (!_view) return;
     const wanted = localStorage.getItem(LAST_PROJECT_KEY);
-    const known = _projects.find(project => project.id === wanted) || _projects[0];
+    const known = _projects.find(project => project.id === wanted) || activeProjects()[0];
     if (known) await openProject(known.id);
     if (!known || create) show('new-project');
   });
   schedule();
+}
+
+// The results for the search window of Odysseus (search-chat.js), in groups per project.
+export async function searchProjects(text) {
+  const { results } = await api(`/search?q=${encodeURIComponent(text)}`);
+  const labels = { project: 'Project', thread: 'Thread', user: 'You', assistant: 'AI', main: 'Main chat' };
+  const groups = new Map();
+  for (const item of results) {
+    if (!groups.has(item.project_id)) groups.set(item.project_id, { name: `Projects, ${item.project}`, items: [] });
+    groups.get(item.project_id).items.push({
+      role: labels[item.kind], text: item.text, time: new Date(item.at * 1000).toISOString(),
+      dot: item.chat && dotKind(item.chat), note: item.chat && !item.chat.resolved && (isAsking(item.chat) || isWaiting(item.chat) || isReady(item.chat)) ? 'needs you' : '',
+      open: () => openProjectThread(item.project_id, item.chat_id),
+    });
+  }
+  return [...groups.values()];
+}
+
+export async function openProjectThread(projectId, threadId) {
+  await openProjects(projectId);
+  if (threadId && _view && _project?.id === projectId) await attempt(() => openThread(threadId));
 }
 
 export function closeProjects() {
@@ -1416,9 +2347,25 @@ export function closeProjects() {
   document.removeEventListener('click', onSidebarClick, true);
   document.body.classList.remove('projects-open');
   forgetFiles();
+  _voice?.close();
+  _voice = null;
   _view?.remove();
   _view = null;
   renderNav();
+}
+
+// A notification from Odysseus Companion links to its thread, see scripts/companion_projects.py.
+async function openLinkedThread() {
+  const wanted = new URLSearchParams(window.location.search);
+  const [project, thread] = [wanted.get('project'), wanted.get('thread')];
+  if (!project) return;
+  wanted.delete('project');
+  wanted.delete('thread');
+  const rest = wanted.toString();
+  history.replaceState(null, '', window.location.pathname + (rest && `?${rest}`) + window.location.hash);
+  await openProjects(project);
+  if (_project?.id !== project) uiModule.showError('This project is gone.');
+  else if (thread && chatById(thread)) await attempt(() => openThread(thread));
 }
 
 export function initProjects() {
@@ -1427,6 +2374,7 @@ export function initProjects() {
   }
   initNav();
   initGithubCard();
+  openLinkedThread();
 }
 
-export default { initProjects, openProjects, closeProjects };
+export default { initProjects, openProjects, closeProjects, searchProjects };

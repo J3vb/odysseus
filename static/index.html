@@ -273,6 +273,7 @@
   <link rel="stylesheet" href="/static/css/16-calendar.css?v=20260929csssplit">
   <link rel="stylesheet" href="/static/css/17-research.css?v=20260929csssplit">
   <link rel="stylesheet" href="/static/css/18-projects.css?v=20260929csssplit">
+  <link rel="stylesheet" href="/static/css/project-voice.css?v=20260929csssplit">
   <!-- Panel stylesheets split out of style.css for maintainability. They are
        eager and their order is load-bearing: the cascade is the concatenation of
        these files in this order, so they must stay in this order here and in the
@@ -280,6 +281,7 @@
   <link rel="stylesheet" href="/static/css/documents-gallery-editor.css?v=20260929csssplit">
   <link rel="stylesheet" href="/static/css/email-calendar-notes-tasks.css?v=20260929csssplit">
   <link rel="stylesheet" href="/static/css/cookbook-research-memory-settings.css?v=20260929csssplit">
+  <link rel="stylesheet" href="/static/css/cookbook-laptop.css?v=20260929csssplit">
   <link rel="modulepreload" href="/static/app.js?v=20260929csssplit">
 <link rel="modulepreload" href="/static/js/chat.js?v=20260917toolttft1">
   <link rel="modulepreload" href="/static/js/ui.js?v=20260916largetoolscroll1">
@@ -760,6 +762,7 @@
     <button class="icon-rail-btn" id="rail-search-btn" title="Search conversations (Ctrl+K)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="10" cy="10" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
     <button class="icon-rail-btn rail-new-chat" id="rail-new-session" title="New chat"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
     <button class="icon-rail-btn" id="rail-projects" title="Projects"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 6.5h7M14 17.5h7M14 10h4M14 21h4"/></svg></button>
+    <button class="icon-rail-btn" id="rail-usage-storage" title="Usage and storage"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V11M10 20V4M16 20v-6M22 20H2"/></svg></button>
     <button class="icon-rail-btn" id="rail-delete-session" title="Delete session">&#x2715;</button>
     <div class="rail-separator"></div>
     <!-- Dynamic contextual indicators (shown only while active) -->
@@ -811,6 +814,10 @@
           <button type="button" class="section-collapse-btn" id="projects-nav-fold" title="Show or hide the list" aria-label="Show or hide the list" aria-controls="projects-nav-list" hidden>
             <svg class="section-collapse-chevron" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
+        </div>
+        <div class="list-item" id="usage-storage-btn" title="Usage and storage">
+          <svg class="sidebar-action-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V11M10 20V4M16 20v-6M22 20H2"/></svg>
+          <span class="grow">Usage and storage</span>
         </div>
         <div id="projects-nav-list" hidden></div>
       </div>
@@ -2726,6 +2733,8 @@
 <script type="module" src="/static/js/a11y.js"></script>
 <script type="module" src="/static/js/laptopMeter.js"></script>
 <script type="module" src="/static/js/odysseusUpdate.js"></script>
+<script type="module" src="/static/js/usageStorage.js"></script>
+<script type="module" src="/static/js/laptopProjects.js"></script>
 <script nonce="{{CSP_NONCE}}">if('serviceWorker' in navigator){navigator.serviceWorker.register('/static/sw.js?v=20260916autoscroll1').catch(()=>{});}</script>
 </body>
 </html>

@@ -2,6 +2,7 @@
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import sessionModule from './sessions.js';
+import projectsModule from './projects.js';
 
 let API_BASE = '';
 let debounceTimer = null;
@@ -89,13 +90,13 @@ function formatTimestamp(iso) {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-function renderResults(data, query) {
+function renderResults(data, query, projects = []) {
   results = data;
   selectedIndex = -1;
   const container = el('search-results');
   if (!container) return;
 
-  if (!data || data.length === 0) {
+  if ((!data || data.length === 0) && !projects.length) {
     container.innerHTML = query
       ? '<div class="search-empty">No results found</div>'
       : '';
@@ -113,6 +114,18 @@ function renderResults(data, query) {
 
   let html = '';
   let idx = 0;
+  const projectItems = projects.flatMap(group => group.items);
+  for (const group of projects) {
+    html += `<div class="search-group-header">${escapeHtml(group.name)}</div>`;
+    for (const item of group.items) {
+      html += `<div class="search-result-item" data-index="${idx}">
+        <div class="search-result-role">${escapeHtml(item.role)}</div>
+        <div class="search-result-snippet">${item.dot ? `<span class="projects-dot is-${item.dot}" style="display:inline-block;margin-right:8px"></span>` : ''}${highlightMatch(item.text, query)}</div>
+        <div class="search-result-time">${item.note || formatTimestamp(item.time)}</div>
+      </div>`;
+      idx++;
+    }
+  }
   for (const [sessionId, group] of Object.entries(grouped)) {
     html += `<div class="search-group-header">${escapeHtml(group.name)}</div>`;
     for (const item of group.items) {
@@ -130,14 +143,18 @@ function renderResults(data, query) {
   // Click handlers
   container.querySelectorAll('.search-result-item').forEach(item => {
     item.addEventListener('click', () => {
-      const sid = item.dataset.session;
-      navigateToSession(sid);
+      const found = projectItems[Number(item.dataset.index)];
+      if (found) {
+        closeSearch();
+        found.open();
+      } else navigateToSession(item.dataset.session);
     });
   });
 }
 
 function navigateToSession(sessionId) {
   closeSearch();
+  projectsModule.closeProjects();
   if (sessionModule && sessionModule.selectSession) {
     sessionModule.selectSession(sessionId);
   }
@@ -174,8 +191,7 @@ function handleKeydown(e) {
   } else if (e.key === 'Enter') {
     e.preventDefault();
     if (selectedIndex >= 0 && items[selectedIndex]) {
-      const sid = items[selectedIndex].dataset.session;
-      navigateToSession(sid);
+      items[selectedIndex].click();
     }
   }
 }
@@ -191,10 +207,13 @@ function handleInput(e) {
 
   debounceTimer = setTimeout(async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(query)}&limit=20`);
-      if (!res.ok) return;
+      const [res, projects] = await Promise.all([
+        fetch(`${API_BASE}/api/search?q=${encodeURIComponent(query)}&limit=20`),
+        projectsModule.searchProjects(query).catch(() => []),
+      ]);
+      if (!res.ok || el('search-input').value.trim() !== query) return;
       const data = await res.json();
-      renderResults(data, query);
+      renderResults(data, query, projects);
     } catch (err) {
       console.error('Search error:', err);
     }

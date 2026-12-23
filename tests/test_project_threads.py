@@ -1,5 +1,6 @@
 """Projects: storage, confined file tools, git copies, merging and the run loop."""
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -9,10 +10,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.project_threads import context, models
+from src.project_threads import context, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.runner import Busy, Runner
-from src.project_threads.store import Store, redact
+from src.project_threads.store import RESOLVE_AFTER_S, Store, is_resolved, redact
 from src.project_threads.tools import FileTools, ToolError
 
 
@@ -189,6 +190,22 @@ def test_project_list_is_last_used_first_with_counts(tmp_path):
         ("New", 1, 0, 0), ("Old", 1, 1, 1), ("Empty", 0, 0, 0)]
 
 
+def test_search_finds_only_the_own_projects(tmp_path):
+    store = Store(str(tmp_path / "data"))
+    mine, other = store.create_project("me", "Unraid tools", "/code", "main"), store.create_project("you", "Unraid", "/code", "main")
+    thread = store.create_thread(mine["id"], "Show the unraid status")
+    store.add_message(thread["id"], "user", "It uses 100% of UNRAID")
+    store.add_message(thread["id"], "tool", "unraid in a file")
+    store.add_message(thread["id"], "user", "unraid test output", {"from": "github"})
+    store.add_message(store.main_chat(mine["id"])["id"], "assistant", "Unraid is fine")
+    store.add_message(store.main_chat(other["id"])["id"], "user", "unraid secret")
+    assert [(item["kind"], item["chat_id"]) for item in store.search("me", "unraid")] == [
+        ("thread", thread["id"]), ("project", ""), ("main", ""), ("user", thread["id"])]
+    assert [item["text"] for item in store.search("me", "100%")] == ["It uses 100% of UNRAID"]
+    assert store.search("me", "1_0") == store.search("me", "\\") == []
+    assert len(store.search("me", "unraid", limit=2)) == 2
+
+
 def test_redaction_stays_fast_on_long_text_without_spaces():
     started = time.perf_counter()
     redact("x" * 200_000)
@@ -343,6 +360,94 @@ async def test_usage_summary_and_shown_files(setup):
     assert runner.store.usage(project["id"])
 
 
+async def test_a_message_during_the_work_is_read_at_the_next_step(setup):
+    runner, project, fake = setup
+
+    def look(_messages):
+        assert runner.tell(chat["id"], "Use blue", pictures=[("a.png", b"\x89PNG\r\n\x1a\nx")]) is None
+        assert json.loads(runner.store.get_chat(chat["id"])["inbox"])[0]["text"] == "Use blue"
+        return [call("write_file", path="a.txt", content="red")]
+
+    def finish(messages):
+        assert messages[-2]["role"] == "tool"
+        assert "Use blue" in str(messages[-1]["content"])
+        runner.tell(chat["id"], "And a title")
+        return [{"delta": "It is blue."}]
+
+    def again(messages):
+        assert messages[-2] == {"role": "assistant", "content": "It is blue."}
+        assert messages[-1]["content"] == "And a title"
+        return [{"delta": "It has a title."}]
+
+    fake.script["thread"] = [look, finish, again]
+    chat = runner.start_thread(project, "Colour", "Make it red")
+    await settle(runner)
+    done = runner.store.get_chat(chat["id"])
+    assert (done["status"], done["summary"], done["inbox"]) == ("done", "It has a title.", "[]")
+    assert [(m["content"], m["meta"].get("during")) for m in runner.store.list_messages(chat["id"]) if m["role"] == "user"] == [
+        ("Make it red", None), ("Use blue", True), ("And a title", None)]
+    reports = [m for m in runner.store.list_messages(runner.store.main_chat(project["id"])["id"]) if m["role"] == "report"]
+    assert len(reports) == 1
+
+
+async def test_a_message_that_comes_after_the_last_step_starts_the_chat_again(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[{"delta": "First."}], [{"delta": "Second."}]]
+    chat = runner.start_thread(project, "Late", "x")
+    commit = runner._finish
+
+    def late(current, status, text=""):
+        commit(current, status, text)
+        if text == "First.":
+            assert runner.tell(chat["id"], "One more") is None
+
+    runner._finish = late
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["summary"] == "Second."
+
+
+async def test_too_many_waiting_messages_are_refused_and_a_restart_keeps_them(setup):
+    runner, project, fake = setup
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "ok"}]]
+    chat = runner.start_thread(project, "T", "x")
+    for index in range(10):
+        runner.tell(chat["id"], f"m{index}")
+    with pytest.raises(Busy, match="10 messages"):
+        runner.tell(chat["id"], "m10")
+    runner.recover()
+    assert runner.store.get_chat(chat["id"])["inbox"] == "[]"
+    assert len([m for m in runner.store.list_messages(chat["id"]) if m["role"] == "user"]) == 11
+    await runner.stop(chat["id"])
+
+
+async def test_main_chat_talks_with_an_existing_thread_and_stops_it(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["thread"] = [[{"delta": "Red."}], [{"delta": "Blue."}]]
+    chat = runner.start_thread(project, "Colour", "x")
+    await settle(runner)
+    fake.script["main"] = [[call("message_thread", thread_id=chat["id"], message="Make it blue")], [{"delta": "Passed on."}]]
+    runner.send(main, "Blue please")
+    await settle(runner)
+    result = next(m for m in runner.store.list_messages(main) if m["role"] == "tool")
+    assert result["content"].startswith(f"Sent to the thread with id {chat['id']}. It goes on")
+    sent = [messages for kind, messages, _ in fake.requests if kind == "thread"][-1][-1]
+    assert sent == {"role": "user", "content": "[From the main chat of this project.]\nMake it blue"}
+    assert runner.store.get_chat(chat["id"])["summary"] == "Blue."
+
+    with pytest.raises(ToolError, match="not working"):
+        await runner._main_tool(project, "stop_thread", {"thread_id": chat["id"]})
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "never"}]]
+    runner.send(chat["id"], "again")
+    assert "Its work so far is kept" in await runner._main_tool(project, "stop_thread", {"thread_id": chat["id"]})
+    assert runner.store.get_chat(chat["id"])["status"] == "stopped"
+    runner.store.update_chat(chat["id"], status="asking")
+    with pytest.raises(ToolError, match="waits for the user"):
+        await runner._main_tool(project, "message_thread", {"thread_id": chat["id"], "message": "x"})
+
+
 async def test_two_threads_at_once_and_stop_keeps_work(setup):
     runner, project, fake = setup
     fake.gate = asyncio.Event()
@@ -354,11 +459,13 @@ async def test_two_threads_at_once_and_stop_keeps_work(setup):
     assert [runner.store.get_chat(t["id"])["status"] for t in threads] == ["running", "running", "queued"]
     with pytest.raises(Busy):
         runner.send(threads[0]["id"], "more")
+    assert runner.tell(threads[0]["id"], "more") is None
     with open(os.path.join(runner.clone_path(threads[0]), "half.txt"), "w") as handle:
         handle.write("half")
     await runner.stop(threads[0]["id"])
     stopped = runner.store.get_chat(threads[0]["id"])
-    assert stopped["status"] == "stopped"
+    assert (stopped["status"], stopped["inbox"]) == ("stopped", "[]")
+    assert [m["content"] for m in runner.store.list_messages(stopped["id"]) if m["role"] == "user"] == ["x", "more"]
     assert [item["path"] for item in (await runner.changes(stopped))["files"]] == ["half.txt"]
     fake.gate.set()
     await settle(runner)
@@ -376,6 +483,438 @@ async def test_errors_and_loops_end_the_run(setup):
     runner.send(broken["id"], "again")
     await settle(runner)
     assert "repeating" in runner.store.get_chat(broken["id"])["error"]
+
+
+def looped():
+    """The stop of llm_core itself, so a change of its text shows up here."""
+    from src.llm_core import _DegenerateStreamGuard
+    block = " ".join(f"word_{index}" for index in range(40)) + " "
+    return [{"delta": block}, json.loads(_DegenerateStreamGuard("m").check(block * 2).split("data: ", 1)[1])]
+
+
+async def test_a_model_that_repeats_itself_gets_one_new_try(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), [call("list_files")], looped(), [{"delta": "Found it"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert (runner.store.get_chat(chat["id"])["status"], len(fake.requests)) == ("done", 4)
+    first, second, _, fourth = [messages for _, messages, _ in fake.requests]
+    assert [m["role"] for m in second] == [m["role"] for m in first]
+    assert second[-1]["content"].startswith(first[-1]["content"]) and "repeated the same text" in second[-1]["content"]
+    assert [m["role"] for m in fourth[-2:]] == ["tool", "user"]
+    stored = [m["content"] for m in runner.store.list_messages(chat["id"])]
+    assert stored[-1] == "Found it" and not any("word_1" in text or "Note from Odysseus" in text for text in stored)
+
+
+async def test_the_user_sees_how_far_the_model_is_with_reading(setup):
+    runner, project, _ = setup
+    seen = []
+
+    async def slow(url, model, messages, on_prompt_progress, **kwargs):
+        for read in (0, 500, 1000):
+            on_prompt_progress(read, 1000)
+            seen.append(runner.live[chat["id"]]["activity"])
+            yield 'data: {"type": "nothing"}\n\n'
+        yield 'data: {"delta": "Done"}\n\n'
+
+    runner._stream = slow
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert seen == ["reading the chat, 0%", "reading the chat, 50%", "reading the chat, 100%"]
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+
+async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), looped()]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    stopped = runner.store.get_chat(chat["id"])
+    assert (stopped["status"], len(fake.requests)) == ("error", 2)
+    assert "also on a second try" in stopped["error"] and "temperature" not in stopped["error"]
+    fake.script["thread"] = [[{"delta": "Done"}]]
+    runner.send(chat["id"], "continue")
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+
+
+PLAN = [{"text": "Look at  the code", "status": "completed"}, {"text": "Change it", "status": "in progress"}, "Explain it"]
+
+
+async def test_a_thread_shows_its_steps(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[call("update_steps", steps=PLAN)], [call("update_steps", steps=[])], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    tools = [m["meta"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"]
+    assert tools[0]["steps"] == [{"text": "Look at the code", "status": "done"}, {"text": "Change it", "status": "doing"},
+                                 {"text": "Explain it", "status": "todo"}]
+    assert (tools[1]["ok"], "steps" in tools[1]) == (False, False)
+    fake.script["main"] = [[call("read_thread", thread_id=chat["id"])], [{"delta": "Fine"}]]
+    main = runner.store.main_chat(project["id"])
+    runner.send(main["id"], "How far is it?")
+    await settle(runner)
+    assert "Step: Change it, doing" in runner.store.list_messages(main["id"])[-2]["content"]
+    assert "update_steps" not in fake.requests[-1][2]
+
+
+async def test_a_thread_is_reminded_of_its_steps(setup):
+    runner, project, fake = setup
+    reads = [[call("search_files", text=f"word{index}")] for index in range(20)]
+    fake.script["thread"] = [*reads[:4], [call("update_steps", steps=PLAN)], *reads[4:11], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Steps", "x")
+    await settle(runner)
+    notes = [index for index, (_, messages, _) in enumerate(fake.requests) if "Note from Odysseus" in str(messages[-1]["content"])]
+    assert notes == [3, 11]
+    assert "cannot follow" in fake.requests[3][1][-1]["content"]
+    assert "- Change it: doing" in fake.requests[11][1][-1]["content"]
+    assert "Note from Odysseus" not in str(runner.store.list_messages(chat["id"]))
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 20
+
+
+def pictures_in(messages):
+    return [part["image_url"]["url"] for message in messages if isinstance(message["content"], list)
+            for part in message["content"] if part["type"] == "image_url"]
+
+
+async def test_the_model_sees_the_newest_pictures(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    fake.script["main"] = [[{"delta": "I see it"}] for _ in range(3)]
+    for index in range(3):
+        sent = runner.send(main["id"], "" if index else "Look", pictures=[("a.png", PNG), ("a.png", PNG + bytes([index]))])
+        await settle(runner)
+    assert [item["name"] for item in sent["meta"]["pictures"]] == ["a 5.png", "a 6.png"]
+    messages = fake.requests[-1][1]
+    assert len(pictures_in(messages)) == context.MAX_PICTURES
+    assert pictures_in(messages)[-1] == "data:image/png;base64," + base64.b64encode(PNG + b"\x02").decode()
+    assert messages[1]["content"] == "Look\n[Picture that you cannot see now: a.png]\n[Picture that you cannot see now: a 2.png]"
+
+
+async def test_a_model_without_eyes_goes_on_with_the_text(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    refusal = "local is having an outage (HTTP 500). image input is not supported - hint: if this is unexpected, " \
+              "you may need to provide the mmproj"
+    fake.script["main"] = [[{"error": refusal}], [{"delta": "I cannot see pictures"}], [{"delta": "Still not"}]]
+    runner.send(main["id"], "Look", pictures=[("a.png", PNG)])
+    await settle(runner)
+    runner.send(main["id"], "And now?")
+    await settle(runner)
+    assert runner.store.get_chat(main["id"])["error"] == ""
+    assert [len(pictures_in(messages)) for _, messages, _ in fake.requests] == [1, 0, 0]
+    assert "cannot see now: a.png" in fake.requests[1][1][-1]["content"]
+
+
+async def test_a_thread_gets_the_pictures_of_the_question(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])
+    fake.script["main"] = [[call("start_thread", title="Fix", task="Fix what the picture shows")], [{"delta": "Started"}]]
+    fake.script["thread"] = [[{"delta": "Fixed"}]]
+    runner.send(main["id"], "Fix this", pictures=[("a.png", PNG)])
+    await settle(runner)
+    [seen] = [messages for kind, messages, _ in fake.requests if kind == "thread"]
+    assert len(pictures_in(seen)) == 1
+    files = runner.store.list_shown_files(project["id"])
+    assert [file["kind"] for file in files] == ["sent", "sent"] and len({file["chat_id"] for file in files}) == 2
+    runner.store.delete_project(project["id"])
+    assert not any(os.path.exists(runner.store.shown_path(file["id"])) for file in files)
+
+
+CHOICE = {"question": "Where does it go?", "options": [
+    {"label": "Sidebar", "detail": "Always there", "recommended": True}, "Own page", {"label": "Own page"}]}
+
+
+async def test_a_thread_waits_for_the_choice_of_the_user(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [
+        [call("ask_user", question="Which?", options=["Only one"])],
+        [{"type": "tool_calls", "calls": [made["calls"][0] for made in (
+            call("write_file", path="a.txt", content="x"), call("ask_user", **CHOICE), call("delete_file", path="a.txt"))]}],
+        [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Status", "Show the status")
+    await settle(runner)
+    asking = runner.store.get_chat(chat["id"])
+    assert (asking["status"], asking["summary"]) == ("asking", "Where does it go?")
+    assert os.path.exists(os.path.join(runner.clone_path(chat), "a.txt"))
+    question = runner.question(chat["id"])
+    assert question["options"] == [{"label": "Sidebar", "detail": "Always there", "recommended": True},
+                                   {"label": "Own page", "detail": "", "recommended": False}]
+    report = runner.store.list_messages(runner.store.main_chat(project["id"])["id"])[-1]
+    assert (report["meta"]["status"], report["content"]) == ("asking", "Where does it go?")
+    with pytest.raises(Busy, match="waits for your answer"):
+        await runner.merge(project, chat["id"], asking["head_commit"])
+    runner.recover()
+    assert runner.store.get_chat(chat["id"])["status"] == "asking"
+    assert runner.store.list_projects(project["owner"])[0]["ready"] == 1
+
+    with pytest.raises(ToolError):
+        runner.answer(chat["id"], question["message_id"], 2)
+    runner.answer(chat["id"], question["message_id"], 1)
+    with pytest.raises(Busy):
+        runner.answer(chat["id"], question["message_id"], 0)
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+    assert fake.requests[-1][1][-1] == {"role": "user", "content": "Own page"}
+    assert runner.question(chat["id"]) is None
+
+
+async def test_the_main_chat_can_ask_and_takes_a_typed_answer(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["main"] = [[call("ask_user", **CHOICE)], [{"delta": "Fine"}]]
+    runner.send(main, "Show the status")
+    await settle(runner)
+    assert runner.store.get_chat(main)["status"] == "idle"
+    assert runner.question(main)["question"] == "Where does it go?"
+    runner.send(main, "On the phone")
+    await settle(runner)
+    assert runner.question(main) is None
+    assert runner.store.list_messages(main)[-1]["content"] == "Fine"
+
+
+async def test_chats_share_a_memory(setup):
+    runner, project, fake = setup
+    mine = memory.save_note(runner.store, project["id"], "Screen text is in English", memory.BY_USER)
+    fake.script["thread"] = [[call("remember", note="The API needs a key")], [call("remember", note="x" * 301)],
+                             [call("remember", note="token ghp_" + "a" * 30)],
+                             [call("remember", note="Screen text is in Dutch", replaces=mine["id"])], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Look at the API", "x")
+    await settle(runner)
+    assert [m["meta"]["ok"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"] == [True, False, False, False]
+    notes = runner.store.list_notes(project["id"])
+    assert [(note["text"], note["source"]) for note in notes] == [
+        ("Screen text is in English", "you"), ("The API needs a key", "Look at the API")]
+    fake.script["main"] = [[call("remember", note="The API needs a key and a name", replaces=notes[1]["id"])], [{"delta": "Fine"}]]
+    main = runner.store.main_chat(project["id"])["id"]
+    runner.send(main, "Better")
+    await settle(runner)
+    system = fake.requests[-1][1][0]["content"]
+    assert "Screen text is in English (from the user)" in system and "a key and a name (from main chat)" in system
+    assert "read_skill" not in fake.requests[-1][2]
+    assert memory.save_note(runner.store, project["id"], "screen text is in english", "x")["id"] == mine["id"]
+    for index in range(memory.MAX_NOTES - 2):
+        memory.save_note(runner.store, project["id"], f"note {index}", "x")
+    with pytest.raises(ToolError, match="full"):
+        memory.save_note(runner.store, project["id"], "one more", "x")
+
+
+@pytest.fixture
+def skills(monkeypatch):
+    class Skills:
+        def index_for(self, owner=None, active_toolsets=None):
+            assert (owner, active_toolsets) == ("me", [])
+            return [{"name": name, "description": f"About {name}"} for name in ("sql", "notes")]
+
+        def read_skill_md(self, name, owner=None):
+            return f"How to {name}"
+
+    monkeypatch.setattr(memory, "_skills", Skills)
+
+
+async def test_only_chosen_skills_can_be_read(setup, skills):
+    runner, project, fake = setup
+    runner.store.update_project(project["id"], skills='["sql", "gone"]')
+    fake.script["thread"] = [[call("read_skill", name="sql")], [call("read_skill", name="notes")], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Query", "x")
+    await settle(runner)
+    results = [m["content"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"]
+    assert results == ["How to sql", "Error: This skill is not switched on for this project"]
+    system = fake.requests[0][1][0]["content"]
+    assert "- sql: About sql" in system and "About notes" not in system
+
+
+async def test_a_resolved_thread_comes_back_with_a_new_message(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[call("write_file", path="a.txt", content="a")], [{"delta": "Done"}], [{"delta": "More"}]]
+    chat = runner.start_thread(project, "One", "Do it")
+    with pytest.raises(Busy):
+        runner.resolve_thread(chat["id"], True)
+    await settle(runner)
+    before = runner.store.get_chat(chat["id"])["updated_at"]
+    assert runner.store.list_projects("me")[0]["ready"] == 1
+    runner.resolve_thread(chat["id"], True)
+    done = runner.store.get_chat(chat["id"])
+    assert is_resolved(done) and done["updated_at"] == before
+    assert runner.store.list_projects("me")[0]["ready"] == 0
+    assert "resolved by the user" in await runner._main_tool(project, "list_threads", {})
+    runner.pulls._set(done, pr_state="conflict")
+    assert not is_resolved(runner.store.get_chat(chat["id"]))
+    runner.resolve_thread(chat["id"], True)
+    runner.send(chat["id"], "Go on")
+    await settle(runner)
+    assert not is_resolved(runner.store.get_chat(chat["id"]))
+
+
+def test_a_quiet_thread_is_resolved_after_a_week(tmp_path):
+    store = Store(str(tmp_path / "data"))
+    chat = store.create_thread(store.create_project("me", "P", "/code", "main")["id"], "Old")
+    old = {**chat, "status": "done", "updated_at": time.time() - RESOLVE_AFTER_S - 1}
+    assert is_resolved(old)
+    assert not is_resolved({**old, "updated_at": time.time()})
+    assert not is_resolved({**old, "status": "asking"})
+    assert not is_resolved({**old, "base_commit": "a", "head_commit": "b"})
+
+
+async def test_deleting_a_thread_removes_its_work_and_keeps_the_usage(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [
+        [call("show_file", name="a.svg", content="<svg/>"), {"type": "usage", "data": {"input_tokens": 5, "output_tokens": 2}}],
+        [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "One", "Do it")
+    await settle(runner)
+    clone = runner.clone_path(runner.store.get_chat(chat["id"]))
+    shown = runner.store.shown_path(runner.store.list_shown_files(project["id"])[0]["id"])
+    assert os.path.isdir(clone) and os.path.isfile(shown)
+    await runner.delete_thread(project, chat["id"])
+    assert runner.store.get_chat(chat["id"]) is None
+    assert not os.path.exists(clone) and not os.path.exists(shown)
+    assert sum(row["tokens_in"] for row in runner.store.usage(project["id"])) == 5
+    assert not runner.store.list_log(project["id"], chat["id"])
+
+
+async def test_a_working_thread_can_be_deleted(setup):
+    runner, project, fake = setup
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "Never"}]]
+    chat = runner.start_thread(project, "One", "Do it")
+    await asyncio.sleep(0.05)
+    runner.tell(chat["id"], "And this")
+    await runner.delete_thread(project, chat["id"])
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"]) is None and not runner.live
+
+
+# Files that the user adds
+
+PIXEL = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+
+
+async def test_chats_read_the_files_of_the_project(setup, repo):
+    runner, project, fake = setup
+    store = runner.store
+    library.add(store, project["id"], "notes/api.md", b"first\nThe port is 8443\n")
+    library.add(store, project["id"], "logo.png", PIXEL)
+    fake.script["thread"] = [
+        [call("search_project_files", text="PORT")], [call("read_project_file", name="api.md", start_line=2)],
+        [call("copy_project_file", name="logo.png", path="static/logo.png")], [call("read_project_file", name="logo.png")],
+        [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "One", "Use the logo")
+    await settle(runner)
+    tool = [message["content"] for message in store.list_messages(chat["id"]) if message["role"] == "tool"]
+    assert tool[0] == "notes/api.md:2:The port is 8443"
+    assert tool[1].startswith("[notes/api.md, lines 2-2 of 2]\nThe port is 8443")
+    assert open(os.path.join(runner.clone_path(chat), "static", "logo.png"), "rb").read() == PIXEL
+    _, messages, names = fake.requests[-1]
+    assert "- notes/api.md" in messages[0]["content"] and "copy_project_file" in names
+    assert [message["role"] for message in messages[-2:]] == ["tool", "user"]
+    assert messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/png")
+
+
+async def test_without_project_files_the_tools_are_not_there(setup):
+    runner, project, fake = setup
+    fake.script["main"] = [[{"delta": "Hi"}]]
+    runner.send(runner.store.main_chat(project["id"])["id"], "Hi")
+    await settle(runner)
+    assert "read_project_file" not in fake.requests[0][2]
+
+
+def test_project_files_are_checked(tmp_path, monkeypatch):
+    store = Store(str(tmp_path / "data"))
+    project = store.create_project("me", "P", "/code", "main")["id"]
+    for name in ("../a.txt", "a//b.txt", "", ".env", "sub/.env", "x/.git/config", "a" * 400):
+        with pytest.raises(ToolError):
+            library.add(store, project, name, b"x")
+    with pytest.raises(ToolError, match="empty"):
+        library.add(store, project, "a.txt", b"")
+    assert library.add(store, project, "a.bin", b"\0\1\2")["kind"] == "other"
+    first = library.add(store, project, "map\\a.txt", "é".encode("cp1252"))
+    second = library.add(store, project, "map/a.txt", b"new " + b"x" * 5000)
+    assert [item["name"] for item in store.list_documents(project)] == ["a.bin", "map/a.txt"]
+    assert not os.path.exists(store.document_path(first["id"]))
+    assert max(map(len, open(store.document_path(second["id"], text=True)))) <= 1001
+    monkeypatch.setattr(library, "MAX_FILES", 2)
+    with pytest.raises(ToolError, match="at most"):
+        library.add(store, project, "c.txt", b"x")
+    assert store.delete_documents(project, "map") == 1
+    store.delete_project(project)
+    assert not os.listdir(os.path.join(store.folder, "shown"))
+
+
+# Scheduled tasks
+
+def moment(text):
+    from datetime import datetime
+    return datetime.fromisoformat(text).timestamp()
+
+
+@pytest.mark.parametrize("repeat, at, day, after, expected", [
+    ("daily", "08:00", "", "2026-12-23T07:59:00+01:00", "2026-12-23T08:00:00+01:00"),
+    ("daily", "08:00", "", "2026-12-23T08:00:00+01:00", "2026-12-24T08:00:00+01:00"),
+    ("weekdays", "08:00", "", "2026-12-25T09:00:00+01:00", "2026-12-28T08:00:00+01:00"),
+    ("2", "08:00", "", "2026-12-23T09:00:00+01:00", "2026-12-30T08:00:00+01:00"),
+    ("daily", "08:00", "", "2027-03-27T12:00:00+01:00", "2027-03-28T08:00:00+02:00"),
+    ("once", "08:00", "2026-12-24", "2026-12-23T09:00:00+01:00", "2026-12-24T08:00:00+01:00"),
+    ("once", "08:00", "2026-12-22", "2026-12-23T09:00:00+01:00", None),
+])
+def test_next_run_follows_the_clock_of_the_user(repeat, at, day, after, expected):
+    found = schedules.next_run(repeat, at, day, "Europe/Brussels", moment(after))
+    assert found == (moment(expected) if expected else None)
+
+
+async def test_a_scheduled_task_starts_a_thread_once(setup):
+    runner, project, fake = setup
+    now = [moment("2026-12-23T07:00:00+01:00")]
+    runner.schedules._now = lambda: now[0]
+    plan = runner.schedules.save(project["id"], task="Check the tests\nand tell me", repeat="daily", at="08:00", day="",
+                                 zone="Europe/Brussels", target="thread")
+    runner.schedules.look()
+    assert not runner._tasks
+    now[0] = moment("2026-12-26T12:00:00+01:00")  # the laptop was off for days
+    fake.script["thread"] = [[{"delta": "Fine"}], [{"delta": "Fine"}]]
+    runner.schedules.look()
+    runner.schedules.look()
+    await settle(runner)
+    first, = [chat for chat in runner.store.list_chats(project["id"]) if chat["kind"] == "thread"]
+    assert first["title"] == "Check the tests"
+    assert "[A scheduled task of the user" in fake.requests[0][1][-1]["content"]
+    assert runner.store.get_schedule(plan["id"])["next_at"] == moment("2026-12-27T08:00:00+01:00")
+    now[0] = moment("2026-12-27T08:00:10+01:00")
+    runner.schedules.look()
+    await settle(runner)
+    assert is_resolved(runner.store.get_chat(first["id"]))
+    assert len(runner.store.list_chats(project["id"])) == 3
+
+
+async def test_a_scheduled_task_waits_for_the_thread_of_last_time(setup):
+    runner, project, fake = setup
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "Fine"}]]
+    plan = runner.schedules.save(project["id"], task="Check", repeat="daily", at="08:00", day="", zone="UTC", target="thread")
+    runner.schedules.run(plan)
+    runner.store.update_schedule(plan["id"], next_at=1)
+    runner.schedules.look()
+    assert "not finished yet" in runner.store.get_schedule(plan["id"])["note"]
+    fake.gate.set()
+    await settle(runner)
+    assert len(runner.store.list_chats(project["id"])) == 2
+
+
+async def test_a_single_reminder_goes_to_the_main_chat(setup):
+    runner, project, fake = setup
+    now = [moment("2026-12-23T07:00:00+01:00")]
+    runner.schedules._now = lambda: now[0]
+    plan = runner.schedules.save(project["id"], task="Remind me", repeat="once", at="08:00", day="2026-12-23",
+                                 zone="Europe/Brussels", target="main")
+    now[0] += 3601
+    fake.script["main"] = [[{"delta": "Think of it"}]]
+    runner.schedules.look()
+    await settle(runner)
+    saved = runner.store.get_schedule(plan["id"])
+    assert not saved["is_on"] and len(fake.requests) == 1
+    with pytest.raises(ToolError, match="already over"):
+        runner.schedules.switch(saved, True)
 
 
 async def test_restart_marks_busy_chats(setup):
@@ -477,9 +1016,17 @@ def test_api_is_closed_for_others(client, setup):
     api, who, _ = client
     project = setup[1]
     chat = setup[0].store.main_chat(project["id"])
+    store = setup[0].store
+    document = library.add(store, project["id"], "a.txt", b"x")
+    plan = setup[0].schedules.save(project["id"], task="x", repeat="daily", at="08:00", day="", zone="UTC", target="main")
     who["name"] = "other"
     base = "/api/project-threads"
     for method, path, body in (
+            ("delete", f"/chats/{chat['id']}", None), ("patch", f"/chats/{chat['id']}", {"title": "x"}),
+            ("get", f"/documents/{document['id']}", None), ("post", f"/projects/{project['id']}/documents?name=b.txt", None),
+            ("delete", f"/projects/{project['id']}/documents?name=a.txt", None),
+            ("patch", f"/schedules/{plan['id']}", {"on": False}), ("post", f"/schedules/{plan['id']}/run", None),
+            ("delete", f"/schedules/{plan['id']}", None),
             ("get", f"/projects/{project['id']}", None), ("get", f"/projects/{project['id']}/log", None),
             ("patch", f"/projects/{project['id']}", {"name": "x"}), ("get", f"/chats/{chat['id']}/messages", None),
             ("post", f"/chats/{chat['id']}/messages", {"text": "x"}), ("post", f"/chats/{chat['id']}/stop", None),
@@ -488,6 +1035,105 @@ def test_api_is_closed_for_others(client, setup):
         assert api.request(method, base + path, json=body).status_code == 404
     who["admin"] = False
     assert api.get(base + "/projects").status_code == 403
+
+
+def test_api_takes_pictures(client, setup):
+    api, _, fake = client
+    chat = setup[0].store.main_chat(setup[1]["id"])
+    path = f"/api/project-threads/chats/{chat['id']}/messages"
+    fake.script["main"] = [[{"delta": "Nice"}]]
+    data = base64.b64encode(PNG).decode()
+    for wrong in ({"text": ""}, {"pictures": [{"name": "x.png", "data": "no"}]},
+                  {"pictures": [{"name": "x.svg", "data": base64.b64encode(b"<svg/>").decode()}]}):
+        assert api.post(path, json=wrong).status_code == 400
+    assert api.post(path, json={"pictures": [{"name": "x", "data": data}] * 5}).status_code == 422
+    sent = api.post(path, json={"pictures": [{"name": "C:\\\\shots/../één foto.webp", "data": data}]}).json()
+    [picture] = sent["meta"]["pictures"]
+    assert picture["name"] == "één foto.png"
+    assert api.get(f"/api/project-threads/files/{picture['id']}").content == PNG
+
+
+def test_api_answers_a_question(client, setup):
+    api, _, fake = client
+    base = "/api/project-threads"
+    fake.script["thread"] = [[call("ask_user", **CHOICE)], [{"delta": "Done"}]]
+    thread = api.post(f"{base}/projects/{setup[1]['id']}/threads", json={"title": "A", "task": "b"}).json()
+
+    def wait_for(status):
+        for _ in range(200):
+            chat = api.get(f"{base}/chats/{thread['id']}/messages").json()["chat"]
+            if chat["status"] == status:
+                return chat
+            time.sleep(0.02)
+        raise AssertionError(f"still {chat['status']}")
+
+    url = f"{base}/chats/{thread['id']}/answer"
+    body = {"message_id": wait_for("asking")["question"]["message_id"], "option": 0}
+    assert api.post(url, json={**body, "option": 3}).status_code == 400
+    assert api.post(url, json=body).json()["content"] == "Sidebar"
+    assert api.post(url, json=body).status_code == 409
+    assert wait_for("done")["question"] is None
+
+
+def test_api_memory_and_skills(client, setup, skills):
+    api, _, _ = client
+    base = f"/api/project-threads/projects/{setup[1]['id']}"
+    note = api.post(base + "/memory", json={"text": " Use  tabs "}).json()
+    assert (note["text"], note["source"]) == ("Use tabs", "you")
+    assert api.post(base + "/memory", json={"text": " "}).status_code == 400
+    assert api.put(f"{base}/memory/{note['id']}", json={"text": "Use spaces"}).json()["text"] == "Use spaces"
+    assert api.put(f"{base}/memory/999", json={"text": "x"}).status_code == 400
+    assert api.put(base + "/skills", json={"name": "sql", "on": True}).json() == {"skills": ["sql"]}
+    assert api.put(base + "/skills", json={"name": "nope", "on": True}).status_code == 404
+    shown = api.get(base + "/memory").json()
+    assert [(skill["name"], skill["on"]) for skill in shown["skills"]] == [("sql", True), ("notes", False)]
+    api.delete(f"{base}/memory/{note['id']}")
+    assert api.get(base + "/memory").json()["notes"] == []
+    assert api.put(base + "/skills", json={"name": "sql", "on": False}).json() == {"skills": []}
+
+
+def test_api_search_shows_the_place_of_the_text(client, setup):
+    api, _, _ = client
+    runner, project, _ = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    runner.store.add_message(main, "assistant", "word " * 100 + "Needle\n" + "word " * 100)
+    [found] = api.get("/api/project-threads/search", params={"q": " needle "}).json()["results"]
+    assert found["text"].startswith("…") and "Needle word" in found["text"] and len(found["text"]) < 330
+    assert api.get("/api/project-threads/search", params={"q": " "}).json() == {"results": []}
+
+
+def test_api_thread_actions_files_and_schedules(client, setup):
+    client, _, _ = client
+    runner, project, _ = setup
+    base, thread = "/api/project-threads", runner.store.create_thread(project["id"], "Old name")["id"]
+    main = runner.store.main_chat(project["id"])["id"]
+    shown = client.patch(f"{base}/chats/{thread}", json={"title": "  New   name ", "resolved": True}).json()
+    assert shown["title"] == "New name" and shown["resolved"]
+    assert not client.patch(f"{base}/chats/{thread}", json={"resolved": False}).json()["resolved"]
+    assert client.patch(f"{base}/chats/{thread}", json={"title": " "}).status_code == 400
+    assert client.patch(f"{base}/chats/{main}", json={"resolved": True}).status_code == 400
+    assert client.delete(f"{base}/chats/{main}").status_code == 400
+    assert client.delete(f"{base}/chats/{thread}").status_code == 200
+    assert client.delete(f"{base}/chats/{thread}").status_code == 404
+
+    documents = f"{base}/projects/{project['id']}/documents"
+    added = client.post(documents, params={"name": "map/a.txt"}, content=b"hello").json()
+    assert added["kind"] == "text"
+    download = client.get(f"{base}/documents/{added['id']}")
+    assert download.content == b"hello" and "attachment" in download.headers["content-disposition"]
+    assert client.post(documents, params={"name": "../a.txt"}, content=b"x").status_code == 400
+    assert client.delete(documents, params={"name": "map"}).json() == {"deleted": 1}
+    assert client.get(f"{base}/documents/{added['id']}").status_code == 404
+
+    plan = {"task": "Look", "repeat": "daily", "at": "08:00", "zone": "Europe/Brussels", "target": "thread"}
+    saved = client.post(f"{base}/projects/{project['id']}/schedules", json=plan).json()
+    assert client.get(f"{base}/projects/{project['id']}").json()["schedules"][0]["task"] == "Look"
+    assert not client.patch(f"{base}/schedules/{saved['id']}", json={"on": False}).json()["is_on"]
+    assert client.put(f"{base}/schedules/{saved['id']}", json={**plan, "at": "09:30"}).json()["at"] == "09:30"
+    for wrong in ({"at": "25:00"}, {"zone": "Nowhere"}, {"task": " "}, {"repeat": "once", "day": "2020-01-01"}):
+        assert client.post(f"{base}/projects/{project['id']}/schedules", json={**plan, **wrong}).status_code == 400
+    assert client.delete(f"{base}/schedules/{saved['id']}").status_code == 200
+    assert client.delete(f"{base}/schedules/{saved['id']}").status_code == 404
 
 
 def test_api_shown_file_is_a_download_for_its_owner(client, setup):

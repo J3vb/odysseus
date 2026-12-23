@@ -11,6 +11,10 @@ from typing import Optional
 _TIMEOUT_S = 300
 _MAX_DIFF_CHARS = 400_000
 
+# What a command makes on the way and nobody wants in the result, also when the project has no .gitignore for it.
+_LEFT_OUT = ("node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/")
+_SHOWN_COMMITS = 20
+
 _GLOBAL_CONFIG = """[safe]
 \tdirectory = *
 [user]
@@ -40,6 +44,21 @@ class GitError(RuntimeError):
     pass
 
 
+def remove_folder(path: str) -> None:
+    """Also a folder in which a command took away the right to write."""
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.isdir(path):
+        os.chmod(path, 0o700)
+        for folder, names, _ in os.walk(path):
+            for name in names:
+                if not os.path.islink(os.path.join(folder, name)):
+                    os.chmod(os.path.join(folder, name), 0o700)
+        shutil.rmtree(path, ignore_errors=True)
+
+
 class OutOfStep(GitError):
     """The code folder has work that GitHub does not have. The user can solve this in the project."""
 
@@ -53,6 +72,7 @@ class MergeConflict(GitError):
 class Git:
     def __init__(self, folder: str) -> None:
         os.makedirs(folder, exist_ok=True)
+        self._folder = folder
         config = os.path.join(folder, "gitconfig")
         with open(config, "w", encoding="utf-8") as handle:
             handle.write(_GLOBAL_CONFIG)
@@ -68,11 +88,42 @@ class Git:
         if os.name == "nt":
             self._env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
 
+    def git_folder(self, folder: str) -> str:
+        """Where the git data of a thread's copy is, or '' for every other folder.
+
+        A command of the thread can change everything in the copy. Git settings in there could start a program,
+        so the real git data is somewhere else and the .git in the copy is never used here, see show_git.
+        """
+        for own in {os.path.abspath(self._folder), os.path.realpath(self._folder)}:
+            parts = os.path.relpath(os.path.abspath(folder), own).split(os.sep)
+            if len(parts) == 4 and parts[0] == "threads" and parts[3] == "repo":
+                return os.path.join(own, "gits", parts[2])
+        return ""
+
+    def _own_git(self, cwd: str) -> dict[str, str]:
+        own = self.git_folder(cwd)
+        if not own:
+            return {}
+        inside = os.path.join(cwd, ".git")
+        if not os.path.isdir(own) and os.path.isdir(inside) and not os.path.islink(inside):
+            # A copy from before threads could run commands, so nothing touched its git data yet.
+            self._take_git(inside, own)
+        return {"GIT_DIR": own, "GIT_WORK_TREE": os.path.abspath(cwd)}
+
+    @staticmethod
+    def _take_git(inside: str, own: str) -> None:
+        os.makedirs(os.path.dirname(own), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(inside, "info"), exist_ok=True)
+        with open(os.path.join(inside, "info", "exclude"), "w", encoding="utf-8") as handle:
+            handle.write("\n".join(_LEFT_OUT) + "\n")
+        os.rename(inside, own)
+
     def run(self, cwd: str, *args: str, ok_codes: tuple[int, ...] = (0,),
             extra_env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
         try:
+            env = {**self._env, **self._own_git(cwd), **(extra_env or {})}
             result = subprocess.run(
-                ["git", *_FORCED, *args], cwd=cwd, env={**self._env, **(extra_env or {})}, stdin=subprocess.DEVNULL,
+                ["git", *_FORCED, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S)
         except FileNotFoundError as exc:
             raise GitError("Git or the folder was not found") from exc
@@ -124,10 +175,47 @@ class Git:
             self.run(temporary, "remote", "remove", "origin")
             self.run(temporary, "checkout", "-q", "-b", branch)
             start = self.head(temporary)
+            own = self.git_folder(target)
+            if own:
+                remove_folder(own)
+                self._take_git(os.path.join(temporary, ".git"), own)
             os.rename(temporary, target)
             return start
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
+
+    def show_git(self, clone: str, base_commit: str) -> None:
+        """Put a small git folder in a thread's copy, for its own commands to use and to change.
+
+        Its last commit is where the thread started, so git diff shows all work of the thread.
+        """
+        own, inside = self.git_folder(clone), os.path.join(clone, ".git")
+        note = os.path.join(own, "odysseus-shown")
+        try:
+            with open(note, encoding="ascii") as handle:
+                if handle.read() == base_commit and os.path.isdir(inside):
+                    return
+        except FileNotFoundError:
+            pass
+        branch = self.out(clone, "symbolic-ref", "--short", "HEAD")
+        self.run(clone, "update-ref", "refs/odysseus/shown", base_commit)
+        remove_folder(inside)
+        temporary = f"{own}.shown"
+        remove_folder(temporary)
+        here = {"GIT_DIR": temporary, "GIT_WORK_TREE": os.path.abspath(clone)}
+        try:
+            self.run(self._folder, "init", "-q", "-b", branch, extra_env=here)
+            self.run(self._folder, "fetch", "-q", "--no-tags", "--depth", str(_SHOWN_COMMITS), "--update-head-ok", "--",
+                     f"file://{own}", f"refs/odysseus/shown:refs/heads/{branch}", extra_env=here)
+            self.run(self._folder, "config", "--unset", "core.worktree", ok_codes=(0, 5), extra_env=here)
+            self.run(self._folder, "read-tree", "HEAD", extra_env=here)
+            os.makedirs(os.path.join(temporary, "info"), exist_ok=True)
+            shutil.copyfile(os.path.join(own, "info", "exclude"), os.path.join(temporary, "info", "exclude"))
+            os.rename(temporary, inside)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+        with open(note, "w", encoding="ascii") as handle:
+            handle.write(base_commit)
 
     def branches(self, url: str, config: dict[str, str]) -> tuple[list[str], str]:
         """The branches of a repository on GitHub and the one it opens with."""
@@ -149,6 +237,13 @@ class Git:
         own = self.run(folder, "config", "--get", f"branch.{branch}.remote", ok_codes=(0, 1)).stdout.strip() if branch else ""
         return [url for _, url in sorted(known, key=lambda item: (item[0] != own, item[0] != "origin"))]
 
+    def is_empty(self, folder: str) -> bool:
+        """No code in it yet, only the first commit that create_repo makes."""
+        return set(os.listdir(folder)) <= {".git"} and not self.out(folder, "ls-tree", "HEAD")
+
+    def share_history(self, folder: str, one: str, other: str) -> bool:
+        return self.run(folder, "merge-base", one, other, ok_codes=(0, 1)).returncode == 0
+
     def clone_from_github(self, url: str, config: dict[str, str], branch: str, target: str) -> None:
         parent = os.path.dirname(target)
         temporary = os.path.join(parent, f".clone-{uuid.uuid4().hex}")
@@ -160,11 +255,54 @@ class Git:
 
     def commit_all(self, clone: str, message: str) -> str:
         """Commit everything that changed. Returns the commit, or '' without changes."""
+        # Git would look in a repository inside the copy with the settings of that repository, and those can start
+        # a program. So the known ones are skipped, and new ones are left out of the result.
+        known = self._repositories_inside(clone)
+        if known:
+            self.run(clone, "update-index", "--skip-worktree", "--", *known)
         self.run(clone, "add", "-A")
+        new = [path for path in self._repositories_inside(clone) if path not in known]
+        if new:
+            self.run(clone, "update-index", "--force-remove", "--", *new)
         if self.run(clone, "diff", "--cached", "--quiet", ok_codes=(0, 1)).returncode == 0:
             return ""
         self.run(clone, "commit", "-q", "-m", message)
         return self.head(clone)
+
+    def _repositories_inside(self, clone: str) -> list[str]:
+        lines = self.run(clone, "ls-files", "-s", "-z").stdout.split("\0")
+        return [line.partition("\t")[2] for line in lines if line.startswith("160000 ")]
+
+    def is_untouched(self, clone: str, start: str) -> bool:
+        """Nothing in a thread's copy would be lost with it. In doubt the answer is no."""
+        if self.head(clone) != start or self._repositories_inside(clone):
+            return False
+        status = self.run(clone, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching").stdout
+        for line in status.split("\0"):
+            name = os.path.basename(line[3:].rstrip("/"))
+            made = f"{name}/" in _LEFT_OUT if line.endswith("/") else name.endswith(".pyc")
+            if line and not (line.startswith("!! ") and made):
+                return False
+        return self._shown_git_is_untouched(os.path.join(clone, ".git"), start)
+
+    @staticmethod
+    def _shown_git_is_untouched(inside: str, start: str) -> bool:
+        """A command can also keep work in there, as a commit on another branch or a stash. Git itself never runs here."""
+        if not os.path.lexists(inside):
+            return True
+        if os.path.islink(inside) or os.path.exists(os.path.join(inside, "packed-refs")):
+            return False
+        files = [os.path.join(inside, "HEAD")]
+        for folder, _, names in os.walk(os.path.join(inside, "refs")):
+            files += [os.path.join(folder, name) for name in names]
+        for path in files:
+            if os.path.islink(path) or not os.path.isfile(path):
+                return False
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read(200).strip()
+            if text != start and not (path == files[0] and text.startswith("ref: refs/heads/")):
+                return False
+        return True
 
     def is_ignored(self, clone: str, path: str) -> bool:
         return self.run(clone, "--no-literal-pathspecs", "check-ignore", "-q", "--", f"./{path}",
@@ -275,7 +413,7 @@ class Git:
         work = self.out(clone, "commit-tree", "HEAD^{tree}", "-p", start, "-m", message)
         self.run(clone, "checkout", "-q", "--force", "-B", branch, base)
         self.run(clone, "-c", "merge.conflictStyle=merge", "cherry-pick", "--no-commit", work, ok_codes=(0, 1))
-        files = self.out(clone, "diff", "--name-only", "--diff-filter=U").splitlines()
+        files = self.out(clone, "diff", "--ignore-submodules=all", "--name-only", "--diff-filter=U").splitlines()
         return files, self.commit_all(clone, message) or self.head(clone)
 
     def add_base(self, clone: str, branch: str, base: str, message: str) -> str:
@@ -289,7 +427,7 @@ class Git:
     def start_conflict(self, clone: str, base: str, message: str) -> tuple[list[str], str]:
         """Put both versions in the files, for the thread to choose from. Returns the files and the commit."""
         self.run(clone, "-c", "merge.conflictStyle=merge", "merge", "-q", "--no-commit", "--no-ff", base, ok_codes=(0, 1))
-        files = self.out(clone, "diff", "--name-only", "--diff-filter=U").splitlines()
+        files = self.out(clone, "diff", "--ignore-submodules=all", "--name-only", "--diff-filter=U").splitlines()
         return files, self.commit_all(clone, message) or self.head(clone)
 
     def update_from_github(self, repo: str, branch: str, url: str, config: dict[str, str]) -> str:
@@ -383,7 +521,7 @@ class Git:
             raise GitError("The thread changed after you looked at it. Check the changes again.")
         temporary_ref = f"refs/odysseus/{uuid.uuid4().hex}"
         self.run(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--",
-                 clone, f"refs/heads/{branch}:{temporary_ref}")
+                 self.git_folder(clone) or clone, f"refs/heads/{branch}:{temporary_ref}")
         try:
             if self.out(repo, "rev-parse", temporary_ref) != expected_head:
                 raise GitError("The thread changed after you looked at it. Check the changes again.")

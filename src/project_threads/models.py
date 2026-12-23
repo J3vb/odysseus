@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
-from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal
+from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal, is_local_endpoint
 
 
 class ModelUnavailable(RuntimeError):
@@ -41,11 +41,14 @@ def _endpoints(db, owner: str):
 
 
 def list_models(owner: str) -> list[dict]:
+    """The models to choose from. With thinks, llm_core can switch the thinking of the model on and off."""
     from core.database import SessionLocal
     from routes.model_routes import _visible_models
+    from src.llm_core import _supports_thinking
 
     with SessionLocal() as db:
-        return [{"endpoint_id": row.id, "endpoint": row.name, "model": model}
+        return [{"endpoint_id": row.id, "endpoint": row.name, "model": model,
+                 "thinks": _supports_thinking(model) and is_local_endpoint(row.base_url)}
                 for row in _endpoints(db, owner)
                 for model in _visible_models(row.cached_models, row.hidden_models, row.pinned_models)]
 

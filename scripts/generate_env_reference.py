@@ -368,6 +368,12 @@ VARIABLE_NOTES: dict[str, tuple[str, str, str]] = {
         "The same off switch for the in-process email pollers, when "
         "`odysseus-mail poll-scheduled` is the sole external driver.",
     ),
+    "ODYSSEUS_HTTPS_PORT": (
+        "Deployment and first run", USER,
+        "Port on which other computers at home reach Odysseus with https. When set, the "
+        "app also listens on container port 7012 with its own certificate, so that "
+        "browsers allow the microphone. Off when empty.",
+    ),
     "ODYSSEUS_STARTUP_WARMUPS": (
         "Deployment and first run", USER,
         "Opt-in startup pings of the configured model endpoints. Off by default "

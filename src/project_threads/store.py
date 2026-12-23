@@ -12,10 +12,19 @@ from contextlib import contextmanager
 from typing import Any, Iterable, Optional
 
 LOG_KEEP_DAYS = 30
+RESOLVE_AFTER_S = 7 * 86400
 LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
+ASKING = "asking"
+WAITING = "waiting"
+# A thread that waits for an answer is not finished, so its work is not sent or merged yet. WAITING is for a command.
+OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING, WAITING)
+
+# The start of the lists of commands that a project always and never allows.
+ALWAYS = ("npm test", "node --check", "node --test", "pytest", "python -m pytest", "git status", "git diff")
+NEVER = ("git push", "sudo")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -83,11 +92,76 @@ CREATE TABLE IF NOT EXISTS shown_files (
     created_at REAL NOT NULL,
     UNIQUE (chat_id, name)
 );
+CREATE TABLE IF NOT EXISTS web_addresses (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    address TEXT NOT NULL,
+    url TEXT NOT NULL,
+    PRIMARY KEY (project_id, address)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_project ON notes(project_id, id);
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE (project_id, name)
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task TEXT NOT NULL,
+    repeat TEXT NOT NULL,
+    at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    target TEXT NOT NULL,
+    is_on INTEGER NOT NULL DEFAULT 1,
+    next_at REAL NOT NULL,
+    last_at REAL NOT NULL DEFAULT 0,
+    last_chat_id TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_project ON schedules(project_id, id);
 CREATE TABLE IF NOT EXISTS github_logins (
     owner TEXT PRIMARY KEY,
     login TEXT NOT NULL,
     secret TEXT NOT NULL,
     created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    repo_path TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    github_repo TEXT NOT NULL DEFAULT '',
+    github_public INTEGER NOT NULL DEFAULT 0,
+    github_note TEXT NOT NULL DEFAULT '',
+    github_problem TEXT NOT NULL DEFAULT '',
+    auto_merge INTEGER NOT NULL DEFAULT 0,
+    known_checks TEXT NOT NULL DEFAULT '[]',
+    ignored_checks TEXT NOT NULL DEFAULT '[]',
+    removed_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS home_addresses (
+    address TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_keys (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    PRIMARY KEY (project_id, name)
 );
 """
 
@@ -100,6 +174,28 @@ _ADDED_COLUMNS = (
     ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "commands_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_ask", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
+    ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
+    ("projects", "commands_home", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
+    ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "skills", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "archived_at", "REAL NOT NULL DEFAULT 0"),
+    ("projects", "connections", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "connections_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "goal", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "main_thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("projects", "thread_thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("projects", "messages_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "messages_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
+    ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -112,6 +208,10 @@ _ADDED_COLUMNS = (
     ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+# What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
+CODE_FIELDS = ("repo_path", "base_branch", "github_repo", "github_public", "github_note", "github_problem", "auto_merge",
+               "known_checks", "ignored_checks")
 
 # States of a pull request in which Odysseus keeps looking at GitHub.
 WATCHED = ("testing", "green", "landing", "held", "failed", "conflict")
@@ -140,6 +240,18 @@ _CHAT_FIELDS = frozenset({
     "base_commit", "head_commit", "merged_commit", "summary", "change_count",
     *(column for table, column, _ in _ADDED_COLUMNS if table == "chats"),
 })
+
+_SCHEDULE_FIELDS = frozenset({
+    "task", "repeat", "at", "day", "zone", "target", "is_on", "next_at", "last_at", "last_chat_id", "note"})
+
+
+def is_resolved(chat: dict) -> bool:
+    """The user is done with this thread. A quiet one without open work gets there by itself after a week."""
+    if chat["resolved_at"]:
+        return True
+    return (chat["kind"] == "thread" and chat["status"] not in OPEN_STATUSES and chat["head_commit"] == chat["base_commit"]
+            and time.time() - chat["updated_at"] > RESOLVE_AFTER_S)
+
 
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
@@ -240,15 +352,18 @@ class Store:
         return self.get_project(project_id, owner)
 
     def list_projects(self, owner: str) -> list[dict]:
-        """Projects of one user, last used first, with the number of busy and finished chats."""
+        """Projects of one user, in the order that they chose, with the number of busy and finished chats.
+
+        A project that was never moved has position 0: those come first, the last used one on top.
+        """
         with self._db() as db:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
-                "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
+                "COALESCE(SUM((c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')) AND c.resolved_at = 0), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
-                "ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
+                "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
         return [dict(row) for row in rows]
 
@@ -262,16 +377,113 @@ class Store:
     def update_project(self, project_id: str, **fields: Any) -> None:
         self._update("projects", _PROJECT_FIELDS, project_id, fields)
 
+    # The code folders of a project
+
+    def in_folder(self, project: dict, folder: str) -> Optional[dict]:
+        """The project as a thread in this folder sees it: with the code, branch and GitHub repository of that folder."""
+        if not folder:
+            first = self.get_project(project["id"]) if project.get("folder") else project
+            return first and {**first, "folder": "", "removed_at": 0}
+        with self._db() as db:
+            row = db.execute("SELECT * FROM folders WHERE id = ? AND project_id = ?", (folder, project["id"])).fetchone()
+        return {**project, **{key: row[key] for key in CODE_FIELDS}, "folder": folder, "removed_at": row["removed_at"]} if row else None
+
+    def code_of(self, chat: dict) -> Optional[dict]:
+        project = self.get_project(chat["project_id"])
+        return self.in_folder(project, chat["folder"]) if project else None
+
+    def fresh(self, project: dict) -> Optional[dict]:
+        """The same project and folder, as they are now."""
+        current = self.get_project(project["id"])
+        return self.in_folder(current, project.get("folder", "")) if current else None
+
+    def code_folders(self, project: dict, also_removed: bool = False) -> list[dict]:
+        """The project once for every code folder, the first choice in front."""
+        with self._db() as db:
+            rows = db.execute("SELECT id, removed_at FROM folders WHERE project_id = ? ORDER BY created_at", (project["id"],)).fetchall()
+        return [self.in_folder(project, folder) for folder in ("", *(row["id"] for row in rows if also_removed or not row["removed_at"]))]
+
+    def add_folder(self, project: dict, repo_path: str, base_branch: str) -> dict:
+        """A folder that was there before comes back with what belonged to it."""
+        old = next((item for item in self.code_folders(project, also_removed=True)
+                    if item["folder"] and item["repo_path"] == repo_path and item["base_branch"] == base_branch), None)
+        folder = old["folder"] if old else uuid.uuid4().hex
+        with self._db() as db:
+            if old:
+                db.execute("UPDATE folders SET removed_at = 0 WHERE id = ?", (folder,))
+            else:
+                db.execute("INSERT INTO folders (id, project_id, repo_path, base_branch, created_at) VALUES (?,?,?,?,?)",
+                           (folder, project["id"], repo_path, base_branch, time.time()))
+        return self.in_folder(project, folder)
+
+    def take_folder_out(self, folder: str) -> None:
+        """No new threads in this folder. The threads that are there can still finish."""
+        with self._db() as db:
+            db.execute("UPDATE folders SET removed_at = ? WHERE id = ?", (time.time(), folder))
+
+    def update_code(self, project: dict, **fields: Any) -> None:
+        """Change what belongs to the code folder of this project."""
+        if not project.get("folder"):
+            self.update_project(project["id"], **fields)
+            return
+        unknown = set(fields) - set(CODE_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown fields: {sorted(unknown)}")
+        with self._db() as db:
+            db.execute(f"UPDATE folders SET {', '.join(f'{key} = ?' for key in fields)} WHERE id = ?",
+                       [*fields.values(), project["folder"]])
+
+    def move_project(self, project_id: str, repo_path: str, base_branch: str) -> None:
+        """Give a project that has no code yet the folder and branch of a repository."""
+        self._update("projects", frozenset({"repo_path", "base_branch"}), project_id,
+                     {"repo_path": repo_path, "base_branch": base_branch})
+
+    def order_projects(self, owner: str, ids: list[str]) -> None:
+        known = [project["id"] for project in self.list_projects(owner)]
+        first = [project_id for project_id in dict.fromkeys(ids) if project_id in known]
+        with self._db() as db:
+            db.executemany("UPDATE projects SET position = ? WHERE id = ?", [
+                (place, project_id) for place, project_id in
+                enumerate(first + [item for item in known if item not in first], 1)])
+
+    def delete_project(self, project_id: str) -> None:
+        """Forget a project with everything that belongs to it, also its log."""
+        shown = [item["id"] for item in self.list_shown_files(project_id)]
+        documents = [item["id"] for item in self.list_documents(project_id)]
+        with self._db() as db:
+            db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM project_keys WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM documents WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM schedules WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)", (project_id,))
+            db.execute("DELETE FROM chats WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM folders WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        with self._log_db() as db:
+            db.execute("DELETE FROM events WHERE project_id = ?", (project_id,))
+        self._remove_files([self.shown_path(file_id) for file_id in shown]
+                           + [self.document_path(item, text) for item in documents for text in (False, True)])
+
+    @staticmethod
+    def _remove_files(paths: Iterable[str]) -> None:
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     # Chats
 
-    def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "") -> dict:
+    def create_thread(self, project_id: str, title: str, endpoint_id: str = "", model: str = "", folder: str = "") -> dict:
         chat_id = uuid.uuid4().hex
         now = time.time()
         with self._db() as db:
             db.execute(
-                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (chat_id, project_id, "thread", title, endpoint_id, model, now, now))
+                "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, folder, connections, thinking, created_at, updated_at) "
+                "SELECT ?, id, 'thread', ?, ?, ?, ?, connections, thread_thinking, ?, ? FROM projects WHERE id = ?",
+                (chat_id, title, endpoint_id, model, folder, now, now, project_id))
         return self.get_chat(chat_id)
 
     def list_chats(self, project_id: str) -> list[dict]:
@@ -286,22 +498,61 @@ class Store:
             row = db.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
         return dict(row) if row else None
 
+    def list_threads_with_turn(self) -> list[dict]:
+        """All threads with the name of their project and the number of the last task they got."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT c.*, p.name AS project_name, COALESCE((SELECT m.id FROM messages m WHERE m.chat_id = c.id "
+                "AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS turn "
+                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread' AND p.archived_at = 0").fetchall()
+        return [dict(row) for row in rows]
+
+    def waiting_chats(self) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
+                              "WHERE c.status = ? AND p.archived_at = 0", (WAITING,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def chats_with_inbox(self) -> list[str]:
+        with self._db() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM chats WHERE inbox != '[]' AND kind = 'main'")]
+
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")
 
     def update_chat(self, chat_id: str, **fields: Any) -> None:
         self._update("chats", _CHAT_FIELDS, chat_id, fields)
 
-    def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict) -> None:
+    def mark_chat(self, chat_id: str, **fields: Any) -> None:
+        """Like update_chat, but this is no news: the chat keeps its place and its time."""
+        self._update("chats", _CHAT_FIELDS, chat_id, fields, news=False)
+
+    def delete_thread(self, chat_id: str) -> None:
+        """Forget a thread with its messages, pictures and log. What it used stays counted, under the main chat."""
+        chat = self.get_chat(chat_id)
+        main = self.main_chat(chat["project_id"])["id"]
+        with self._db() as db:
+            shown = [row["id"] for row in db.execute("SELECT id FROM shown_files WHERE chat_id = ?", (chat_id,))]
+            db.execute("UPDATE usage SET chat_id = ? WHERE chat_id = ?", (main, chat_id))
+            db.execute("UPDATE schedules SET last_chat_id = '' WHERE last_chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM shown_files WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+        with self._log_db() as db:
+            db.execute("DELETE FROM events WHERE chat_id = ?", (chat_id,))
+        self._remove_files(self.shown_path(file_id) for file_id in shown)
+
+    def _update(self, table: str, allowed: frozenset[str], row_id: str, fields: dict, news: bool = True) -> None:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown fields: {sorted(unknown)}")
         if not fields:
             return
+        if news:
+            fields = {**fields, "updated_at": time.time()}
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self._db() as db:
-            db.execute(f"UPDATE {table} SET {assignments}, updated_at = ? WHERE id = ?",
-                       [*fields.values(), time.time(), row_id])
+            db.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", [*fields.values(), row_id])
 
     def stop_interrupted_chats(self) -> list[dict]:
         """Mark work that was busy when the server went down."""
@@ -320,6 +571,8 @@ class Store:
                        (owner, login, secret, time.time()))
             db.execute("UPDATE projects SET github_note = '', github_problem = '' "
                        "WHERE owner = ? AND github_problem = 'login'", (owner,))
+            db.execute("UPDATE folders SET github_note = '', github_problem = '' WHERE github_problem = 'login' "
+                       "AND project_id IN (SELECT id FROM projects WHERE owner = ?)", (owner,))
 
     def github_login(self, owner: str) -> Optional[dict]:
         with self._db() as db:
@@ -334,17 +587,47 @@ class Store:
         with self._db() as db:
             return [row["secret"] for row in db.execute("SELECT secret FROM github_logins")]
 
-    def forget_pulls(self, project_id: str) -> None:
+    # The network at home
+
+    def home_addresses(self) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute("SELECT address, name FROM home_addresses ORDER BY rowid")]
+
+    def set_home_addresses(self, items: list[dict]) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM home_addresses")
+            db.executemany("INSERT INTO home_addresses (address, name) VALUES (:address, :name)", items)
+
+    def project_keys(self, project_id: str) -> dict[str, str]:
+        """The names with their encrypted values."""
+        with self._db() as db:
+            return {row["name"]: row["secret"] for row in db.execute(
+                "SELECT name, secret FROM project_keys WHERE project_id = ? ORDER BY name", (project_id,))}
+
+    def save_project_key(self, project_id: str, name: str, secret: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO project_keys (project_id, name, secret) VALUES (?,?,?)", (project_id, name, secret))
+
+    def forget_project_key(self, project_id: str, name: str) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM project_keys WHERE project_id = ? AND name = ?", (project_id, name))
+
+    def all_project_keys(self) -> list[str]:
+        with self._db() as db:
+            return [row["secret"] for row in db.execute("SELECT secret FROM project_keys")]
+
+    def forget_pulls(self, project_id: str, folder: str = "") -> None:
         """The numbers mean nothing in another repository."""
         with self._db() as db:
             db.execute("UPDATE chats SET pr_number = 0, pr_state = '', pr_note = '', pr_problem = '', pr_head = '', pr_checks = '[]', "
-                       "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ?", (project_id,))
+                       "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ? AND folder = ?", (project_id, folder))
 
     def watched_pulls(self) -> list[dict]:
         """Threads with a pull request to look at, oldest first."""
         with self._db() as db:
             rows = db.execute(
-                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.github_repo != '' "
+                "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id LEFT JOIN folders f ON f.id = c.folder "
+                "WHERE CASE c.folder WHEN '' THEN p.github_repo ELSE f.github_repo END != '' AND p.archived_at = 0 "
                 f"AND c.pr_number > 0 AND c.pr_state IN ({', '.join('?' * len(WATCHED))}) ORDER BY c.pr_number",
                 WATCHED).fetchall()
         return [dict(row) for row in rows]
@@ -360,11 +643,154 @@ class Store:
         return {"id": cursor.lastrowid, "chat_id": chat_id, "role": role, "content": content,
                 "meta": meta or {}, "created_at": now}
 
+    def get_message(self, chat_id: str, message_id: int) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM messages WHERE id = ? AND chat_id = ?", (message_id, chat_id)).fetchone()
+        return {**dict(row), "meta": json.loads(row["meta"])} if row else None
+
+    def change_message(self, message_id: int, content: str, meta: dict) -> None:
+        with self._db() as db:
+            db.execute("UPDATE messages SET content = ?, meta = ? WHERE id = ?", (content, json.dumps(meta), message_id))
+
     def list_messages(self, chat_id: str, after: int = 0) -> list[dict]:
         with self._db() as db:
             rows = db.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND id > ? ORDER BY id", (chat_id, after)).fetchall()
         return [{**dict(row), "meta": json.loads(row["meta"])} for row in rows]
+
+    # Addresses on the internet that the chats of a project may open
+
+    def add_web_addresses(self, project_id: str, addresses: dict[str, str]) -> None:
+        with self._db() as db:
+            db.executemany("INSERT OR IGNORE INTO web_addresses (project_id, address, url) VALUES (?,?,?)",
+                           [(project_id, address, url) for address, url in addresses.items()])
+
+    def web_address(self, project_id: str, address: str) -> str:
+        with self._db() as db:
+            row = db.execute("SELECT url FROM web_addresses WHERE project_id = ? AND address = ?",
+                             (project_id, address)).fetchone()
+        return row["url"] if row else ""
+
+    def search(self, owner: str, text: str, limit: int = 20) -> list[dict]:
+        """Projects, threads and messages of one user that contain the text, the newest first."""
+        found = "%" + re.sub(r"([\\%_])", r"\\\1", text) + "%"
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM ("
+                "SELECT 'project' AS kind, p.id AS project_id, p.name AS project, '' AS chat_id, p.name AS text, "
+                "p.updated_at AS at FROM projects p WHERE p.owner = :owner AND p.name LIKE :found ESCAPE '\\' UNION ALL "
+                "SELECT 'thread', p.id, p.name, c.id, c.title, c.updated_at FROM chats c JOIN projects p ON p.id = c.project_id "
+                "WHERE p.owner = :owner AND c.kind = 'thread' AND c.title LIKE :found ESCAPE '\\') ORDER BY at DESC LIMIT :names",
+                {"owner": owner, "found": found, "names": limit // 2}).fetchall()
+            rows += db.execute(
+                "SELECT CASE WHEN m.role = 'user' THEN 'user' WHEN c.kind = 'main' THEN 'main' ELSE 'assistant' END AS kind, "
+                "p.id AS project_id, p.name AS project, CASE c.kind WHEN 'main' THEN '' ELSE c.id END AS chat_id, "
+                "m.content AS text, m.created_at AS at FROM messages m JOIN chats c ON c.id = m.chat_id "
+                "JOIN projects p ON p.id = c.project_id WHERE p.owner = :owner AND m.role IN ('user', 'assistant') "
+                "AND m.meta NOT LIKE '%\"from\": \"github\"%' AND m.meta NOT LIKE '%\"from\": \"start\"%' AND m.content LIKE :found ESCAPE '\\' "
+                "ORDER BY m.id DESC LIMIT :rest",
+                {"owner": owner, "found": found, "rest": limit - len(rows)}).fetchall()
+        return [dict(row) for row in rows]
+
+    # Memory of a project
+
+    def list_notes(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT id, text, source, created_at FROM notes WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_note(self, project_id: str, text: str, source: str) -> dict:
+        now = time.time()
+        with self._db() as db:
+            cursor = db.execute("INSERT INTO notes (project_id, text, source, created_at) VALUES (?,?,?,?)",
+                                (project_id, text, source, now))
+        return {"id": cursor.lastrowid, "text": text, "source": source, "created_at": now}
+
+    def change_note(self, project_id: str, note_id: int, text: str, source: str) -> None:
+        with self._db() as db:
+            db.execute("UPDATE notes SET text = ?, source = ?, created_at = ? WHERE id = ? AND project_id = ?",
+                       (text, source, time.time(), note_id, project_id))
+
+    def delete_note(self, project_id: str, note_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM notes WHERE id = ? AND project_id = ?", (note_id, project_id))
+
+    # Files that the user adds to a project
+
+    def document_path(self, document_id: str, text: bool = False) -> str:
+        """The file itself sits with the shown pictures, so a model can look at a picture in the same way."""
+        return self.shown_path(document_id) + (".txt" if text else "")
+
+    def add_document(self, project_id: str, name: str, kind: str, content: bytes, text: str = "") -> dict:
+        """Keep a file. One with the same name takes the place of the old one."""
+        document_id, now = uuid.uuid4().hex, time.time()
+        os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
+        with open(self.document_path(document_id), "wb") as handle:
+            handle.write(content)
+        if text:
+            with open(self.document_path(document_id, text=True), "w", encoding="utf-8", errors="replace", newline="") as handle:
+                handle.write(text)
+        with self._db() as db:
+            old = db.execute("SELECT id FROM documents WHERE project_id = ? AND name = ?", (project_id, name)).fetchone()
+            db.execute("DELETE FROM documents WHERE project_id = ? AND name = ?", (project_id, name))
+            db.execute("INSERT INTO documents (id, project_id, name, kind, size, created_at) VALUES (?,?,?,?,?,?)",
+                       (document_id, project_id, name, kind, len(content), now))
+        if old:
+            self._remove_files(self.document_path(old["id"], text) for text in (False, True))
+        return self.get_document(document_id)
+
+    def list_documents(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM documents WHERE project_id = ? ORDER BY name COLLATE NOCASE", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_document(self, document_id: str) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_documents(self, project_id: str, name: str) -> int:
+        """Delete one file, or a folder with everything in it."""
+        gone = [item["id"] for item in self.list_documents(project_id) if item["name"] == name or item["name"].startswith(f"{name}/")]
+        with self._db() as db:
+            db.executemany("DELETE FROM documents WHERE id = ?", [(document_id,) for document_id in gone])
+        self._remove_files(self.document_path(document_id, text) for document_id in gone for text in (False, True))
+        return len(gone)
+
+    # Scheduled tasks
+
+    def list_schedules(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM schedules WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def due_schedules(self, now: float) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT s.* FROM schedules s JOIN projects p ON p.id = s.project_id "
+                              "WHERE s.is_on = 1 AND s.next_at <= ? AND p.archived_at = 0 ORDER BY s.next_at", (now,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_schedule(self, schedule_id: int) -> Optional[dict]:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+        return dict(row) if row else None
+
+    def save_schedule(self, project_id: str, schedule_id: int, fields: dict) -> dict:
+        if schedule_id:
+            self.update_schedule(schedule_id, **fields)
+            return self.get_schedule(schedule_id)
+        columns = ["project_id", "created_at", *fields]
+        with self._db() as db:
+            cursor = db.execute(f"INSERT INTO schedules ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                                [project_id, time.time(), *fields.values()])
+        return self.get_schedule(cursor.lastrowid)
+
+    def update_schedule(self, schedule_id: int, **fields: Any) -> None:
+        self._update("schedules", _SCHEDULE_FIELDS, schedule_id, fields, news=False)
+
+    def delete_schedule(self, schedule_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
 
     # Usage, kept when the log is cleaned up
 
@@ -393,13 +819,14 @@ class Store:
         with self._lock:
             with self._db() as db:
                 old = db.execute(
-                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'",
+                    (chat_id, name)).fetchone()
             file_id = uuid.uuid4().hex
             os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
             with open(self.shown_path(file_id), "wb") as handle:
                 handle.write(content)
             with self._db() as db:
-                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name))
+                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'", (chat_id, name))
                 db.execute(
                     "INSERT INTO shown_files (id, project_id, chat_id, name, kind, size, created_at) "
                     "VALUES (?,?,?,?,?,?,?)",
@@ -409,6 +836,24 @@ class Store:
                     os.remove(self.shown_path(old["id"]))
                 except OSError:
                     pass
+
+    def add_sent_picture(self, project_id: str, chat_id: str, name: str, content: bytes) -> dict:
+        return self.add_picture(project_id, chat_id, name, content, "sent")
+
+    def add_picture(self, project_id: str, chat_id: str, name: str, content: bytes, kind: str) -> dict:
+        """Keep a picture next to the older ones. Pasted screenshots often have the same name, so it can get a number."""
+        stem, extension = os.path.splitext(name)
+        with self._lock:
+            with self._db() as db:
+                taken = {row["name"] for row in db.execute("SELECT name FROM shown_files WHERE chat_id = ?", (chat_id,))}
+            count = 1
+            while name in taken:
+                count += 1
+                name = f"{stem} {count}{extension}"
+            self.show_file(project_id, chat_id, name, kind, content)
+            with self._db() as db:
+                row = db.execute("SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+        return {"id": row["id"], "name": name}
 
     def list_shown_files(self, project_id: str) -> list[dict]:
         with self._db() as db:
