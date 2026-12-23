@@ -129,6 +129,8 @@ def _environment(home: str) -> dict[str, str]:
 
 def _children() -> list[int]:
     me, found = os.getpid(), []
+    if not os.path.isdir("/proc"):
+        return found
     for name in os.listdir("/proc"):
         if name.isdigit():
             try:
