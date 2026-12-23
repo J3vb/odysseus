@@ -7,6 +7,8 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 4L16 22L6 22Z' fill='%23e06c75'/%3E%3Cpath d='M16 8L16 22L24 22Z' fill='%23e06c75' opacity='0.6'/%3E%3Cpath d='M4 24Q10 20 16 24Q22 28 28 24' stroke='%23e06c75' stroke-width='2.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
   <meta name="theme-color" content="#282c34">
   <script nonce="{{CSP_NONCE}}">
+  // "/#..." opens a chat or a note. Those live in the chat app, and the server never sees this part of a link.
+  if (window.location.hash.length > 1) window.location.replace('/chat' + window.location.hash);
   // Theme bootstrap — same localStorage key as index.html so the dashboard
   // matches the saved Odysseus theme (colors + font) from the first paint.
   (function(){
@@ -125,6 +127,9 @@
     .alert-body { color: var(--fg); opacity: 0.8; font-size: 11px; margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
 
     /* Unraid */
+    #unraid-body { max-height: 460px; overflow-y: auto; }
+    #unraid-body table + table, #unraid-body table + .alert-src { margin-top: 10px; }
+    .inline-link { color: var(--red); }
     .stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
     .stat {
       border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
@@ -210,7 +215,7 @@
             <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             Chat
           </a>
-          <a class="shortcut" href="/chat?project=" id="sc-projects" onclick="return goProjects(event)">
+          <a class="shortcut" href="/chat?open=projects">
             <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
             Projecten &amp; threads
           </a>
@@ -226,7 +231,7 @@
             <svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
             Taken
           </a>
-          <a class="shortcut" href="/chat" id="sc-settings" onclick="return goSettings(event)">
+          <a class="shortcut" href="/chat?open=settings">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             Instellingen
           </a>
@@ -246,18 +251,6 @@
       $('dash-clock').textContent = now.toLocaleDateString('nl-NL', {weekday:'long', day:'numeric', month:'long'}) + ' · ' + now.toLocaleTimeString('nl-NL', {hour:'2-digit', minute:'2-digit'});
     }
     tick(); setInterval(tick, 30000);
-
-    // ── Snelkoppelingen: open de chat-SPA en laat die het paneel openen ──
-    function goProjects(event){
-      try { sessionStorage.setItem('odysseus-dash-open', 'projects'); } catch(e){}
-      return true; // href="/chat" gaat door
-    }
-    function goSettings(event){
-      try { sessionStorage.setItem('odysseus-dash-open', 'settings'); } catch(e){}
-      return true;
-    }
-    window.goProjects = goProjects;
-    window.goSettings = goSettings;
 
     function esc(s){
       return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -334,49 +327,51 @@
       while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
       return n.toFixed(n >= 100 || i === 0 ? 0 : 1) + ' ' + units[i];
     }
+    var PARTS = {system: 'versie', load: 'CPU en geheugen', array: 'schijven', parity: 'pariteit', docker: 'Docker', vms: 'VM\'s'};
+    function stat(value, label){
+      return '<div class="stat"><div class="val">' + esc(value) + '</div><div class="lbl">' + esc(label) + '</div></div>';
+    }
+    function stateTable(title, items){
+      var running = items.filter(function(i){ return i.state === 'RUNNING'; }).length;
+      return '<table class="mini"><tr><th>' + title + ' (' + running + '/' + items.length + ' actief)</th><th>status</th></tr>' +
+        items.map(function(i){
+          return '<tr><td>' + esc(i.name) + '</td><td><span class="dot ' + (i.state === 'RUNNING' ? 'ok' : 'unknown') + '"></span>' +
+            esc(i.status || i.state.toLowerCase()) + '</td></tr>';
+        }).join('') + '</table>';
+    }
     function renderUnraid(data){
       var body = $('unraid-body');
       if (!data || !data.connected) {
-        body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>niet verbonden — ' +
-          esc((data && data.reason) || 'geen Unraid-koppeling geconfigureerd') + '</div>';
+        body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>' + esc((data && data.reason) || 'niet bereikbaar') +
+          (data && data.setup ? ' Zet bij <a class="inline-link" href="/chat?open=integrations">Settings, Integrations, Parameters</a> het adres van je server in UNRAID_URL en een API-sleutel in UNRAID_API_KEY.' : '') +
+          '</div>';
         return;
       }
-      var html = '';
-      var sys = data.system || {};
-      if (sys.cpu_temp != null || sys.cpu_load != null || sys.version != null) {
-        html += '<div class="stat-row">';
-        if (sys.version != null) html += '<div class="stat"><div class="val">' + esc(sys.version) + '</div><div class="lbl">Unraid</div></div>';
-        if (sys.cpu_temp != null) html += '<div class="stat"><div class="val">' + esc(sys.cpu_temp) + '°C</div><div class="lbl">CPU-temp</div></div>';
-        if (sys.cpu_load != null) html += '<div class="stat"><div class="val">' + esc(sys.cpu_load) + '%</div><div class="lbl">CPU</div></div>';
-        if (sys.parity_check_status != null) html += '<div class="stat"><div class="val">' + esc(sys.parity_check_status) + '</div><div class="lbl">Pariteit</div></div>';
-        html += '</div>';
-      }
-      if (data.disks && data.disks.length) {
-        html += '<table class="mini"><tr><th>schijf</th><th>temp</th><th>gebruik</th><th>vrij</th><th></th></tr>' +
-          data.disks.map(function(d){
-            var used = d.fs_size ? Math.round(100 * (d.use_size || 0) / d.fs_size) : null;
-            return '<tr><td>' + esc(d.name) + (d.parity ? ' <span class="alert-src">(pariteit)</span>' : '') + '</td>' +
-              '<td>' + (d.temp != null ? esc(d.temp) + (d.temp_unit || '°C') : '—') + '</td>' +
-              '<td>' + (used != null ? used + '%' : fmtBytes(d.use_size)) + '</td>' +
-              '<td>' + fmtBytes(d.free_size) + '</td>' +
-              '<td><span class="dot ' + (/standby|sleep/i.test(String(d.status)) ? 'unknown' : 'ok') + '"></span></td></tr>';
+      var stats = '', html = '';
+      var array = data.array, load = data.load || {}, parity = data.parity;
+      if (array) stats += stat(array.state === 'STARTED' ? 'aan' : array.state.toLowerCase().replace(/_/g, ' '), 'array');
+      if (array && array.total) stats += stat(Math.round(100 * array.used / array.total) + '%', 'opslag vol');
+      if (load.cpu != null) stats += stat(Math.round(load.cpu) + '%', 'CPU');
+      if (load.memory != null) stats += stat(Math.round(load.memory) + '%', 'geheugen');
+      if (parity && parity.status === 'RUNNING') stats += stat((parity.progress || 0) + '%', 'pariteitscontrole');
+      if (parity && parity.errors) stats += stat(parity.errors, 'pariteitsfouten');
+      if (data.system && data.system.version) stats += stat(data.system.version, 'Unraid');
+      if (stats) html += '<div class="stat-row">' + stats + '</div>';
+      if (array && array.disks.length) {
+        html += '<table class="mini"><tr><th>schijf</th><th>temp</th><th>gebruik</th><th>vrij</th></tr>' +
+          array.disks.map(function(d){
+            return '<tr><td><span class="dot ' + (d.status === 'DISK_OK' ? 'ok' : 'off') + '"></span>' + esc(d.name) +
+              (d.status !== 'DISK_OK' ? ' <span class="alert-src">' + esc(d.status) + '</span>' : '') + '</td>' +
+              '<td>' + (d.temp ? Math.round(d.temp) + '°C' : '—') + '</td>' +
+              '<td>' + (d.size ? Math.round(100 * (d.used || 0) / d.size) + '%' : '—') + '</td>' +
+              '<td>' + fmtBytes(d.free) + '</td></tr>';
           }).join('') + '</table>';
       }
-      if (data.services && data.services.length) {
-        var running = data.services.filter(function(c){ return /running/i.test(String(c.state)); }).length;
-        html += '<div class="stat-row" style="margin-top:10px"><div class="stat"><div class="val">' + running + '/' + data.services.length + '</div><div class="lbl">services</div></div></div>';
-        html += '<table class="mini"><tr><th>service</th><th>status</th></tr>' +
-          data.services.slice(0, 12).map(function(c){
-            var on = /running/i.test(String(c.state));
-            return '<tr><td>' + esc(c.name) + '</td><td><span class="dot ' + (on ? 'ok' : 'off') + '"></span>' + esc(c.state || c.status || '') + '</td></tr>';
-          }).join('') + '</table>';
-      }
-      if (data.shares && data.shares.length) {
-        html += '<div class="alert-src" style="margin-top:8px">Shares (back-up): ' + data.shares.map(esc).join(', ') + '</div>';
-      }
-      if (!html) {
-        html = '<div class="placeholder"><span class="dot unknown"></span>verbonden, maar geen data ontvangen</div>';
-      }
+      if (data.docker && data.docker.length) html += stateTable('containers', data.docker);
+      if (data.vms && data.vms.length) html += stateTable('VM\'s', data.vms);
+      Object.keys(data.missing || {}).forEach(function(part){
+        html += '<div class="alert-src">Geen gegevens over ' + PARTS[part] + '. ' + esc(data.missing[part]) + '</div>';
+      });
       body.innerHTML = html;
     }
     function loadUnraid(){
@@ -398,7 +393,7 @@
       body.innerHTML = '<ul class="dev-list">' + devices.map(function(d){
         var state, cls;
         if (d.online === true) { state = 'online'; cls = 'on'; }
-        else if (d.online === false) { state = 'offline'; cls = 'offline'; }
+        else if (d.online === false) { state = 'geen antwoord'; cls = 'offline'; }
         else { state = d.note || 'onbekend'; cls = 'unknown'; }
         return '<li><span class="dot ' + (d.online === true ? 'ok' : d.online === false ? 'off' : 'unknown') + '"></span>' +
           '<span class="dev-name">' + esc(d.name || d.address) + '</span>' +

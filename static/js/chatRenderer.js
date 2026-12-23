@@ -1809,7 +1809,8 @@ function _activateEntityAnchor(e, forcedAnchor = null) {
   let href = rawHref;
   try {
     const parsed = new URL(rawHref, window.location.origin);
-    if (parsed.origin === window.location.origin && parsed.pathname === window.location.pathname) {
+    // "/#..." links are written for the chat app, which also runs on /chat.
+    if (parsed.origin === window.location.origin && ['/', window.location.pathname].includes(parsed.pathname)) {
       href = parsed.hash || rawHref;
     }
   } catch (_) {}

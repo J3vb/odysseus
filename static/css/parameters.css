@@ -1,0 +1,10 @@
+#parameters-list { display: grid; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
+#parameters-list:empty { display: none; }
+#parameters-list li { display: flex; align-items: center; gap: 12px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.parameters-name { padding: 0; border: 0; background: none; color: inherit; font: 600 12px 'Fira Code', monospace; cursor: pointer; overflow-wrap: anywhere; text-align: left; }
+.parameters-name:hover { text-decoration: underline; }
+.parameters-value { flex: 1; min-width: 0; font-size: 12px; opacity: 0.7; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#parameters-form { display: flex; flex-wrap: wrap; gap: 8px; }
+#parameters-form input { flex: 1 1 150px; width: auto; min-width: 0; }
+#parameters-problem { margin: 8px 0 0; color: var(--red); font-size: 12px; }
+#parameters-problem:empty { display: none; }

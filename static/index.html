@@ -2477,6 +2477,17 @@
               <button type="button" class="admin-btn-add" id="unified-intg-add-btn" style="text-align:center;display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>Add Integration</button>
             </div>
           </div>
+          <div class="admin-card" id="parameters-card" style="margin-top:12px" hidden>
+            <h2>Parameters</h2>
+            <div class="admin-toggle-sub" style="margin-bottom:8px">Addresses and keys that parts of Odysseus need. The dashboard uses UNRAID_URL and UNRAID_API_KEY. Values are stored encrypted, and a key or password is not shown again.</div>
+            <ul id="parameters-list"></ul>
+            <form id="parameters-form">
+              <input name="name" class="settings-input" aria-label="Name" placeholder="UNRAID_URL" maxlength="64" autocapitalize="characters" autocomplete="off" spellcheck="false" required>
+              <input name="value" class="settings-input" aria-label="Value" placeholder="Value" maxlength="4000" autocomplete="off" spellcheck="false" required>
+              <button type="submit" class="admin-btn-add">Save</button>
+            </form>
+            <p id="parameters-problem" role="alert"></p>
+          </div>
           <div class="admin-card" id="projects-github-card" style="margin-top:12px" hidden>
             <h2>GitHub</h2>
             <div class="admin-toggle-sub" style="margin-bottom:8px">Projects use this to open pull requests and to clone private repositories.</div>
@@ -2734,6 +2745,7 @@
 <script type="module" src="/static/js/laptopMeter.js"></script>
 <script type="module" src="/static/js/odysseusUpdate.js"></script>
 <script type="module" src="/static/js/usageStorage.js"></script>
+<script type="module" src="/static/js/parameters.js"></script>
 <script type="module" src="/static/js/laptopProjects.js"></script>
 <script nonce="{{CSP_NONCE}}">if('serviceWorker' in navigator){navigator.serviceWorker.register('/static/sw.js?v=20260916autoscroll1').catch(()=>{});}</script>
 </body>

@@ -1,6 +1,8 @@
 # Local fix: Qwen4 tool use, context size and web search query (branch local/qwen4-web-search).
 # Undo: delete this file and run "docker compose up -d".
 # The image is pinned because these files must match its version.
+# Every file of ours that differs from the image needs its own line under "volumes" of odysseus, new files too.
+# Without it the container runs the image's old file, or none. tests/test_compose_mounts.py checks this.
 x-image: &image ghcr.io/odysseus-dev/odysseus@sha256:5117c5e07e5976095ce213e601277ff372e0387a67de34c5fd59a3de723e6113
 
 # Commands of threads in Projects run in these containers. They hold the copies of the threads and nothing else of
@@ -99,6 +101,16 @@ services:
       - ./static/css/project-voice.css:/app/static/css/project-voice.css:ro
       - ./src/home_https.py:/app/src/home_https.py:ro
       - ./routes/home_https_routes.py:/app/routes/home_https_routes.py:ro
+      # Parameters in Settings, Integrations.
+      - ./src/parameters.py:/app/src/parameters.py:ro
+      - ./routes/parameter_routes.py:/app/routes/parameter_routes.py:ro
+      - ./static/js/parameters.js:/app/static/js/parameters.js:ro
+      - ./static/css/parameters.css:/app/static/css/parameters.css:ro
+      # Dashboard, the start page.
+      - ./core/database.py:/app/core/database.py:ro
+      - ./routes/dashboard_routes.py:/app/routes/dashboard_routes.py:ro
+      - ./static/dashboard.html:/app/static/dashboard.html:ro
+      - ./static/js/chatRenderer.js:/app/static/js/chatRenderer.js:ro
 
   thread-commands:
     <<: *thread-commands
