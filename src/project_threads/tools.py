@@ -24,6 +24,11 @@ _MAX_SHOWN_BYTES = 10_000_000
 _ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
+_MAX_STEPS = 12
+_MAX_STEP_CHARS = 120
+_STEP_STATES = {"done": "done", "completed": "done", "doing": "doing", "in_progress": "doing", "running": "doing"}
+
+
 class ToolError(ValueError):
     pass
 
@@ -74,6 +79,14 @@ SHOW_TOOLS = [
         "path": _text("Or a file in the project to show")}, ("name",)),
 ]
 
+STEP_TOOLS = [
+    _schema("update_steps", "Show the user your plan as a short list that is ticked off. Send the full list every time.", {
+        "steps": {"type": "array", "items": {
+            "type": "object", "required": ["text", "status"], "properties": {
+                "text": _text("A few plain words, in the language of the task, without names of tools"),
+                "status": {"type": "string", "enum": ["done", "doing", "todo"]}}}}}, ("steps",)),
+]
+
 MAIN_TOOLS = [
     _schema("start_thread", "Start a worker thread that changes files in its own copy of the code. "
             "The thread sees only the task text, so write everything it needs in there.", {
@@ -85,6 +98,29 @@ MAIN_TOOLS = [
     _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
         "overview": _text("One page with the goal, the decisions and the current state")}, ("overview",)),
 ]
+
+
+def clean_steps(steps: Any) -> list[dict]:
+    """The plan of a thread. A local model does not always follow the form exactly."""
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except ValueError as exc:
+            raise ToolError("steps must be a list") from exc
+    if not isinstance(steps, list):
+        raise ToolError("steps must be a list")
+    result = []
+    for step in steps:
+        step = step if isinstance(step, dict) else {"text": step}
+        text = " ".join(str(step.get("text") or "").split())[:_MAX_STEP_CHARS]
+        status = str(step.get("status") or "").strip().lower().replace(" ", "_")
+        if text:
+            result.append({"text": text, "status": _STEP_STATES.get(status, "todo")})
+    if not result:
+        raise ToolError("Give at least one step with a text")
+    if len(result) > _MAX_STEPS:
+        raise ToolError(f"Use at most {_MAX_STEPS} steps")
+    return result
 
 
 def parse_arguments(raw: Any) -> dict:
