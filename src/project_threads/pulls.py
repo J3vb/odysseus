@@ -36,6 +36,8 @@ _NOT_UP_TO_DATE = "Your code folder is not up to date with GitHub."
 MERGEABLE = ("green", "landing", "held")
 # The user can ask for a new try here.
 RETRY = ("failed", "conflict", "blocked", "closed", "")
+# A thread that the user put aside comes back for these.
+NEEDS_USER = ("green", "held", "failed", "conflict", "blocked")
 
 
 def _quiet(text: str) -> str:
@@ -111,8 +113,8 @@ class PullRequests:
             checks = await asyncio.to_thread(github.checks, head)
             if checks:
                 break
-        self._store.update_project(
-            project["id"], github_repo=about["full_name"], github_public=int(not about["private"]), github_note="",
+        self._store.update_code(
+            project, github_repo=about["full_name"], github_public=int(not about["private"]), github_note="",
             github_problem="",
             known_checks=json.dumps([{"name": check["name"], "was_red": check["state"] == "red"} for check in checks]),
             ignored_checks=json.dumps([check["name"] for check in checks if check["state"] == "red"]))
@@ -148,13 +150,13 @@ class PullRequests:
         self._note(project, redact(str(exc)), _problem(exc))
 
     def _note(self, project: dict, note: str, problem: str = "") -> None:
-        if (self._store.get_project(project["id"]) or {}).get("github_note") != note:
-            self._store.update_project(project["id"], github_note=note, github_problem=problem)
+        if (self._store.fresh(project) or {}).get("github_note") != note:
+            self._store.update_code(project, github_note=note, github_problem=problem)
             if note:
                 self._store.log(project["id"], "", "github", ok=False, error=note)
 
     async def _clear_note(self, project: dict) -> None:
-        if self._store.get_project(project["id"])["github_note"].startswith(_NOT_UP_TO_DATE):
+        if self._store.fresh(project)["github_note"].startswith(_NOT_UP_TO_DATE):
             await self._sync(project)
         self._note(project, "")
 
@@ -164,6 +166,8 @@ class PullRequests:
             fields.setdefault("pr_problem", "")
         current = self._store.get_chat(chat["id"])
         fresh = {key: value for key, value in fields.items() if current[key] != value}
+        if fresh.get("pr_state") in NEEDS_USER:
+            fresh["resolved_at"] = 0
         if fresh:
             self._store.update_chat(chat["id"], **fresh)
         if "pr_state" in fresh:
@@ -177,7 +181,7 @@ class PullRequests:
 
     async def publish(self, project: dict, chat_id: str) -> None:
         """Send the finished work of a thread. What goes wrong is told to the user and never ends the thread."""
-        project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat_id)
+        project, chat = self._store.fresh(project), self._store.get_chat(chat_id)
         if not project or not chat:
             return
         if not project["github_repo"] or not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
@@ -256,11 +260,11 @@ class PullRequests:
         chat = self._store.get_chat(chat_id)
         if not chat:
             return  # deleted in the meantime
-        project = self._store.get_project(chat["project_id"])
+        project = self._store.code_of(chat)
         try:
             async with self._runner.lock(project):
                 # The thread or the user can have changed something while this waited.
-                project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat_id)
+                project, chat = self._store.fresh(project), self._store.get_chat(chat_id)
                 if project and chat and chat["status"] not in OPEN_STATUSES and chat["pr_number"] and project["github_repo"]:
                     await self._check(project, chat)
                     await self._clear_note(project)
@@ -338,7 +342,7 @@ class PullRequests:
         names = {item["name"] for item in known}
         new = [{"name": check["name"], "was_red": False} for check in checks if check["name"] not in names]
         if new:
-            self._store.update_project(project["id"], known_checks=json.dumps(known + new))
+            self._store.update_code(project, known_checks=json.dumps(known + new))
         return json.loads(project["ignored_checks"])
 
     async def _hold(self, chat: dict) -> str:
@@ -381,7 +385,7 @@ class PullRequests:
     async def _land(self, project: dict, chat: dict, github: Github) -> None:
         git, clone, base = self._git, self._runner.clone_path(chat), project["base_branch"]
         ahead = next((other for other in self._store.list_chats(project["id"])
-                      if other["pr_turn"] and other["id"] != chat["id"] and other["pr_state"] == "testing"), None)
+                      if other["pr_turn"] and other["folder"] == chat["folder"] and other["id"] != chat["id"] and other["pr_state"] == "testing"), None)
         if ahead:
             self._set(chat, pr_state="landing", pr_note=f"Merges after pull request #{ahead['pr_number']}")
             return
@@ -479,12 +483,13 @@ class PullRequests:
             await self.publish(project, own)
         # Other projects on the same folder waited for the same thing.
         same = ("repo_path", "base_branch", "github_repo")
-        for other in self._store.list_projects(project["owner"]):
+        for other in [code for item in self._store.list_projects(project["owner"])
+                      for code in self._store.code_folders(item, also_removed=True)]:
             if any(other[key] != project[key] for key in same):
                 continue
             self._note(other, "")
             for chat in self._store.list_chats(other["id"]):
-                if chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in OPEN_STATUSES:
+                if chat["folder"] == other["folder"] and chat["pr_state"] == "blocked" and chat["pr_problem"] == "folder" and chat["status"] not in OPEN_STATUSES:
                     await self.publish(other, chat["id"])
         self.wake()
         return name
@@ -492,7 +497,7 @@ class PullRequests:
     async def _own_thread(self, project: dict, name: str, newest: str, found: dict) -> str:
         """A thread that holds the user's own work, so it is tested and merged like all other work."""
         git, base = self._git, project["base_branch"]
-        chat = self._store.create_thread(project["id"], "Own work from the code folder")
+        chat = self._store.create_thread(project["id"], "Own work from the code folder", folder=project.get("folder", ""))
         self._store.update_chat(chat["id"], branch=f"odysseus/{name}", status="done")
         chat = self._store.get_chat(chat["id"])
         clone = self._runner.clone_path(chat)

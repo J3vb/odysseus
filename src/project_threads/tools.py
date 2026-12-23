@@ -31,6 +31,7 @@ _MAX_STEP_CHARS = 120
 _MAX_QUESTION_CHARS = 300
 _MAX_LABEL_CHARS = 80
 _MAX_DETAIL_CHARS = 200
+MAX_SUGGESTIONS = 6
 _STEP_STATES = {"done": "done", "completed": "done", "doing": "doing", "in_progress": "doing", "running": "doing"}
 
 
@@ -105,6 +106,15 @@ ASK_TOOLS = [
 ]
 
 MAIN_TOOLS = [
+    _schema("suggest_threads", "Show the user a list of threads that you propose. Nothing starts: the user presses a "
+            "button for the ones that may start. Use it when you came up with the work yourself, or when the user asks what "
+            "could be done.", {
+        "threads": {"type": "array", "items": {
+            "type": "object", "required": ["title", "why", "task"], "properties": {
+                "title": _text("Short title, in the language of the user"),
+                "why": _text("One short sentence for the user: what it brings"),
+                "task": _text("Complete task for the thread, with the files, the wanted result and any limits. "
+                              "It sees only this text.")}}}}, ("threads",)),
     _schema("start_thread", "Start a worker thread that changes files in its own copy of the code. "
             "The thread sees only the task text, so write everything it needs in there.", {
         "title": _text("Short title"),
@@ -119,7 +129,7 @@ MAIN_TOOLS = [
     _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
-        "overview": _text("One page with the goal, the decisions and the current state")}, ("overview",)),
+        "overview": _text("One page with the decisions and the current state")}, ("overview",)),
 ]
 
 
@@ -168,6 +178,35 @@ def clean_question(question: Any, options: Any) -> dict:
     if not 2 <= len(result) <= 4:
         raise ToolError("Give two to four different options, each with a label")
     return {"question": " ".join(question.split())[:_MAX_QUESTION_CHARS], "options": result}
+
+
+def clean_suggestions(threads: Any) -> list[dict]:
+    """Threads that the main chat proposes. A local model does not always follow the form exactly."""
+    if isinstance(threads, str):
+        try:
+            threads = json.loads(threads)
+        except ValueError as exc:
+            raise ToolError("threads must be a list") from exc
+    if not isinstance(threads, list) or not all(isinstance(item, dict) for item in threads):
+        raise ToolError("threads must be a list of objects with a title, why and task")
+    result: list[dict] = []
+    for item in threads:
+        title, why = (" ".join(str(item.get(key) or "").split()) for key in ("title", "why"))
+        task = str(item.get("task") or "").strip()
+        if not title or not task:
+            raise ToolError("Every thread needs a title and a complete task")
+        result.append({"title": title[:80], "why": why[:_MAX_DETAIL_CHARS], "task": task, "chat_id": "",
+                       "folder": str(item.get("folder") or "")})
+    if not 1 <= len(result) <= MAX_SUGGESTIONS:
+        raise ToolError(f"Suggest one to {MAX_SUGGESTIONS} threads")
+    return result
+
+
+def suggestions_text(suggested: list[dict]) -> str:
+    """What the model reads about its own list, also later when some of them were started."""
+    lines = [f"- {item['title']}: " + (f"started by the user, id {item['chat_id']}" if item["chat_id"] else "not started")
+             for item in suggested]
+    return "\n".join(["The user sees this list and starts what may start. Do not start these threads yourself.", *lines])
 
 
 def parse_arguments(raw: Any) -> dict:
@@ -314,6 +353,16 @@ class FileTools:
     def _note(self, relative: str) -> str:
         return " Note: .gitignore excludes this file, so it will not be part of the result." \
             if self._git.is_ignored(self.root, relative) else ""
+
+    def put(self, path: str, content: bytes) -> str:
+        """Write a file that is not made by the model, such as a picture."""
+        full, relative = self._resolve(path)
+        if os.path.exists(full):
+            raise ToolError(f"{relative} already exists")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as handle:
+            handle.write(content)
+        return f"Copied to {relative}.{self._note(relative)}"
 
     def write_file(self, path: str, content: str) -> str:
         full, relative = self._resolve(path)

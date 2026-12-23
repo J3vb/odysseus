@@ -16,6 +16,7 @@ from typing import Callable, Optional
 
 from .box_server import KEY, MAX_SECONDS, SOCKET
 from .git_ops import GitError
+from .home import Home
 from .pulls import Busy
 from .store import WAITING
 from .tools import ToolError
@@ -28,6 +29,7 @@ _DEFAULT_MINUTES = 10
 _HEAD_CHARS, _TAIL_CHARS = 3_000, 11_000
 _CONNECT_S = 3
 _LINE_LIMIT = 1024 * 1024
+OFFLINE, AT_HOME, ONLINE = BOXES = ("offline", "home", "online")
 
 # Looking around in its own copy is something a thread may always do.
 _LOOKING = frozenset({"cd", "ls", "cat", "head", "tail", "grep", "wc", "pwd", "echo", "true"})
@@ -49,7 +51,8 @@ RUN_COMMAND = {"type": "function", "function": {
                    "Everything it starts ends with the command.",
     "parameters": {"type": "object", "required": ["command"], "properties": {
         "command": {"type": "string", "description": "The command, as simple as possible"},
-        "internet": {"type": "boolean", "description": "Only for installing packages. Waits for the user every time."},
+        "internet": {"type": "boolean", "description": "Only for installing packages, or to reach a device on the home network of the user "
+                                    "that you cannot reach without it. Waits for the user every time."},
         "minutes": {"type": "integer",
                     "description": f"Time limit, at most {MAX_SECONDS // 60}. Normally {_DEFAULT_MINUTES}."}}}}}
 
@@ -169,11 +172,11 @@ class Output:
 class Boxes:
     def __init__(self, folder: str) -> None:
         self._folder = os.path.join(folder, "run")
-        for name in ("offline", "online"):
+        for name in BOXES:
             os.makedirs(os.path.join(self._folder, name), mode=0o700, exist_ok=True)
 
-    async def _open(self, internet: bool, request: dict):
-        folder = os.path.join(self._folder, "online" if internet else "offline")
+    async def _open(self, box: str, request: dict):
+        folder = os.path.join(self._folder, box)
         with open(os.path.join(folder, KEY), encoding="ascii") as handle:
             key = handle.read()
         reader, writer = await asyncio.wait_for(
@@ -182,9 +185,9 @@ class Boxes:
         await writer.drain()
         return reader, writer
 
-    async def ready(self, internet: bool = False) -> bool:
+    async def ready(self, box: str = OFFLINE) -> bool:
         try:
-            reader, writer = await self._open(internet, {})
+            reader, writer = await self._open(box, {})
             try:
                 return bool(json.loads(await asyncio.wait_for(reader.readline(), _CONNECT_S)).get("ready"))
             finally:
@@ -192,12 +195,12 @@ class Boxes:
         except (OSError, ValueError, AttributeError, asyncio.TimeoutError):
             return False
 
-    async def run(self, folder: str, command: str, internet: bool, seconds: int,
-                  on_text: Callable[[str], None]) -> tuple[Optional[int], str]:
+    async def run(self, folder: str, command: str, box: str, seconds: int, on_text: Callable[[str], None],
+                  keys: Optional[dict[str, str]] = None) -> tuple[Optional[int], str]:
         """Returns the exit code, and why the command was stopped if it was."""
         try:
             reader, writer = await self._open(
-                internet, {"folder": folder, "command": command, "seconds": seconds})
+                box, {"folder": folder, "command": command, "seconds": seconds, "keys": keys or {}})
         except (OSError, AttributeError, asyncio.TimeoutError) as exc:
             raise ToolError("Commands cannot run on this computer right now. Go on without them and say so.") from exc
 
@@ -221,6 +224,8 @@ class Boxes:
             except (OSError, ToolError, asyncio.TimeoutError):
                 pass
             raise
+        except ToolError:
+            raise
         except (OSError, ValueError) as exc:
             raise ToolError("The connection with the command was lost") from exc
         finally:
@@ -234,6 +239,7 @@ class Commands:
         self._runner = runner
         self._store = runner.store
         self.boxes = Boxes(runner.store.folder)
+        self.home = Home(runner.store)
 
     async def available(self, project: dict) -> bool:
         return bool(project["commands_on"]) and await self.boxes.ready()
@@ -256,9 +262,10 @@ class Commands:
         if answer == "no":
             raise ToolError("The user does not want this command to run. Go on without it, or say why you need it.")
         if not answer and (internet or (project["commands_ask"] and not is_known(command, always))):
-            self._ask(chat, call["id"], command, internet, always)
+            self._ask(project, chat, call["id"], command, internet, always)
             raise WaitForUser()
-        return await self._run(chat, command, internet, minutes)
+        box = ONLINE if internet else AT_HOME if self.home.places(project) else OFFLINE
+        return await self._run(chat, command, box, minutes)
 
     @staticmethod
     def _read(arguments: dict) -> tuple[str, bool, int]:
@@ -274,15 +281,20 @@ class Commands:
             raise ToolError("minutes must be a whole number")
         return command.strip(), internet, max(1, min(minutes, MAX_SECONDS // 60))
 
-    async def _run(self, chat: dict, command: str, internet: bool, minutes: int) -> tuple[str, bool]:
+    async def _run(self, chat: dict, command: str, box: str, minutes: int) -> tuple[str, bool]:
         live = self._runner.live[chat["id"]]
         live.update(activity=f"running {' '.join(command.split())[:80]}", since=time.time())
+        # A key goes only to a command that cannot send it to the internet.
+        keys = await asyncio.to_thread(self.home.read_keys, chat["project_id"]) if box == AT_HOME else {}
         output, started = Output(), time.monotonic()
         code, why = await self.boxes.run(
-            f"{chat['project_id']}/{chat['id']}", command, internet, minutes * 60, output.add)
+            f"{chat['project_id']}/{chat['id']}", command, box, minutes * 60, output.add, keys)
         seconds = round(time.monotonic() - started)
         state = _STOPPED[why].format(minutes=minutes) if why else "passed" if code == 0 else f"failed, exit code {code}"
-        return f"[{state}, {seconds} s]\n{output.text() or '[no output]'}", not why and code == 0
+        text = output.text()
+        for name, value in keys.items():
+            text = text.replace(value, f"[{name}]")
+        return f"[{state}, {seconds} s]\n{text or '[no output]'}", not why and code == 0
 
     # Waiting for the user
 
@@ -290,9 +302,10 @@ class Commands:
     def asked(chat: dict) -> dict:
         return json.loads(chat["asked"]) if chat["asked"] else {}
 
-    def _ask(self, chat: dict, call_id: str, command: str, internet: bool, always: list[str]) -> None:
+    def _ask(self, project: dict, chat: dict, call_id: str, command: str, internet: bool, always: list[str]) -> None:
         self._store.update_chat(chat["id"], asked=json.dumps({
             "id": uuid.uuid4().hex, "call_id": call_id, "command": command, "internet": internet,
+            "home": [] if internet else self.home.places(project),
             "always": [] if internet else suggest(command, always), "since": time.time()}))
         self._store.log(chat["project_id"], chat["id"], "command", text=f"Asks the user: {command}", internet=internet)
 
@@ -300,7 +313,7 @@ class Commands:
         """The user pressed a button. The thread goes on where it stopped."""
         chat = self._store.get_chat(chat_id)
         asked = self.asked(chat)
-        if chat["status"] != WAITING or asked["id"] != question or asked.get("answer"):
+        if chat["status"] != WAITING or asked.get("kind") or asked["id"] != question or asked.get("answer"):
             raise GitError("This question is already answered")
         if self._runner.is_working(chat_id):
             raise Busy("This thread is still busy. Try again.")
@@ -331,7 +344,7 @@ class Commands:
         asked = self.asked(chat)
         if asked and not asked.get("answer"):
             self._store.add_message(chat["id"], "tool", f"[not run. {why}]", {
-                "call_id": asked["call_id"], "name": "run_command", "ok": False})
-            self._store.log(chat["project_id"], chat["id"], "command", text=f"Not run: {asked['command']}")
+                "call_id": asked["call_id"], "name": asked.get("name", "run_command"), "ok": False})
+            self._store.log(chat["project_id"], chat["id"], "command", text=f"Not run: {asked['command'] or asked['name']}")
         if asked:
             self._store.update_chat(chat["id"], asked="")

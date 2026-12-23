@@ -31,6 +31,12 @@ services:
       # Tested on the laptop, 2026-12-23: google, brave and duckduckgo refuse automated searches and bing gives
       # unrelated results. These two answer well.
       - SEARXNG_GENERAL_ENGINES=duckduckgo web,seznam
+      # The same page with https, so other computers at home can use the microphone. See src/home_https.py.
+      - ODYSSEUS_HTTPS_PORT=${APP_HTTPS_PORT:-7012}
+      # http and https share one login, so its cookie has to work on both.
+      - SECURE_COOKIES=${SECURE_COOKIES:-false}
+    ports:
+      - "${APP_BIND:-127.0.0.1}:${APP_HTTPS_PORT:-7012}:7012"
     volumes:
       - ./src/agent_loop.py:/app/src/agent_loop.py:ro
       - ./src/llm_core.py:/app/src/llm_core.py:ro
@@ -49,11 +55,13 @@ services:
       - ./static/css/odysseus-update.css:/app/static/css/odysseus-update.css:ro
       # Local models; scripts/companion_models.py runs them on Windows.
       - ./routes/laptop_models_routes.py:/app/routes/laptop_models_routes.py:ro
+      - ./routes/laptop_pictures_routes.py:/app/routes/laptop_pictures_routes.py:ro
       - ./src/laptop_switch.py:/app/src/laptop_switch.py:ro
       - ./routes/hwfit_routes.py:/app/routes/hwfit_routes.py:ro
       - ./static/js/cookbook.js:/app/static/js/cookbook.js:ro
       - ./static/js/cookbook-hwfit.js:/app/static/js/cookbook-hwfit.js:ro
       - ./static/js/cookbookLaptop.js:/app/static/js/cookbookLaptop.js:ro
+      - ./static/js/cookbookPictures.js:/app/static/js/cookbookPictures.js:ro
       - ./static/css/cookbook-laptop.css:/app/static/css/cookbook-laptop.css:ro
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro
@@ -63,8 +71,15 @@ services:
       - ./routes/project_thread_routes.py:/app/routes/project_thread_routes.py:ro
       - ./static/app.js:/app/static/app.js:ro
       - ./static/sw.js:/app/static/sw.js:ro
+      - ./static/js/ui.js:/app/static/js/ui.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
+      - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
+      - ./static/js/projectMessages.js:/app/static/js/projectMessages.js:ro
+      - ./static/js/projectMove.js:/app/static/js/projectMove.js:ro
+      - ./static/js/sessions.js:/app/static/js/sessions.js:ro
+      - ./static/js/projectFiles.js:/app/static/js/projectFiles.js:ro
+      - ./static/js/projectSchedules.js:/app/static/js/projectSchedules.js:ro
       - ./static/js/search-chat.js:/app/static/js/search-chat.js:ro
       - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
       - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro
@@ -81,6 +96,8 @@ services:
       - ./static/js/projectVoice.js:/app/static/js/projectVoice.js:ro
       - ./static/js/projectVoiceSound.js:/app/static/js/projectVoiceSound.js:ro
       - ./static/css/project-voice.css:/app/static/css/project-voice.css:ro
+      - ./src/home_https.py:/app/src/home_https.py:ro
+      - ./routes/home_https_routes.py:/app/routes/home_https_routes.py:ro
 
   thread-commands:
     <<: *thread-commands
@@ -100,5 +117,50 @@ services:
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
       - ${APP_DATA_DIR:-./data}/project_threads/run/online:/run/box
 
+  # For a project where the user switched on the network at home. The commands run in thread-commands-home, which has
+  # the network of thread-home-gate. That one leaves open only the addresses that the user chose, and no internet.
+  # See src/project_threads/home_gate.py.
+  thread-home-gate:
+    image: *image
+    entrypoint: ["python", "-I", "/box/home_gate.py", "/run/gate/addresses.json"]
+    command: []
+    user: "0:0"
+    working_dir: /
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      # The list of addresses belongs to the user of Odysseus.
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 16
+    mem_limit: 128m
+    stop_grace_period: 1s
+    restart: unless-stopped
+    # An address where nothing answers, so a command cannot ask the internet for names.
+    dns:
+      - 192.0.2.1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - thread-home
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/run/gate:/run/gate:ro
+
+  thread-commands-home:
+    <<: *thread-commands
+    entrypoint: ["python", "-I", "/box/box_server.py", "/app/data/project_threads/threads", "/run/box", "home"]
+    network_mode: "service:thread-home-gate"
+    depends_on:
+      - thread-home-gate
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/run/home:/run/box
+
 networks:
+  thread-home:
+    enable_ipv6: false
   thread-commands:
