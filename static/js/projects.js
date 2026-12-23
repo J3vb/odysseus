@@ -722,7 +722,7 @@ function renderThreadHead() {
   const onChanges = _threadPane.view === 'changes';
   const canMerge = chat.has_changes && !isBusy(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
   const retry = !isBusy(chat) && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
-  const canClose = !isBusy(chat) && chat.pull?.number && !['closed', 'merged'].includes(chat.pull.state);
+  const canClose = !isBusy(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
   head.replaceChildren(...[
     h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
       h('h2', {}, chat.title),
@@ -734,8 +734,8 @@ function renderThreadHead() {
         canMerge && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }))),
     h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
       h('span', {}, stateText(chat)),
-      chat.pull?.number && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
-      chat.pull?.number && h('span', {}, `into ${_project.base_branch}`),
+      chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
+      chat.pull?.number > 0 && h('span', {}, `into ${_project.base_branch}`),
       chat.has_changes && h('span', {}, changeText(chat)), select),
     pullPanel(chat),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
@@ -1094,14 +1094,15 @@ function renderGithub(section) {
 async function renderGithubChoice(section) {
   const intro = h('div', { class: 'projects-field' }, 'Finished threads open a pull request, and the tests run on GitHub.');
   section.append(intro);
-  const { login } = await api('/github');
+  const [{ login }, own] = await Promise.all([
+    api('/github'), api(`/projects/${_project.id}/github`).catch(() => ({ repositories: [] }))]);
   if (!section.contains(intro)) return;
   if (!login) {
     section.append(h('div', {}, button('Sign in with GitHub in the settings', () => settingsModule.open('integrations'))));
     return;
   }
   const names = h('datalist', { id: 'projects-repositories' });
-  const repo = textInput('', { placeholder: 'owner/repository', spellcheck: false, list: 'projects-repositories', required: true });
+  const repo = textInput(own.repositories[0] || '', { placeholder: 'owner/repository', spellcheck: false, list: 'projects-repositories', required: true });
   const connect = h('button', { type: 'submit', class: 'projects-btn' }, 'Connect');
   section.append(h('form', {
     class: 'projects-form',
@@ -1112,7 +1113,7 @@ async function renderGithubChoice(section) {
     },
   }, field('GitHub repository', repo), names, h('div', {}, connect)));
   const { repositories } = await api('/github/repositories').catch(() => ({ repositories: [] }));
-  names.replaceChildren(...repositories.map(value => h('option', { value })));
+  names.replaceChildren(...[...new Set([...own.repositories, ...repositories])].map(value => h('option', { value })));
 }
 
 // ── Signing in with GitHub, a card in the settings of Odysseus ──
@@ -1148,11 +1149,10 @@ function initGithubCard() {
       h('div', { class: 'admin-toggle-sub' }, 'Odysseus can reach all your repositories. You can also take this back on GitHub, under ',
         h('a', { href: 'https://github.com/settings/applications', target: '_blank', rel: 'noopener noreferrer' }, 'Applications'), '.'));
     } else if (state.code) {
-      const code = h('code', { class: 'projects-github-code' }, state.code);
       box.replaceChildren(
-        h('div', { class: 'projects-github-row' }, h('span', {}, '1. Copy this code'), code,
-          add('Copy', () => navigator.clipboard?.writeText(state.code)
-            .then(() => uiModule.showToast('Code copied'), () => window.getSelection().selectAllChildren(code)))),
+        h('div', { class: 'projects-github-row' }, h('span', {}, '1. Copy this code'),
+          h('code', { class: 'projects-github-code' }, state.code),
+          add('Copy', () => uiModule.copyToClipboard(state.code))),
         h('div', { class: 'projects-github-row' }, h('span', {}, '2. Enter it on ',
           h('a', { href: state.page, target: '_blank', rel: 'noopener noreferrer' }, 'github.com/login/device'))),
         h('div', { class: 'projects-github-row' }, h('span', { class: 'admin-toggle-sub', role: 'status' }, 'Waiting for GitHub. The code works for 15 minutes.'),

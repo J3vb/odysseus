@@ -89,9 +89,13 @@ class PullRequests:
         github = self.client(project, about["full_name"])
         if not await asyncio.to_thread(github.branch_head, base):
             raise GithubError(f"{about['full_name']} has no branch {base} yet. Push it first.")
-        merged = await asyncio.to_thread(github.last_merged_head, base)
-        checks = await asyncio.to_thread(github.checks, merged) if merged else []
         # What was red on the last merged pull request did not stop anyone then, so it does not stop a thread now.
+        # One that was merged while the tests were off says nothing, so look further back.
+        checks = []
+        for head in await asyncio.to_thread(github.merged_heads, base):
+            checks = await asyncio.to_thread(github.checks, head)
+            if checks:
+                break
         self._store.update_project(
             project["id"], github_repo=about["full_name"], github_public=int(not about["private"]), github_note="",
             known_checks=json.dumps([{"name": check["name"], "was_red": check["state"] == "red"} for check in checks]),

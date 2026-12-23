@@ -137,10 +137,13 @@ class Git:
                 names.append(ref.removeprefix("refs/heads/"))
         return names, first
 
-    def remotes(self, folder: str) -> list[str]:
-        """The addresses that this repository knows."""
+    def remotes(self, folder: str, branch: str = "") -> list[str]:
+        """The addresses that this repository knows. The one of this branch comes first, then origin."""
         lines = self.run(folder, "config", "--get-regexp", r"^remote\..*\.url$", ok_codes=(0, 1)).stdout.splitlines()
-        return [line.split(" ", 1)[1] for line in lines if " " in line]
+        known = [(key.removeprefix("remote.").removesuffix(".url"), url)
+                 for key, _, url in (line.partition(" ") for line in lines) if url]
+        own = self.run(folder, "config", "--get", f"branch.{branch}.remote", ok_codes=(0, 1)).stdout.strip() if branch else ""
+        return [url for _, url in sorted(known, key=lambda item: (item[0] != own, item[0] != "origin"))]
 
     def clone_from_github(self, url: str, config: dict[str, str], branch: str, target: str) -> None:
         parent = os.path.dirname(target)

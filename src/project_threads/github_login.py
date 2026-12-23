@@ -16,6 +16,10 @@ PAGE = "https://github.com/login/device"
 _CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
 _START_S = 30
 _LIFETIME_S = 15 * 60
+_CHECK_S = 5
+_REFUSED = "GitHub no longer accepts this login. Sign in again."
+# Since version 2.108 gh asks for a login that ends after about 8 hours, and only gh itself can renew that one.
+_CONFIG = 'version: "1"\nexpiring_credentials: disabled\n'
 
 
 class GithubLogin:
@@ -31,9 +35,27 @@ class GithubLogin:
     def state(self, owner: str) -> dict:
         login = self._store.github_login(owner)
         waiting = self._open.get(owner)
-        return {"login": login["login"] if login else "", "available": bool(self.program()),
+        return {"login": login["login"] if login and not waiting else "", "available": bool(self.program()),
                 "code": waiting["code"] if waiting else "", "page": PAGE,
                 "error": waiting["error"] if waiting else ""}
+
+    async def check(self, owner: str) -> dict:
+        """The state, after asking GitHub if the login still works."""
+        state = self.state(owner)
+        if not state["login"]:
+            return state
+        from src.secret_storage import decrypt
+        key = decrypt(self._store.github_login(owner)["secret"])
+        try:
+            if key:
+                await asyncio.wait_for(asyncio.to_thread(self._connect(key, "").login), _CHECK_S)
+                return state
+        except asyncio.TimeoutError:
+            return state
+        except GithubError as exc:
+            if exc.status != 401:
+                return state
+        return {**state, "login": "", "error": _REFUSED}
 
     async def start(self, owner: str) -> dict:
         program = self.program()
@@ -41,6 +63,8 @@ class GithubLogin:
             raise GithubError("The program gh is not installed for Odysseus")
         await self.cancel(owner)
         folder = tempfile.mkdtemp(prefix="gh-", dir=self._store.folder)
+        with open(os.path.join(folder, "config.yml"), "w", encoding="utf-8") as config:
+            config.write(_CONFIG)
         environment = {"PATH": os.environ.get("PATH", os.defpath), "HOME": folder, "GH_CONFIG_DIR": folder,
                        "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1",
                        **{name: os.environ[name] for name in ("HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE") if name in os.environ}}
