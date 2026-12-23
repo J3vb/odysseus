@@ -28,8 +28,9 @@ services:
   odysseus:
     image: *image
     environment:
-      # Bing added: the other three often refuse automated searches.
-      - SEARXNG_GENERAL_ENGINES=bing,google,brave,duckduckgo
+      # Tested on the laptop, 2026-12-23: google, brave and duckduckgo refuse automated searches and bing gives
+      # unrelated results. These two answer well.
+      - SEARXNG_GENERAL_ENGINES=duckduckgo web,seznam
     volumes:
       - ./src/agent_loop.py:/app/src/agent_loop.py:ro
       - ./src/llm_core.py:/app/src/llm_core.py:ro
