@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.project_threads import commands, models
+from src.project_threads import commands, models, own_settings
 from src.project_threads.git_ops import GitError
 from tests.test_project_threads import call, git, repo, settle, setup  # noqa: F401
 
@@ -213,6 +213,17 @@ async def test_a_thread_changes_only_itself_and_goes_on_later(app):
     last = [message for message in runner.store.list_messages(chat["id"]) if message["role"] == "user"][-1]
     assert (last["content"], last["meta"]["from"]) == ("Look again", "schedule")
     assert len([item for item in runner.store.list_chats(project["id"]) if item["kind"] == "thread"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_thread_that_the_main_chat_started_sends_the_plan_back(app):
+    runner, project, fake = app
+    fake.script["thread"] = [[call("schedule_task", task="News", repeat="daily", time="08:00")], said("The main chat has to do this.")]
+    chat = runner.start_thread(project, "Plan", "Make a schedule", meta={"from": "main"})
+    await settle(runner)
+    assert "The main chat makes scheduled tasks" in tools_of(runner, chat)[0]["content"]
+    assert runner.store.list_schedules(project["id"]) == []
+    assert "Make a scheduled task yourself" in own_settings.prompt("main") and "yourself" not in own_settings.prompt("thread")
 
 
 @pytest.mark.asyncio
