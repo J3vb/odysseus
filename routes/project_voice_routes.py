@@ -144,6 +144,8 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
     @router.post("/projects/{project_id}")
     async def begin(request: Request, project_id: str) -> dict:
         project = project_for(request, project_id)
+        if project["archived_at"]:
+            raise HTTPException(409, "This project is archived. Unarchive it to go on.")
         state = laptop.state()
         if state["status"] != "running" or not state["voices"]:
             raise HTTPException(409, "Voice is not running on the laptop")

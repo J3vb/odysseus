@@ -68,6 +68,15 @@ class Schedules:
         self._store.update_schedule(schedule["id"], is_on=int(on), next_at=upcoming or 0, note="")
         return self._store.get_schedule(schedule["id"])
 
+    def go_on(self, project_id: str) -> None:
+        """The project comes back from the archive. What it missed there does not start."""
+        for schedule in self._store.list_schedules(project_id):
+            if not schedule["is_on"] or schedule["next_at"] > self._now():
+                continue
+            upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now())
+            self._store.update_schedule(schedule["id"], next_at=upcoming or 0, is_on=int(upcoming is not None), note=(
+                "" if upcoming else "Did not start: the project was archived at that moment"))
+
     def look(self) -> None:
         """Start what is due. A time that passed while Odysseus was off counts once."""
         for schedule in self._store.due_schedules(self._now()):

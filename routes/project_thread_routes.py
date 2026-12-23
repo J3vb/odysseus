@@ -23,7 +23,7 @@ from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
-from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
+from src.project_threads.runner import ARCHIVED, JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
 from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, is_resolved, redact
 from src.project_threads.tools import ToolError
 from src.project_threads.web import remember_typed
@@ -84,6 +84,16 @@ class WithoutPictures(BaseModel):
 class CommandAnswer(BaseModel):
     id: str = Field(max_length=64)
     answer: Literal["once", "always", "no"]
+
+
+class ConnectionChoice(BaseModel):
+    id: str = Field(max_length=100)
+    on: bool
+
+
+class Suggestion(BaseModel):
+    message_id: int
+    index: Optional[int] = None
 
 
 class OwnWork(BaseModel):
@@ -200,11 +210,17 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(403, "Projects are only for admins")
         return owner
 
-    def project_for(request: Request, project_id: str) -> dict:
+    def check_archive(request: Request, project: dict) -> dict:
+        """An archived project can only be read."""
+        if project["archived_at"] and request.method != "GET":
+            raise HTTPException(409, ARCHIVED)
+        return project
+
+    def project_for(request: Request, project_id: str, also_archived: bool = False) -> dict:
         project = service().store.get_project(project_id, user(request))
         if project is None:
             raise HTTPException(404, "Project not found")
-        return project
+        return project if also_archived else check_archive(request, project)
 
     def chat_for(request: Request, chat_id: str) -> tuple[dict, dict]:
         owner = user(request)
@@ -212,7 +228,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         project = service().store.get_project(chat["project_id"], owner) if chat else None
         if project is None:
             raise HTTPException(404, "Chat not found")
-        return project, chat
+        return check_archive(request, project), chat
 
     def check_model(owner: str, endpoint_id: str, model: str) -> None:
         if endpoint_id or model:
@@ -222,7 +238,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     def show_project(project: dict) -> dict:
         always, never = commands.rules_of(project)
-        return {**{key: value for key, value in project.items() if not key.startswith("commands_")},
+        return {**{key: value for key, value in project.items() if not key.startswith(("commands_", "connections"))},
                 "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
                              "always": always, "never": never},
                 "repo_path": shown_folder(project["repo_path"]),
@@ -260,6 +276,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
             if chat["status"] == WAITING and asked and not asked.get("kind") else None
         shown["memory"] = service().pictures.shown(chat)
+        shown["connection"] = service().connections.question(chat)
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         shown["inbox"] = [{"text": item["text"], "from": item["meta"].get("from", ""),
                            "pictures": [picture["name"] for picture in item["meta"].get("pictures", [])]}
@@ -496,6 +513,59 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(409, str(exc)) from exc
         return show_chat(service().store.get_chat(chat_id))
 
+    @router.get("/chats/{chat_id}/connections")
+    def list_connections(request: Request, chat_id: str):
+        _, chat = chat_for(request, chat_id)
+        return {"connections": service().connections.shown(chat)}
+
+    @router.put("/chats/{chat_id}/connections")
+    def choose_connection(request: Request, chat_id: str, body: ConnectionChoice):
+        _, chat = chat_for(request, chat_id)
+        try:
+            return {"connections": service().connections.choose(chat, body.id, body.on)}
+        except GitError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.post("/chats/{chat_id}/connection")
+    async def answer_connection(request: Request, chat_id: str, body: CommandAnswer):
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().connections.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/projects/{project_id}/connections")
+    def allowed_changes(request: Request, project_id: str):
+        """The changes in connections that never ask any more."""
+        return {"always": service().connections.always(project_for(request, project_id))}
+
+    @router.delete("/projects/{project_id}/connections")
+    def forget_allowed_change(request: Request, project_id: str, server: str = Query(max_length=100),
+                              tool: str = Query(max_length=300)):
+        project_for(request, project_id)
+        service().connections.forget_always(project_id, server, tool)
+        return {"always": service().connections.always(service().store.get_project(project_id))}
+
+    @router.post("/projects/{project_id}/suggestions")
+    async def start_suggestion(request: Request, project_id: str, body: Suggestion):
+        """Start one thread that the main chat proposed, or all of them."""
+        project = project_for(request, project_id)
+        try:
+            return service().start_suggested(project, body.message_id, body.index)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/projects/{project_id}/archive")
+    async def archive_project(request: Request, project_id: str, body: Switch):
+        try:
+            await service().archive_project(project_for(request, project_id, also_archived=True), body.on)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_project(service().store.get_project(project_id))
+
     @router.post("/chats/{chat_id}/without-pictures")
     async def go_on_without_pictures(request: Request, chat_id: str, body: WithoutPictures):
         chat_for(request, chat_id)
@@ -523,8 +593,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         owner = user(request)
         # After a restart the first visit makes Odysseus follow the open pull requests again.
         service().pulls.wake()
-        return {"projects": [{key: item[key] for key in ("id", "name", "active", "working", "ready")}
-                             for item in service().store.list_projects(owner)]}
+        return {"projects": [{**{key: item[key] for key in ("id", "name", "active", "working", "ready")},
+                              "archived": bool(item["archived_at"])} for item in service().store.list_projects(owner)]}
 
     @router.get("/search")
     def search_projects(request: Request, q: str = Query(default="", max_length=200)):
@@ -626,8 +696,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def schedule_for(request: Request, schedule_id: int) -> dict:
         owner = user(request)
         item = service().store.get_schedule(schedule_id)
-        if item is None or service().store.get_project(item["project_id"], owner) is None:
+        project = service().store.get_project(item["project_id"], owner) if item else None
+        if project is None:
             raise HTTPException(404, "This scheduled task does not exist")
+        check_archive(request, project)
         return item
 
     def save_schedule(project_id: str, body: Schedule, schedule_id: int = 0) -> dict:
@@ -745,7 +817,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.patch("/projects/{project_id}")
     async def update_project(request: Request, project_id: str, body: ProjectUpdate):
-        project = project_for(request, project_id)
+        project = project_for(request, project_id, also_archived=set(body.model_fields_set) == {"name"})
         fields = {key: value.strip() for key, value in body.model_dump(exclude_none=True).items()}
         if fields.get("name") == "":
             raise HTTPException(400, "Give the project a name")
@@ -760,7 +832,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str):
         try:
-            await service().delete_project(project_for(request, project_id))
+            await service().delete_project(project_for(request, project_id, also_archived=True))
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"deleted": project_id}
