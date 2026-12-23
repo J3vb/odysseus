@@ -299,3 +299,47 @@ def test_main_warns_about_disabled_verification(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "TLS verification is disabled" in err
     assert FAKE_KEY not in err
+
+
+# --------------------------------------------------------------------------
+# Live-verified schema knowledge (Unraid 7.4.0)
+# --------------------------------------------------------------------------
+
+def test_confirmed_queries_use_740_shapes():
+    queries = dict(probe.CONFIRMED_QUERIES)
+    assert "docker { containers {" in queries["docker"]
+    assert "dockerContainers" not in queries["docker"]
+    for field in ("available", "buffcache", "percentTotal"):
+        assert field in queries["metrics"]
+    assert "domains { id name state }" in queries["vms"]
+
+
+def test_verified_undocumented_fields_not_marked_new():
+    schema = {
+        "root_fields": [{"name": "metrics", "type": "Metrics!"}],
+        "types": {
+            "MemoryUtilization": [
+                {"name": "total", "type": "BigInt!"},
+                {"name": "buffcache", "type": "BigInt!"},
+                {"name": "percentTotal", "type": "Float!"},
+                {"name": "quantumFlux", "type": "Float!"},
+            ]
+        },
+        "errors": [],
+        "truncated": False,
+    }
+    text = probe.format_introspection(schema)
+    buffcache_line = [l for l in text.splitlines() if "buffcache" in l][0]
+    percent_line = [l for l in text.splitlines() if "percentTotal" in l][0]
+    assert "[NEW/UNKNOWN]" not in buffcache_line
+    assert "[NEW/UNKNOWN]" not in percent_line
+    flux_line = [l for l in text.splitlines() if "quantumFlux" in l][0]
+    assert "[NEW/UNKNOWN]" in flux_line
+
+
+def test_show_schema_prints_snapshot_without_key_or_network(capsys):
+    assert probe.main(["--show-schema"]) == 0
+    out = capsys.readouterr().out
+    assert "7.4.0" in out
+    assert "docker" in out and "containers" in out
+    assert "VmDomain" in out

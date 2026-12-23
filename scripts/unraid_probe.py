@@ -10,12 +10,15 @@ Modes
 probe       (default)  run a small set of confirmed read-only queries
 introspect             dump the full GraphQL schema (bounded introspection)
                        and then run the confirmed queries
+show-schema            print the built-in Unraid 7.4.0 schema snapshot
+                       (no server or API key needed)
 
 Usage
 -----
     export UNRAID_API_KEY=...            # or pass --api-key (never logged)
     python scripts/unraid_probe.py --introspect
     python scripts/unraid_probe.py --introspect --no-run
+    python scripts/unraid_probe.py --show-schema
     python scripts/unraid_probe.py --url https://192.168.0.215/graphql
 
 Only the standard library is required; ``requests`` is used when available.
@@ -32,6 +35,14 @@ import ssl
 import sys
 import urllib.error
 import urllib.request
+import warnings
+
+try:  # optional dependency: silence its unverified-TLS spam (we warn once)
+    from urllib3.exceptions import InsecureRequestWarning
+
+    warnings.simplefilter("ignore", InsecureRequestWarning)
+except ImportError:  # pragma: no cover - requests/urllib3 not installed
+    pass
 
 DEFAULT_URL = "https://192.168.0.215/graphql"
 
@@ -56,14 +67,82 @@ DOCUMENTED_FIELDS = {
     "memory",
 }
 
+# Fields confirmed by live introspection on Unraid 7.4.0 (192.168.0.215,
+# 23-12-2026) but NOT in the official docs.  They are shown without the
+# NEW/UNKNOWN marker because they are verified to exist.
+VERIFIED_UNDOCUMENTED_FIELDS = {
+    # metrics.memory (MemoryUtilization) -- extra fields beyond total/used/free
+    "available", "buffcache", "percentTotal",
+    # vms.domains items are VmDomain: { id, name, state }
+    "domain",
+    # array.disks (ArrayDisk) extras useful for a dashboard
+    "device", "rotational", "numReads", "numWrites", "numErrors",
+    "fsSize", "fsFree", "fsUsed", "isSpinning", "warning", "critical",
+    # info.os extras
+    "kernel", "arch", "hostname", "codename",
+    # info.cpu extras
+    "speed", "processors", "vendor", "family", "model",
+    # metrics
+    "temperature", "network",
+    # notifications
+    "overview", "list", "warningsAndAlerts", "unread", "archive",
+    # shares
+    "share", "shares",
+}
+
+# Snapshot of the live 7.4.0 schema for the fields we care about, captured
+# with --introspect on 192.168.0.215 on 23-12-2026.  Use --show-schema to
+# print it without contacting the server.  Key facts:
+#   - docker { containers { id names state status autoStart } }  (NOT dockerContainers)
+#   - info.memory is InfoMemory { id layout } only -- real memory numbers are
+#     in metrics.memory (MemoryUtilization): total/used/free/available/
+#     buffcache/percentTotal.  "used" includes Linux cache, hence ~99%.
+#   - vms { id domains { id name state } } -- domains items are VmDomain.
+#   - array.disks items are ArrayDisk with temp (Int, null without sensor).
+#   - disk (top level) is the physical Disk type with temperature (Float).
+LIVE_SCHEMA_740 = """\
+Unraid 7.4.0 schema snapshot (live introspection, 23-12-2026):
+
+query root (selected):
+    info        Info!          array  UnraidArray!   disks  [ArrayDisk!]
+    docker      Docker         vms    Vms            metrics Metrics!
+    shares      [Share!]       notifications Notifications
+
+info: Info { os InfoOs, cpu InfoCpu, memory InfoMemory, versions InfoVersions, ... }
+  InfoOs:   platform distro release uptime kernel arch hostname codename ...
+  InfoCpu:  manufacturer brand cores threads speed processors vendor family model ...
+  InfoMemory: id layout            # NO total/used/free here!
+
+metrics: Metrics { cpu CpuUtilization, memory MemoryUtilization,
+                   temperature TemperatureMetrics, network [NetworkInterface!] }
+  MemoryUtilization: total used free available buffcache percentTotal swap* ...
+  # "used" includes buff/cache -> shows ~99% on a healthy server;
+  # prefer "available" or total-buffcache for real usage.
+
+array: UnraidArray { state ArrayState, capacity ArrayCapacity, disks [ArrayDisk!], ... }
+  ArrayCapacity: kilobytes Capacity, disks Capacity { free used total }
+  ArrayDisk: id idx name device size status temp rotational numReads numWrites
+             numErrors fsSize fsFree fsUsed isSpinning warning critical ...
+  # temp is Int and null when the disk has no temperature sensor.
+
+docker: Docker { containers [DockerContainer!], networks, container, logs, ... }
+  DockerContainer: id names [String!] state status autoStart ...
+  # NOTE: the docs' top-level `dockerContainers` does NOT exist on 7.4.0.
+
+vms: Vms { id domains [VmDomain!] domain [VmDomain!] }
+  VmDomain: id name state (VmState)
+
+shares: [Share!]   notifications: Notifications { overview list warningsAndAlerts }
+"""
+
 # Confirmed read-only queries (verified against Unraid 7.4.0; the old
 # docs' `dockerContainers` and `info.memory` shapes do NOT exist there).
 CONFIRMED_QUERIES = [
     ("info", "query { info { os { platform distro release uptime } cpu { manufacturer brand cores threads } } }"),
     ("array", "query { array { state capacity { disks { free used total } } disks { name size status temp } } }"),
     ("docker", "query { docker { containers { id names state status autoStart } } }"),
-    ("metrics", "query { metrics { memory { total used free } } }"),
-    ("vms", "query { vms { id domains { id } } }"),
+    ("metrics", "query { metrics { memory { total used free available buffcache percentTotal } } }"),
+    ("vms", "query { vms { id domains { id name state } } }"),
 ]
 
 # When the vms query fails, show the introspection of these types instead.
@@ -290,7 +369,8 @@ def introspect_schema(url, api_key, verify=True, max_depth=MAX_DEPTH, max_types=
     queue = []  # (type_name, depth)
     for field in ordered:
         type_name = unwrap_type_name(field.get("type"))
-        if type_name:
+        # Skip unnamed list items ("[?]") -- they cannot be introspected.
+        if type_name and type_name != "?":
             queue.append((type_name, 1))
 
     seen = set()
@@ -312,7 +392,7 @@ def introspect_schema(url, api_key, verify=True, max_depth=MAX_DEPTH, max_types=
         if depth < max_depth:
             for field in fields:
                 inner = unwrap_type_name({"ofType": _parse_ref(field["type"])})
-                if inner and inner not in seen:
+                if inner and inner != "?" and inner not in seen:
                     queue.append((inner, depth + 1))
     return result
 
@@ -329,12 +409,15 @@ def _parse_ref(ref_string):
 
 def format_field_line(field, known_fields):
     """One schema line: name, type, and a docs marker."""
-    marker = "" if field["name"] in known_fields else "  [NEW/UNKNOWN]"
+    known = known_fields if isinstance(known_fields, (set, frozenset)) else set(known_fields)
+    marker = "" if field["name"] in known else "  [NEW/UNKNOWN]"
     return "    %-24s %s%s" % (field["name"], field["type"], marker)
 
 
-def format_introspection(schema, known_fields=DOCUMENTED_FIELDS):
+def format_introspection(schema, known_fields=None):
     """Render the introspection result as text."""
+    if known_fields is None:
+        known_fields = DOCUMENTED_FIELDS | VERIFIED_UNDOCUMENTED_FIELDS
     lines = ["=== GraphQL schema (bounded introspection) ==="]
     lines.append("Root query fields:")
     for field in schema["root_fields"]:
@@ -363,8 +446,10 @@ def truncate_sample(text, limit=800):
     return text[:limit] + "... [truncated]"
 
 
-def run_confirmed_queries(url, api_key, verify=True, known_fields=DOCUMENTED_FIELDS):
+def run_confirmed_queries(url, api_key, verify=True, known_fields=None):
     """Run CONFIRMED_QUERIES and return a list of result dicts."""
+    if known_fields is None:
+        known_fields = DOCUMENTED_FIELDS | VERIFIED_UNDOCUMENTED_FIELDS
     results = []
     for label, query in CONFIRMED_QUERIES:
         entry = {"label": label, "query": query}
@@ -391,7 +476,7 @@ def run_confirmed_queries(url, api_key, verify=True, known_fields=DOCUMENTED_FIE
     return results
 
 
-def format_query_result(entry, known_fields=DOCUMENTED_FIELDS):
+def format_query_result(entry, known_fields=None):
     lines = ["--- %s ---" % entry["label"]]
     lines.append("  query: %s" % entry["query"])
     lines.append("  HTTP:  %s" % (entry.get("status") if entry.get("status") is not None else "no response"))
@@ -422,6 +507,8 @@ def parse_args(argv=None):
                         help="dump the full GraphQL schema, then run confirmed queries")
     parser.add_argument("--no-run", action="store_true",
                         help="with --introspect: skip the confirmed queries")
+    parser.add_argument("--show-schema", action="store_true",
+                        help="print the built-in Unraid 7.4.0 schema snapshot (no server needed)")
     ssl_group = parser.add_mutually_exclusive_group()
     ssl_group.add_argument("--verify-ssl", dest="verify_ssl", action="store_true", default=False,
                            help="verify the TLS certificate (default: off)")
@@ -432,6 +519,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.show_schema:
+        print(LIVE_SCHEMA_740)
+        return 0
     api_key = args.api_key or os.environ.get("UNRAID_API_KEY") or ""
     if not api_key:
         print("error: no API key. Set UNRAID_API_KEY or pass --api-key.", file=sys.stderr)
