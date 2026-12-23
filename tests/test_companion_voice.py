@@ -72,11 +72,11 @@ def sound(seconds, loud=True):
 
 def test_ears_tell_what_was_said_and_how_long_it_is_quiet():
     ears = engine.Ears(FakeVad(), lambda samples: f" {len(samples)} ", numpy)
-    assert ears.listen(sound(1)) == {"speaking": True, "heard": [], "quiet": 0}
-    assert ears.listen(sound(0.5, loud=False)) == {"speaking": False, "heard": ["16000"], "quiet": 0.5}
+    assert ears.listen(sound(1)) == {"speaking": True, "heard": [], "missed": False, "quiet": 0}
+    assert ears.listen(sound(0.5, loud=False)) == {"speaking": False, "heard": ["16000"], "missed": False, "quiet": 0.5}
     assert ears.listen(sound(1, loud=False))["quiet"] == 1.5
     ears.start()
-    assert ears.listen(sound(0.25, loud=False)) == {"speaking": False, "heard": [], "quiet": 0.25}
+    assert ears.listen(sound(0.25, loud=False)) == {"speaking": False, "heard": [], "missed": False, "quiet": 0.25}
 
 
 def test_a_sample_cut_in_two_is_put_back_together():
@@ -87,10 +87,35 @@ def test_a_sample_cut_in_two_is_put_back_together():
     assert ears._heard_samples == 1600
 
 
-def test_silence_that_gives_no_text_is_not_passed_on():
-    ears = engine.Ears(FakeVad(), lambda samples: "  ", numpy)
-    ears.listen(sound(0.5))
-    assert ears.listen(sound(0.5, loud=False))["heard"] == []
+def test_the_start_of_a_word_is_heard_too():
+    pieces = []
+    ears = engine.Ears(FakeVad(), lambda samples: pieces.append(samples) or "x", numpy)
+    for part in (sound(1, loud=False), sound(1), sound(0.1, loud=False), sound(1), sound(1, loud=False)):
+        ears.listen(part)
+    lead = int(engine.LEAD_SECONDS * engine.RATE)
+    assert [len(piece) for piece in pieces] == [engine.RATE + lead, engine.RATE + 1600]
+    assert not pieces[0][:lead].any() and pieces[0][lead:].all()
+
+
+def test_a_long_talk_does_not_fill_the_memory():
+    pieces = []
+    ears = engine.Ears(FakeVad(), lambda samples: pieces.append(samples) or "x", numpy)
+    for _ in range(50):
+        ears.listen(sound(1, loud=False))
+    ears.listen(sound(1))
+    ears.listen(sound(1, loud=False))
+    assert len(ears._recent) == engine.KEEP_SECONDS * engine.RATE
+    assert pieces[0][-engine.RATE:].all()
+
+
+@pytest.mark.parametrize("seconds, fails, heard, missed", [
+    (2, 1, ["dag"], False), (2, 2, ["dag"], False), (2, 9, [], True), (0.5, 9, [], False)])
+def test_a_sentence_without_text_is_tried_again_and_then_told(seconds, fails, heard, missed):
+    answers = iter(["  "] * fails + ["dag"])
+    ears = engine.Ears(FakeVad(), lambda samples: next(answers), numpy)
+    ears.listen(sound(seconds))
+    found = ears.listen(sound(0.5, loud=False))
+    assert (found["heard"], found["missed"]) == (heard, missed)
 
 
 @pytest.fixture

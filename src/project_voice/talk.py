@@ -32,7 +32,7 @@ GONE_SECONDS = 20.0
 NEEDS_USER = ("green", "held", "failed", "conflict", "blocked", "closed")
 _SENTENCE = re.compile(r"(.+?[.!?](?=\s)|.+?\n)", re.S)
 
-PROMPT = """You are the voice of the project "{name}" in Odysseus. You have a spoken conversation with the user. What you write is read out loud, and what the user says reaches you through speech recognition, so a word can be wrong.
+PROMPT = """You are the voice of the project "{name}" in Odysseus. You have a spoken conversation with the user. What you write is read out loud, and what the user says reaches you through speech recognition, so a word can be wrong. Work out what was meant: names and English computer words are often misspelled, and a short Dutch answer can arrive in German.
 - Answer in the language of the user, usually Dutch from Belgium. Use one to three short sentences, like in a normal conversation.
 - No lists, no markdown, no code, no links and no file paths. Say what a thing does instead.
 - Answer small talk and questions about the state of the project yourself, from what stands below.
@@ -144,6 +144,8 @@ class Conversation:
             if found["heard"]:
                 self._said += found["heard"]
                 self._emit("caption", who="user", text=" ".join(self._said))
+            if found.get("missed"):
+                self._emit("problem", text="I did not understand that. Please say it again.")
             if self._said and not self._user_speaks and found["quiet"] >= self._pause:
                 text, self._said = " ".join(self._said), []
                 await self._stop_answer()

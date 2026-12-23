@@ -297,6 +297,16 @@ def test_problems_are_shown_and_the_talk_goes_on(world):
     asyncio.run(run())
 
 
+def test_a_sentence_that_was_not_understood_is_told(world):
+    async def run():
+        talk = world.talk()
+        await hear(talk, world, SPEAKS, {**QUIET, "missed": True})
+        assert "again" in seen(talk, "problem")[0]["text"]
+        assert not world.stream.requests
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_a_closed_page_or_a_deleted_project_ends_the_talk(world):
     async def run():
         talk = world.talk()

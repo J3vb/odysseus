@@ -24,6 +24,11 @@ LANGUAGE = "nl"
 PIECE_SECONDS = 0.4
 # Long speech is cut, so the text does not come all at the end.
 LONGEST_PIECE_SECONDS = 25
+# Speech is only recognised as such when it already goes on, so a bit before it belongs to it.
+LEAD_SECONDS = 0.3
+KEEP_SECONDS = LONGEST_PIECE_SECONDS + 15
+# A shorter piece without words is a cough or a click, not a sentence that got lost.
+MISSED_SECONDS = 1
 MOST_AUDIO_BYTES = RATE * 2 * 60
 MOST_TEXT = 1_000
 IDLE_SECONDS = 15 * 60
@@ -42,6 +47,7 @@ class Ears:
     def start(self):
         self._vad.reset()
         self._rest = b""
+        self._recent = self._numpy.zeros(0, dtype="float32")
         self._heard_samples = 0
         self._speech_end = 0
 
@@ -53,17 +59,35 @@ class Ears:
         samples = self._numpy.frombuffer(sound[:whole], dtype="<i2").astype("float32") / 32768
         self._vad.accept_waveform(samples)
         self._heard_samples += len(samples)
-        texts = []
+        self._recent = self._numpy.concatenate((self._recent, samples))[-KEEP_SECONDS * RATE :]
+        texts, missed = [], False
         while not self._vad.empty():
             piece = self._vad.front
-            text = self._transcribe(piece.samples).strip()
-            self._speech_end = piece.start + len(piece.samples)
-            self._vad.pop()
+            end = piece.start + len(piece.samples)
+            text = self._understand(self._cut(piece.start, end))
             if text:
                 texts.append(text)
+            elif end - piece.start >= MISSED_SECONDS * RATE:
+                missed = True
+            self._speech_end = end
+            self._vad.pop()
         speaking = self._vad.is_speech_detected()
         quiet = 0 if speaking else (self._heard_samples - self._speech_end) / RATE
-        return {"speaking": speaking, "heard": texts, "quiet": round(quiet, 2)}
+        return {"speaking": speaking, "heard": texts, "missed": missed, "quiet": round(quiet, 2)}
+
+    def _cut(self, start, end):
+        before = self._heard_samples - len(self._recent)
+        start = max(self._speech_end, start - int(LEAD_SECONDS * RATE), before)
+        return self._recent[start - before : end - before]
+
+    def _understand(self, samples):
+        """The hearing model sometimes gives nothing for a clear sentence. A small change helps then."""
+        silence = self._numpy.zeros(RATE // 4, dtype="float32")
+        for attempt in (samples, self._numpy.concatenate((silence, samples, silence)), samples * 0.5):
+            text = self._transcribe(attempt).strip()
+            if text:
+                return text
+        return ""
 
 
 def to_wav(samples, rate, numpy):
