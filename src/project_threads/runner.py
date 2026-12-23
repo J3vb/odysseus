@@ -20,6 +20,7 @@ from .pulls import Busy, PullRequests
 from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, Store
 from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError,
                     clean_question, clean_steps, parse_arguments)
+from .web import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
 
@@ -365,7 +366,9 @@ class Runner:
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
-        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + (WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
+        web = WebTools(self.store, project)
+        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + WEB_TOOLS + (
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
@@ -414,7 +417,7 @@ class Runner:
                 if asked:
                     result, ok = "Error: not done, the user has to answer your question first.", False
                 else:
-                    result, ok = await self._call_tool(project, chat, files, function)
+                    result, ok = await self._call_tool(project, chat, files, web, function)
                 meta = {"call_id": call["id"], "name": function["name"], "ok": ok}
                 if ok and function["name"] == "update_steps":
                     meta["steps"] = clean_steps(parse_arguments(function["arguments"])["steps"])
@@ -509,7 +512,8 @@ class Runner:
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
         } for index, call in enumerate(calls)]
 
-    async def _call_tool(self, project: dict, chat: dict, files: FileTools, function: dict) -> tuple[str, bool]:
+    async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
+                         function: dict) -> tuple[str, bool]:
         name = function["name"]
         self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
         started = time.monotonic()
@@ -517,6 +521,8 @@ class Runner:
             arguments = parse_arguments(function["arguments"])
             if name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
+            elif name in web.names:
+                result = await web.call(name, arguments)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif name == "update_steps" and chat["kind"] == "thread":
