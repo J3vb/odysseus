@@ -33,8 +33,13 @@ FREE_SPACE_NEEDED = 2 * 1024**3
 HEALTH_SECONDS = 180
 BACKUP, FETCH, RESTART, CHECK = range(4)
 # Model downloads and installed tools can be huge and an update never touches them.
-# The other files are written from outside the container while a backup runs.
-NOT_IN_BACKUP = ("./huggingface", "./local", "./laptop-meter.json*", "./odysseus-update*")
+# Odysseus Companion keeps replacing the other files, also while a backup runs. Naming
+# the rest one by one keeps tar from failing because the folder itself changes.
+BACK_UP = (
+    "cd /data && find . -mindepth 1 -maxdepth 1 ! -name huggingface ! -name local"
+    " ! -name 'laptop-meter.json*' ! -name 'odysseus-update*' -print0 > /tmp/names"
+    ' && tar -cf "/backups/$1" --null --files-from=/tmp/names'
+)
 HEALTH_PROBE = (
     "import urllib.request as r; r.urlopen('http://127.0.0.1:7000/api/health', timeout=5).read()"
 )
@@ -269,10 +274,7 @@ class Updater:
         if running == "true":
             self.run("docker", "pause", container[0])
         try:
-            excludes = [f"--exclude={pattern}" for pattern in NOT_IN_BACKUP]
-            self.with_data(
-                run["image"], "tar", "-cf", f"/backups/{name}.part", *excludes, "-C", "/data", "."
-            )
+            self.with_data(run["image"], BACK_UP, "backup", f"{name}.part")
         except UpdateError:
             (self.backups / f"{name}.part").unlink(missing_ok=True)
             raise
@@ -284,14 +286,14 @@ class Updater:
         for old in sorted(self.backups.glob("update-*.tar"))[:-BACKUPS_KEPT]:
             old.unlink(missing_ok=True)
 
-    def with_data(self, image, program, *arguments):
-        """Run a program as root in a throwaway container, so it can read every file."""
+    def with_data(self, image, script, *arguments):
+        """Run a script as root in a throwaway container, so it can read every file."""
         self.run(
             "docker", "run", "--rm", "--pull=never", "--network=none", "--user=0",
-            f"--entrypoint={program}",
+            "--entrypoint=sh",
             f"--mount=type=bind,source={self.data},target=/data",
             f"--mount=type=bind,source={self.backups},target=/backups",
-            image, *arguments, timeout=1800,
+            image, "-c", script, *arguments, timeout=1800,
         )  # fmt: skip
 
     def move(self, target):
@@ -352,7 +354,7 @@ class Updater:
                 if run["action"] == "install":
                     self.state["skipped"] = run["to"]
                 if run["backup"]:
-                    self.with_data(run["image"], "sh", "-c", RESTORE, "restore", run["backup"])
+                    self.with_data(run["image"], RESTORE, "restore", run["backup"])
                 self.compose("up", "-d", "--no-deps", "--force-recreate", "--pull", "never", SERVICE)
                 self.wait_until_healthy()
                 run["message"] = "restored"
