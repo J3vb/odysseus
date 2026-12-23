@@ -15,7 +15,7 @@ from typing import Callable, Optional
 
 from core.atomic_io import atomic_write_json
 
-from .store import ACTIVE_STATUSES, Store
+from .store import ACTIVE_STATUSES, ASKING, WAITING, Store
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +43,21 @@ def _has_changes(chat: dict) -> bool:
     return bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
 
 
+def _mark(chat: dict) -> list:
+    """What makes news new. Not the text, else other words in a new version would tell everything again."""
+    # A yes to a command is no new task, so the next command is known by its own number.
+    command = json.loads(chat["asked"])["id"] if chat["asked"] else ""
+    return [chat["status"], chat["pr_state"], _has_changes(chat), chat["turn"], command]
+
+
 def news_of(chat: dict) -> str:
     """Why this thread needs the user, or '' when it does not. What the user did is no news."""
     if chat["status"] == "error":
         return "Stopped with an error"
-    if chat["status"] == "asking":
+    if chat["status"] == ASKING:
         return f"Asks you: {chat['summary']}" if chat["summary"] else "Has a question for you"
+    if chat["status"] == WAITING:
+        return chat["summary"] or "Wants to run a command"
     if chat["status"] == "stopped":
         return "Stopped, because Odysseus restarted" if chat["error"].startswith("Odysseus restarted") else ""
     if chat["status"] != "done":
@@ -119,8 +128,7 @@ class LaptopNews:
             if store is None:
                 return
             threads = store.list_threads_with_turn()
-            # Not the text itself, else other words in a new version would tell everything again.
-            seen = {chat["id"]: [chat["status"], chat["pr_state"], _has_changes(chat), chat["turn"]] for chat in threads}
+            seen = {chat["id"]: _mark(chat) for chat in threads}
             if self._seen is None:
                 self._written_at = None
             elif seen != self._seen:

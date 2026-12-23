@@ -102,6 +102,18 @@ def test_a_second_answer_is_news_again_also_when_it_was_too_quick_to_see(world):
     assert len(ids) == 2 and ids[0] < ids[1]
 
 
+def test_each_command_that_waits_for_a_yes_is_news(world):
+    store, project, news, _, folder = world
+    chat = start(store, project)
+    for number in ("1", "2"):
+        store.update_chat(chat, status="waiting", summary=f"Wants to run a command: make {number}",
+                          asked=json.dumps({"id": number}))
+        news.look()
+        news.look()
+    assert [why for _, why in told(folder)] == ["Wants to run a command: make 1", "Wants to run a command: make 2"]
+    assert state(folder)["working"] == 0
+
+
 def test_no_news_for_a_thread_on_the_screen(world):
     store, project, news, clock, folder = world
     first, second = start(store, project, "one"), start(store, project, "two")
