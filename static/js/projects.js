@@ -26,11 +26,11 @@ const PICTURE_SIDE = 1920;
 const PICTURE_BYTES = 3_000_000;
 const STATUS_LABELS = {
   idle: 'ready', queued: 'waiting for a free place', running: 'working', done: 'done',
-  stopped: 'stopped', error: 'error', merged: 'merged', waiting: 'waits for you',
+  stopped: 'stopped', error: 'error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
 };
 const LOG_LABELS = {
   message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
-  done: 'Done', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
+  done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
   command: 'Command', waiting: 'Waits for you',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['log', 'Log'], ['settings', 'Settings']];
@@ -60,10 +60,10 @@ const ACTIONS = {
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps'];
+const OWN_PLACE = ['start_thread', 'update_overview', 'show_file', 'update_steps', 'ask_user'];
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const GROUPS = [
-  ['Needs you', chat => isReady(chat) || isWaiting(chat)],
+  ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat)],
   ['On GitHub', chat => isOnGithub(chat)],
   ['Working', chat => isBusy(chat)],
   ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
@@ -175,9 +175,10 @@ const commands = commandParts({ h, button, api, attempt });
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
+const isAsking = chat => chat?.status === 'asking';
 // The thread stopped halfway with a question about a command.
 const isWaiting = chat => chat?.status === 'waiting';
-const isOpen = chat => isBusy(chat) || isWaiting(chat);
+const isOpen = chat => isBusy(chat) || isAsking(chat) || isWaiting(chat);
 const madeFiles = () => _files.filter(file => file.kind !== 'sent');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
 const isOnGithub = chat => !isOpen(chat) && ['testing', 'landing'].includes(chat.pull?.state);
@@ -221,6 +222,7 @@ const isCleared = chat => isDone(chat) && _read.cleared[chat.id] === chat.update
 
 function needsUser(chat) {
   if (!chat || isBusy(chat)) return '';
+  if (isAsking(chat)) return `question ${chat.question?.message_id}`;
   if (isWaiting(chat)) return 'wants to run a command';
   if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
   if (isSeen(chat) || isOnGithub(chat) || chat.status === 'merged') return '';
@@ -246,8 +248,9 @@ function statusDot(status) {
   return h('span', { class: `projects-dot is-${status}` });
 }
 
-// Blue is only for work that can be merged.
+// Blue is only for work that can be merged and for a question.
 function dotKind(chat) {
+  if (isAsking(chat)) return 'done';
   if (chat.pull && !isWaiting(chat) && (isReady(chat) || isOnGithub(chat))) return PULLS[chat.pull.state].dot;
   return isDone(chat) ? 'stopped' : chat.status;
 }
@@ -506,7 +509,7 @@ class ChatPane {
     const result = [];
     if (turn.tools[0] === message) {
       const chat = chatById(this.chatId);
-      const busy = turn === turns[turns.length - 1] && isOpen(chat) && (isWaiting(chat) ? 'Wants to run a command' : 'Working');
+      const busy = turn === turns[turns.length - 1] && (isWaiting(chat) ? 'Wants to run a command' : isBusy(chat) && 'Working');
       const card = this.keep(`steps-${message.id}`, [turn.tools.length, busy, turn.answered, this.unfolded.has(message.id)],
         () => this.stepsNode(turn, calls, busy));
       if (card) result.push(card);
@@ -519,6 +522,12 @@ class ChatPane {
       return message.meta.ok && message.meta.name === 'update_overview' ? h('div', { class: 'projects-aside' }, 'Project overview updated') : null;
     });
     if (shown) result.push(shown);
+    if (message.meta.ask) {
+      const reply = this.messages.find(item => item.id > message.id && item.role === 'user');
+      result.push(this.keep(`ask-${message.id}`, [reply?.id], () => (reply
+        ? answeredNode(message.meta.ask, reply.meta.answer_to === message.id && reply.content)
+        : askNode(this.chatId, { message_id: message.id, ...message.meta.ask }))));
+    }
     return result;
   }
 
@@ -715,8 +724,41 @@ function shownFile(file) {
   return h('button', { type: 'button', class: 'projects-card is-large', title: file.name, onclick: () => openFile(file) }, filePreview(file, true));
 }
 
+// ── A question with buttons ──
+
+function askNode(chatId, ask, thread = null) {
+  const answer = option => attempt(async () => {
+    const buttons = [...node.querySelectorAll('.projects-ask-option')];
+    buttons.forEach(item => { item.disabled = true; });
+    try {
+      await api(`/chats/${chatId}/answer`, 'POST', { message_id: ask.message_id, option });
+    } catch (error) {
+      buttons.forEach(item => { item.disabled = false; });
+      throw error;
+    } finally {
+      await refresh();
+    }
+  });
+  const node = h('div', { class: 'projects-ask', role: 'group', 'aria-label': ask.question },
+    thread && h('button', { type: 'button', class: 'projects-ask-from', onclick: () => attempt(() => openThread(thread.id)) },
+      statusDot('done'), h('span', {}, h('strong', {}, thread.title), ' asks'), 'Open thread', icon('right', 14)),
+    h('div', { class: 'projects-ask-text' }, ask.question),
+    ask.options.map((option, index) => h('button', {
+      type: 'button', class: `projects-ask-option ${option.recommended ? 'is-advised' : ''}`, onclick: () => answer(index),
+    }, h('span', {}, option.label, option.detail && h('small', {}, option.detail)), option.recommended && h('em', {}, 'Recommended'))),
+    !thread && h('small', {}, 'Or type your own answer below'));
+  return node;
+}
+
+function answeredNode(ask, label) {
+  return h('div', { class: 'projects-ask is-answered' },
+    h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': 'answered' }, icon('check', 18)),
+    h('div', {}, label || 'Answered in your own words', h('small', {}, ask.question)));
+}
+
 function needsLine(chat, why) {
   if (!why) return null;
+  if (chat.question) return askNode(chat.id, chat.question, chat);
   const files = madeFiles().filter(file => file.chat_id === chat.id).slice(0, 4);
   return h('div', { class: 'projects-needs' },
     h('button', { type: 'button', class: 'projects-needs-open', onclick: () => attempt(() => openThread(chat.id)) },
@@ -725,6 +767,7 @@ function needsLine(chat, why) {
 }
 
 function messageNode(message) {
+  if (message.meta.answer_to) return null; // the question shows it
   const pictures = (message.meta.pictures || []).map(({ id, name }) => {
     const file = _files.find(item => item.id === id);
     return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
@@ -1007,8 +1050,9 @@ function threadRow(id) {
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
       const text = isBusy(chat)
         ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
-        : isWaiting(chat) ? commands.wants(chat) : (!isDone(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
-          || chat.summary || chat.error || STATUS_LABELS[chat.status];
+        : isWaiting(chat) ? commands.wants(chat)
+          : (!isDone(chat) && !isAsking(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
+            || (isAsking(chat) ? `Asks: ${chat.question?.question || chat.summary}` : chat.summary) || chat.error || STATUS_LABELS[chat.status];
       now.replaceChildren(...[text].flat());
       now.classList.toggle('is-error', chat.status === 'error');
       model.textContent = `Local, ${chat.model || _project.thread_model || 'no model'}`;

@@ -16,8 +16,10 @@ LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
-# Not finished: busy, or waiting for the user's answer about a command. That last one survives a restart.
-OPEN_STATUSES = (*ACTIVE_STATUSES, "waiting")
+ASKING = "asking"
+WAITING = "waiting"
+# A thread that waits for an answer is not finished, so its work is not sent or merged yet. WAITING is for a command.
+OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING, WAITING)
 
 # The start of the lists of commands that a project always and never allows.
 ALWAYS = ("npm test", "node --check", "node --test", "pytest", "python -m pytest", "git status", "git diff")
@@ -266,7 +268,7 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'waiting' OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",

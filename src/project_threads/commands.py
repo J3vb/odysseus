@@ -17,6 +17,7 @@ from typing import Callable, Optional
 from .box_server import KEY, MAX_SECONDS, SOCKET
 from .git_ops import GitError
 from .pulls import Busy
+from .store import WAITING
 from .tools import ToolError
 
 logger = logging.getLogger(__name__)
@@ -299,7 +300,7 @@ class Commands:
         """The user pressed a button. The thread goes on where it stopped."""
         chat = self._store.get_chat(chat_id)
         asked = self.asked(chat)
-        if chat["status"] != "waiting" or asked["id"] != question or asked.get("answer"):
+        if chat["status"] != WAITING or asked["id"] != question or asked.get("answer"):
             raise GitError("This question is already answered")
         if self._runner.is_working(chat_id):
             raise Busy("This thread is still busy. Try again.")

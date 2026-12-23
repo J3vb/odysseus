@@ -402,6 +402,28 @@ async def test_message_or_stop_instead_of_an_answer(thread):
 
 
 @needs_box
+async def test_command_and_question_in_one_answer(thread):
+    runner, project, fake = thread
+    options = [{"label": "Yes"}, {"label": "No"}]
+    fake.script["thread"] = [[{"type": "tool_calls", "calls": [
+        {"id": "a", "name": "run_command", "arguments": json.dumps({"command": "touch one.txt"})},
+        {"id": "b", "name": "ask_user", "arguments": json.dumps({"question": "Go on?", "options": options})},
+        {"id": "c", "name": "run_command", "arguments": json.dumps({"command": "touch two.txt"})}]}], [{"delta": "Done"}]]
+    chat_id = runner.start_thread(project, "Both", "do it")["id"]
+    await settle(runner)
+    chat = runner.store.get_chat(chat_id)
+    assert chat["status"] == "waiting" and runner.question(chat_id) is None
+    runner.commands.answer(project, chat_id, runner.commands.asked(chat)["id"], "once")
+    await settle(runner)
+    chat, question = runner.store.get_chat(chat_id), runner.question(chat_id)
+    assert chat["status"] == "asking" and question["question"] == "Go on?"
+    assert [item["path"] for item in (await runner.changes(chat))["files"]] == ["one.txt"]
+    runner.answer(chat_id, question["message_id"], 0)
+    await settle(runner)
+    assert runner.store.get_chat(chat_id)["status"] == "done" and len(fake.requests) == 2
+
+
+@needs_box
 async def test_settings_of_the_project_count(thread):
     runner, project, fake = thread
     runner.store.update_project(project["id"], commands_ask=0)
