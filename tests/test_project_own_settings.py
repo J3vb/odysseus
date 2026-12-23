@@ -111,10 +111,11 @@ async def test_new_instructions_are_shown_in_full_first(app):
 
 
 @pytest.mark.asyncio
-async def test_an_answer_that_read_a_file_asks_first(app):
+@pytest.mark.parametrize("read", [call("read_file", path="app.py"), call("search_chat", text="answer")])
+async def test_an_answer_that_read_other_text_asks_first(app, read):
     runner, project, fake = app
     main = main_of(runner, project)
-    fake.script["main"] = [[call("list_files")], [call("read_file", path="app.py")],
+    fake.script["main"] = [[call("list_files")], [read],
                            [call("change_setting", setting="thread thinking", value="off")]]
     await ask(runner, main)
     assert runner.settings.question(main_of(runner, project))["title"] == "Change this? Thinking for new threads"

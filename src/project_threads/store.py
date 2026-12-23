@@ -199,6 +199,9 @@ _ADDED_COLUMNS = (
     ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "restarts", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
+    ("chats", "recap", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "recap_until", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "short_until", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -277,12 +280,18 @@ def find_secret(text: str, known: Iterable[str] = ()) -> bool:
         any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
-def redact(text: str, known: Iterable[str] = ()) -> str:
+def hide_keys(text: str, known: Iterable[str] = ()) -> str:
+    """Only the sure cases, so code stays readable."""
     for value in known:
         if value and len(value) >= 6:
             text = text.replace(value, "***")
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("***", text)
+    return text
+
+
+def redact(text: str, known: Iterable[str] = ()) -> str:
+    text = hide_keys(text, known)
     return _SECRET_ASSIGNMENT.sub(lambda match: match.group(1) + "***", text)
 
 

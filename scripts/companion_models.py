@@ -56,7 +56,9 @@ RUNTIME = ("msvcp140*.dll", "vcruntime140*.dll", "concrt140.dll", "vccorlib140.d
 RUNTIME_PAGE = "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
 IN_MEMORY = ("loaded", "loading")
 # Without a limit llama.cpp keeps up to 8 GB of old conversations for each model.
-OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on", "cache-ram": 2048}
+# A checkpoint of Qwen4 takes 68 MB. With the 32 that llama.cpp keeps by itself, one conversation fills that whole memory,
+# so two chats that take turns push each other out and are read again from the start every time.
+OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on", "cache-ram": 2048, "ctx-checkpoints": 8}
 GPU_FREE = re.compile(r"\(\d+ MiB, (\d+) MiB free\)")
 # What Hermes found to work well for a model is worth keeping. Paths and sizes are not.
 HERMES_OPTIONS = {
