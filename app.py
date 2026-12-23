@@ -854,12 +854,30 @@ from routes.project_thread_routes import setup_project_thread_routes
 project_thread_router = setup_project_thread_routes()
 app.include_router(project_thread_router)
 
+from routes.project_voice_routes import setup_project_voice_routes
+project_voice_router = setup_project_voice_routes(project_thread_router.runner)
+app.include_router(project_voice_router)
+
+from routes.laptop_projects_routes import setup_laptop_projects_routes
+app.include_router(setup_laptop_projects_routes(project_thread_router.laptop_news))
+
 # Hardware model fitting (cookbook "What Fits?" tab)
 from routes.hwfit_routes import setup_hwfit_routes
 app.include_router(setup_hwfit_routes())
 
 from routes.laptop_meter_routes import setup_laptop_meter_routes
 app.include_router(setup_laptop_meter_routes())
+
+from routes.laptop_models_routes import setup_laptop_models_routes
+app.include_router(setup_laptop_models_routes())
+
+from routes.usage_storage_routes import default_usage, setup_usage_storage_routes
+local_usage = default_usage()
+app.include_router(setup_usage_storage_routes(local_usage, project_thread_router.runner))
+
+from routes.odysseus_update_routes import default_updates, setup_odysseus_update_routes
+odysseus_updates = default_updates(research_handler)
+app.include_router(setup_odysseus_update_routes(odysseus_updates))
 
 # Model A/B Comparison
 from routes.compare.compare_routes import setup_compare_routes
@@ -1391,6 +1409,9 @@ async def _startup_event():
     # removes the feature.
     from src.cookbook_serve_lifecycle import cookbook_serve_lifecycle_loop
     _startup_tasks.append(asyncio.create_task(cookbook_serve_lifecycle_loop()))
+    _startup_tasks.append(asyncio.create_task(odysseus_updates.watch()))
+    _startup_tasks.append(asyncio.create_task(local_usage.watch()))
+    _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
     # containment grants, and stop trusting background-job records whose pid the
@@ -1405,6 +1426,7 @@ async def _startup_event():
 async def _shutdown_event():
     logger.info("Application shutting down...")
     try:
+        await project_voice_router.stop_talking()
         await project_thread_router.stop_running_work()
     except Exception as e:
         logger.warning(f"Project threads shutdown error: {e}")

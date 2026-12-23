@@ -1,4 +1,6 @@
-"""The only tools a project chat has. There is no shell, network, mail or settings tool here."""
+"""The only tools a project chat has. There is no mail or settings tool here.
+
+Commands are in commands.py, the internet is in web.py."""
 from __future__ import annotations
 
 import json
@@ -16,10 +18,20 @@ _MAX_OUTPUT_CHARS = 16_000
 _MAX_LINES = 400
 _MAX_ENTRIES = 500
 _MAX_HITS = 100
+_MAX_HITS_PER_FILE = 5
+_MAX_NAMES = 30
 SHOWN_KINDS = {".svg": "image", ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
                ".webp": "image", ".html": "page"}
 _MAX_SHOWN_BYTES = 10_000_000
 _ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+_MAX_STEPS = 12
+_MAX_STEP_CHARS = 120
+_MAX_QUESTION_CHARS = 300
+_MAX_LABEL_CHARS = 80
+_MAX_DETAIL_CHARS = 200
+_STEP_STATES = {"done": "done", "completed": "done", "doing": "doing", "in_progress": "doing", "running": "doing"}
 
 
 class ToolError(ValueError):
@@ -44,7 +56,8 @@ READ_TOOLS = [
         "path": _text("File relative to the project"),
         "start_line": {"type": "integer", "description": "First line, starting at 1"},
         "line_count": {"type": "integer", "description": f"At most {_MAX_LINES}"}}, ("path",)),
-    _schema("search_files", "Find lines that contain a literal text. Upper and lower case are the same.", {
+    _schema("search_files", "Find files with a text in their name and lines that contain that text. "
+            "The text is literal. Upper and lower case are the same.", {
         "text": _text("Text to find"),
         "path": _text("Only search in this file or folder")}, ("text",)),
 ]
@@ -64,10 +77,31 @@ WRITE_TOOLS = [
 SHOW_TOOLS = [
     _schema("show_file", "Show a picture or a page to the user next to the chat. This is not part of the code. "
             "Give the content of a new .svg or .html file, or the path of an existing picture or page in the project. "
-            "A page must be one file with its styles inside. Scripts and links to other sites do not work.", {
+            "A page must be one file with its styles and scripts inside. The small preview stands still, the scripts run "
+            "when the user opens the page. It has no internet.", {
         "name": _text("File name with extension, such as sketch.svg"),
         "content": _text("The full content of a new .svg or .html file"),
         "path": _text("Or a file in the project to show")}, ("name",)),
+]
+
+STEP_TOOLS = [
+    _schema("update_steps", "Show the user your plan as a short list that is ticked off. Send the full list every time.", {
+        "steps": {"type": "array", "items": {
+            "type": "object", "required": ["text", "status"], "properties": {
+                "text": _text("A few plain words, in the language of the task, without names of tools"),
+                "status": {"type": "string", "enum": ["done", "doing", "todo"]}}}}}, ("steps",)),
+]
+
+ASK_TOOLS = [
+    _schema("ask_user", "Ask the user one question with two to four answers to choose from, shown as buttons. "
+            "Your work stops until the user answers, so call no other tool after it. The user can also type an own answer.", {
+        "question": _text("One short question, in the language of the user"),
+        "options": {"type": "array", "items": {
+            "type": "object", "required": ["label"], "properties": {
+                "label": _text("The answer in a few words"),
+                "detail": _text("One short sentence: what happens with this choice"),
+                "recommended": {"type": "boolean", "description": "true for the one answer that you advise"}}}}},
+            ("question", "options")),
 ]
 
 MAIN_TOOLS = [
@@ -75,12 +109,65 @@ MAIN_TOOLS = [
             "The thread sees only the task text, so write everything it needs in there.", {
         "title": _text("Short title"),
         "task": _text("Complete task, with the files, the wanted result and any limits")}, ("title", "task")),
+    _schema("message_thread", "Send a message to a thread that already exists: more work on the same task, a correction or an answer. "
+            "The thread knows its own work, but not this chat. It reads the message at its next step when it is working.", {
+        "thread_id": _text("Id from list_threads"),
+        "message": _text("Everything the thread needs to know, written for the thread")}, ("thread_id", "message")),
+    _schema("stop_thread", "Stop a thread that is working. Its work so far is kept. Only when the user asks for it.", {
+        "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("list_threads", "Show all threads of this project with their status.", {}, ()),
     _schema("read_thread", "Read the task, the last answer and the changed files of one thread.", {
         "thread_id": _text("Id from list_threads")}, ("thread_id",)),
     _schema("update_overview", "Replace the project overview. Every chat of the project reads it.", {
         "overview": _text("One page with the goal, the decisions and the current state")}, ("overview",)),
 ]
+
+
+def clean_steps(steps: Any) -> list[dict]:
+    """The plan of a thread. A local model does not always follow the form exactly."""
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except ValueError as exc:
+            raise ToolError("steps must be a list") from exc
+    if not isinstance(steps, list):
+        raise ToolError("steps must be a list")
+    result = []
+    for step in steps:
+        step = step if isinstance(step, dict) else {"text": step}
+        text = " ".join(str(step.get("text") or "").split())[:_MAX_STEP_CHARS]
+        status = str(step.get("status") or "").strip().lower().replace(" ", "_")
+        if text:
+            result.append({"text": text, "status": _STEP_STATES.get(status, "todo")})
+    if not result:
+        raise ToolError("Give at least one step with a text")
+    if len(result) > _MAX_STEPS:
+        raise ToolError(f"Use at most {_MAX_STEPS} steps")
+    return result
+
+
+def clean_question(question: Any, options: Any) -> dict:
+    """A question with its buttons. A local model does not always follow the form exactly."""
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except ValueError as exc:
+            raise ToolError("options must be a list") from exc
+    if not isinstance(question, str) or not question.strip():
+        raise ToolError("question is required")
+    if not isinstance(options, list):
+        raise ToolError("options must be a list")
+    result: list[dict] = []
+    for option in options:
+        option = option if isinstance(option, dict) else {"label": option}
+        label = " ".join(str(option.get("label") or "").split())[:_MAX_LABEL_CHARS]
+        if label and label not in [item["label"] for item in result]:
+            advised = str(option.get("recommended")).lower() == "true" and not any(item["recommended"] for item in result)
+            result.append({"label": label, "detail": " ".join(str(option.get("detail") or "").split())[:_MAX_DETAIL_CHARS],
+                           "recommended": advised})
+    if not 2 <= len(result) <= 4:
+        raise ToolError("Give two to four different options, each with a label")
+    return {"question": " ".join(question.split())[:_MAX_QUESTION_CHARS], "options": result}
 
 
 def parse_arguments(raw: Any) -> dict:
@@ -195,8 +282,27 @@ class FileTools:
             self.root, "-c", "core.quotepath=false", "grep", "-nIiF", "--untracked", "--no-color", "-e", text,
             "--", relative, ok_codes=(0, 1))
         hits = [line[:300] for line in result.stdout.splitlines() if not _is_blocked_name(line.split(":", 1)[0])]
-        extra = len(hits) - _MAX_HITS
-        return "\n".join(hits[:_MAX_HITS] + ([f"[{extra} more]"] if extra > 0 else [])) or "[nothing found]"
+        found = len(hits)
+        if found > _MAX_HITS:
+            per_file: dict[str, int] = {}
+            kept = []
+            for line in hits:
+                name = line.split(":", 1)[0]
+                per_file[name] = per_file.get(name, 0) + 1
+                if per_file[name] <= _MAX_HITS_PER_FILE:
+                    kept.append(line)
+            hits = kept[:_MAX_HITS]
+        listing = self._git.out(
+            self.root, "-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard", "--", relative)
+        names = sorted(name for name in listing.splitlines()
+                       if text.strip().casefold() in name.casefold() and not _is_blocked_name(name))
+        lines = [f"[file name] {name}" for name in names[:_MAX_NAMES]]
+        if len(names) > _MAX_NAMES:
+            lines.append(f"[{len(names) - _MAX_NAMES} more file names]")
+        lines += hits
+        if found > len(hits):
+            lines.append(f"[{found - len(hits)} more lines, search in one folder to see them]")
+        return "\n".join(lines) or "[nothing found]"
 
     def _write(self, full: str, content: str) -> None:
         if len(content) > _MAX_WRITE_CHARS:

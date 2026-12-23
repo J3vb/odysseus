@@ -42,6 +42,15 @@ Klaar: je ziet het icoontje naast de klok verschijnen.
 - **Rechtsklikken op het icoon**: toont een menu met dezelfde cijfers plus de
   knoppen "Open Odysseus" en "Stop Odysseus Companion".
 
+- **Meldingen**: is een thread in Projects klaar, gestopt of moet je iets kiezen,
+  dan toont Windows een melding. Een klik opent die thread. Je krijgt er geen als
+  je de thread al open op je scherm hebt.
+- **Wakker houden**: zolang er een thread werkt en de laptop aan de stroom hangt,
+  valt hij niet in slaap. Het scherm mag wel uit. Doe je de laptop dicht, dan
+  slaapt hij toch.
+
+Beide zet je aan of uit in Odysseus, bij Settings, System, Laptop.
+
 De meter meet door totdat je hem stopt. Er is maar één exemplar tegelijk actief;
 een tweede start stopt zichzelf.
 
