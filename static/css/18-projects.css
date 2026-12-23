@@ -133,6 +133,8 @@ body.projects-open .chat-container { display: none; }
   border-radius: 12px;
   background: color-mix(in srgb, var(--fg) 12%, var(--bg));
 }
+.projects-message.is-waiting { opacity: 0.7; border: 1px dashed var(--border); }
+.projects-from-main { margin-bottom: 3px; font-size: 12px; opacity: 0.72; }
 .projects-needs { display: flex; flex-direction: column; gap: 8px; }
 .projects-needs-open {
   display: flex;

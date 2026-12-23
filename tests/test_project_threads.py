@@ -360,6 +360,94 @@ async def test_usage_summary_and_shown_files(setup):
     assert runner.store.usage(project["id"])
 
 
+async def test_a_message_during_the_work_is_read_at_the_next_step(setup):
+    runner, project, fake = setup
+
+    def look(_messages):
+        assert runner.tell(chat["id"], "Use blue", pictures=[("a.png", b"\x89PNG\r\n\x1a\nx")]) is None
+        assert json.loads(runner.store.get_chat(chat["id"])["inbox"])[0]["text"] == "Use blue"
+        return [call("write_file", path="a.txt", content="red")]
+
+    def finish(messages):
+        assert messages[-2]["role"] == "tool"
+        assert "Use blue" in str(messages[-1]["content"])
+        runner.tell(chat["id"], "And a title")
+        return [{"delta": "It is blue."}]
+
+    def again(messages):
+        assert messages[-2] == {"role": "assistant", "content": "It is blue."}
+        assert messages[-1]["content"] == "And a title"
+        return [{"delta": "It has a title."}]
+
+    fake.script["thread"] = [look, finish, again]
+    chat = runner.start_thread(project, "Colour", "Make it red")
+    await settle(runner)
+    done = runner.store.get_chat(chat["id"])
+    assert (done["status"], done["summary"], done["inbox"]) == ("done", "It has a title.", "[]")
+    assert [(m["content"], m["meta"].get("during")) for m in runner.store.list_messages(chat["id"]) if m["role"] == "user"] == [
+        ("Make it red", None), ("Use blue", True), ("And a title", None)]
+    reports = [m for m in runner.store.list_messages(runner.store.main_chat(project["id"])["id"]) if m["role"] == "report"]
+    assert len(reports) == 1
+
+
+async def test_a_message_that_comes_after_the_last_step_starts_the_chat_again(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[{"delta": "First."}], [{"delta": "Second."}]]
+    chat = runner.start_thread(project, "Late", "x")
+    commit = runner._finish
+
+    def late(current, status, text=""):
+        commit(current, status, text)
+        if text == "First.":
+            assert runner.tell(chat["id"], "One more") is None
+
+    runner._finish = late
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["summary"] == "Second."
+
+
+async def test_too_many_waiting_messages_are_refused_and_a_restart_keeps_them(setup):
+    runner, project, fake = setup
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "ok"}]]
+    chat = runner.start_thread(project, "T", "x")
+    for index in range(10):
+        runner.tell(chat["id"], f"m{index}")
+    with pytest.raises(Busy, match="10 messages"):
+        runner.tell(chat["id"], "m10")
+    runner.recover()
+    assert runner.store.get_chat(chat["id"])["inbox"] == "[]"
+    assert len([m for m in runner.store.list_messages(chat["id"]) if m["role"] == "user"]) == 11
+    await runner.stop(chat["id"])
+
+
+async def test_main_chat_talks_with_an_existing_thread_and_stops_it(setup):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["thread"] = [[{"delta": "Red."}], [{"delta": "Blue."}]]
+    chat = runner.start_thread(project, "Colour", "x")
+    await settle(runner)
+    fake.script["main"] = [[call("message_thread", thread_id=chat["id"], message="Make it blue")], [{"delta": "Passed on."}]]
+    runner.send(main, "Blue please")
+    await settle(runner)
+    result = next(m for m in runner.store.list_messages(main) if m["role"] == "tool")
+    assert result["content"].startswith(f"Sent to the thread with id {chat['id']}. It goes on")
+    sent = [messages for kind, messages, _ in fake.requests if kind == "thread"][-1][-1]
+    assert sent == {"role": "user", "content": "[From the main chat of this project.]\nMake it blue"}
+    assert runner.store.get_chat(chat["id"])["summary"] == "Blue."
+
+    with pytest.raises(ToolError, match="not working"):
+        await runner._main_tool(project, "stop_thread", {"thread_id": chat["id"]})
+    fake.gate = asyncio.Event()
+    fake.script["thread"] = [[{"delta": "never"}]]
+    runner.send(chat["id"], "again")
+    assert "Its work so far is kept" in await runner._main_tool(project, "stop_thread", {"thread_id": chat["id"]})
+    assert runner.store.get_chat(chat["id"])["status"] == "stopped"
+    runner.store.update_chat(chat["id"], status="asking")
+    with pytest.raises(ToolError, match="waits for the user"):
+        await runner._main_tool(project, "message_thread", {"thread_id": chat["id"], "message": "x"})
+
+
 async def test_two_threads_at_once_and_stop_keeps_work(setup):
     runner, project, fake = setup
     fake.gate = asyncio.Event()
@@ -371,11 +459,13 @@ async def test_two_threads_at_once_and_stop_keeps_work(setup):
     assert [runner.store.get_chat(t["id"])["status"] for t in threads] == ["running", "running", "queued"]
     with pytest.raises(Busy):
         runner.send(threads[0]["id"], "more")
+    assert runner.tell(threads[0]["id"], "more") is None
     with open(os.path.join(runner.clone_path(threads[0]), "half.txt"), "w") as handle:
         handle.write("half")
     await runner.stop(threads[0]["id"])
     stopped = runner.store.get_chat(threads[0]["id"])
-    assert stopped["status"] == "stopped"
+    assert (stopped["status"], stopped["inbox"]) == ("stopped", "[]")
+    assert [m["content"] for m in runner.store.list_messages(stopped["id"]) if m["role"] == "user"] == ["x", "more"]
     assert [item["path"] for item in (await runner.changes(stopped))["files"]] == ["half.txt"]
     fake.gate.set()
     await settle(runner)
