@@ -38,6 +38,8 @@ def write_gguf(path, size=0, **settings):
         body += text(key)
         if isinstance(value, str):
             body += struct.pack("<I", 8) + text(value)
+        elif isinstance(value, list) and isinstance(value[0], bool):
+            body += struct.pack("<IIQ", 9, 7, len(value)) + bytes(value)
         elif isinstance(value, list):
             body += struct.pack("<IIQ", 9, 4, len(value)) + struct.pack(f"<{len(value)}I", *value)
         else:
@@ -100,9 +102,9 @@ def models(tmp_path):
         tmp_path / "hermes",
         server,
         lambda: 40 * GB - sum(sizes(made, name) for name in server.loaded),
-        lambda: {"total_mb": 64000, "used_mb": 4000},
     )
     engine(made, 100)
+    made.engine.gpu_free = lambda build: 110000
     return made
 
 
@@ -139,6 +141,26 @@ def test_large_parts_stay_on_disk(tmp_path):
 def test_layers_with_their_own_number_of_heads(tmp_path):
     write_gguf(tmp_path / "a.gguf", llama__attention__head_count_kv=[4, 0, 2])
     assert gguf.needs([tmp_path / "a.gguf"])["per_token"] == round(6 * 256 * 34 / 32)
+
+
+def test_layers_without_a_conversation_are_not_counted(tmp_path):
+    drafts = {"llama__block_count": 41, "llama__nextn_predict_layers": 1}
+    every = {"llama__full_attention_interval": 4, **drafts}
+    write_gguf(tmp_path / "a.gguf", **every)
+    assert gguf.needs([tmp_path / "a.gguf"])["per_token"] == round(11 * 4 * 256 * 34 / 32)
+    recurrent = [index % 4 != 3 and index != 40 for index in range(41)]
+    write_gguf(tmp_path / "b.gguf", llama__attention__recurrent_layers=recurrent, **drafts)
+    assert gguf.needs([tmp_path / "b.gguf"])["per_token"] == round(11 * 4 * 256 * 34 / 32)
+
+
+def test_estimate_is_close_to_what_was_measured(models):
+    measured = {"A": (20_516_000_000, 902_822_144, 11968, 262144, 29.6e9, 31.3e9)}
+    measured["B"] = (639_447_744, 0, 60928, 32768, 3.9e9, 4.5e9)
+    for name, (resident, extra, per_token, context, low, high) in measured.items():
+        need = {"resident": resident, "per_token": per_token}
+        files = [{"name": "mmproj-a.gguf", "size": extra}]
+        entry = {"need": need, "files": files, "context": context}
+        assert low <= models.library.memory(name, entry) <= high
 
 
 def test_other_files_are_refused(tmp_path):
@@ -212,13 +234,31 @@ def test_cancelled_download_does_not_start(models):
     assert models.library.all()["A"]["status"] == "cancelled"
 
 
+def test_stopped_download_shows_what_is_there(models, monkeypatch):
+    have(models, "A", status="downloading")
+    (models.library.folder / "A" / "A.gguf").rename(models.library.folder / "A" / "A.gguf.part")
+
+    def stop(*_):
+        raise companion.Cancelled
+
+    monkeypatch.setattr(companion, "download", stop)
+    models.fetch("A")
+    assert models.library.all()["A"]["progress"] == {"done": GB, "total": GB, "seconds_left": None}
+
+
+def test_one_model_at_a_time_when_the_gpu_is_unknown(models):
+    models.engine.gpu_free = lambda build: None
+    models.handle({"action": "start"})
+    assert models.server.margin is None
+
+
 def test_two_models_that_fit_are_loaded_together(models):
     have(models, "A")
     have(models, "B")
     models.handle({"action": "load", "model": "A"})
     models.handle({"action": "load", "model": "B"})
     assert models.server.loaded == ["A", "B"]
-    assert models.server.margin == 60000 - 36 * 1024
+    assert models.server.margin == 110000 - (36 - 3) * 1024 * 5 // 6
 
 
 def test_model_that_does_not_fit_next_to_another_replaces_it(models, monkeypatch):
@@ -234,7 +274,7 @@ def test_model_that_never_fits_says_so(models, monkeypatch):
     monkeypatch.setattr(gguf, "LAZY_BYTES", 100 * GB)
     have(models, "A", 50 * GB)
     models.handle({"action": "load", "model": "A"})
-    assert "needs 52 GB of memory and 40 GB is free" in models.state()["error"]
+    assert "needs 62 GB of memory and 40 GB is free" in models.state()["error"]
     assert not models.server.loaded
 
 
@@ -334,6 +374,16 @@ def test_engine_is_unpacked_into_one_folder(tmp_path, monkeypatch):
     assert [path.name for path in (tmp_path / "engine").iterdir()] == ["300"]
 
 
+def test_free_memory_is_read_from_llama_cpp(tmp_path, monkeypatch):
+    lines = b"Available devices:\r\n  CUDA0: RTX (6144-core GPU) (112363 MiB, 112163 MiB free)\r\n"
+    answer = companion.subprocess.CompletedProcess([], 0, lines)
+    monkeypatch.setattr(companion.subprocess, "run", lambda *_, **__: answer)
+    made = companion.Engine(tmp_path)
+    assert made.gpu_free(5) == 112163
+    answer.stdout = b"Available devices:"
+    assert made.gpu_free(5) is None
+
+
 def test_missing_microsoft_files_are_explained(tmp_path, monkeypatch):
     monkeypatch.setenv("SYSTEMROOT", str(tmp_path))
     with pytest.raises(companion.ModelError, match="Microsoft"):
@@ -358,7 +408,10 @@ def test_server_is_started_without_secrets(tmp_path, monkeypatch):
     made = companion.Engine(tmp_path)
     server = companion.Server(tmp_path, made, "secret-key", lambda pid: made.program(5))
     monkeypatch.setattr(server, "models", lambda: {})
+    server.start(5)
+    assert seen["command"][seen["command"].index("--models-max") + 1] == "1"
     server.start(5, 1000)
+    assert seen["command"][seen["command"].index("--models-memory-margin") + 1] == "1000"
     assert "OPENAI_API_KEY" not in seen["env"]
     assert "secret-key" not in " ".join(seen["command"])
     assert (tmp_path / "server.key").read_bytes() == b"secret-key"

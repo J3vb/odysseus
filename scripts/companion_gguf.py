@@ -76,6 +76,14 @@ def read_header(path):
     return settings, [end - start for start, end in zip(sorted(starts), ends, strict=True)]
 
 
+def overhead(resident):
+    """Return what llama.cpp takes on top of the model and the conversation.
+
+    Measured on an RTX Spark: 1.3 GB for a model of 0.6 GB, 4 to 5 GB for one of 20 GB.
+    """
+    return OVERHEAD_BYTES + resident // 5
+
+
 def needs(files):
     """Work out the memory for the model itself and for each word of the conversation."""
     settings, resident = {}, 0
@@ -94,19 +102,25 @@ def needs(files):
     most_heads = max(heads, default=0) if isinstance(heads, list) else heads
     width = setting("embedding_length") // most_heads if most_heads else 0
     values = setting("attention.key_length", width) + setting("attention.value_length", width)
+    # Some models remember the conversation in only a few of their layers.
+    drafts, every = setting("nextn_predict_layers"), setting("full_attention_interval")
+    if recurrent := setting("attention.recurrent_layers"):
+        layers = recurrent.count(False)
+    elif every:
+        layers = (layers - drafts) // every + drafts
     total = sum(shared) if isinstance(shared, list) else shared * layers
     return {
         "resident": resident,
         "per_token": round(total * values * CACHE_BYTES),
         "longest": setting("context_length"),
-        "drafts": bool(setting("nextn_predict_layers")),
+        "drafts": bool(drafts),
     }
 
 
 def context_size(need, extra, room):
     """Choose the longest conversation that fits in the room that is left."""
     longest = need["longest"] or CONTEXTS[-1]
-    left = room - need["resident"] - extra - OVERHEAD_BYTES
+    left = room - need["resident"] - extra - overhead(need["resident"])
     for size in CONTEXTS:
         if size <= longest and size * need["per_token"] <= left:
             return size
