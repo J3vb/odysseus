@@ -315,6 +315,16 @@ class FileTools:
         return " Note: .gitignore excludes this file, so it will not be part of the result." \
             if self._git.is_ignored(self.root, relative) else ""
 
+    def put(self, path: str, content: bytes) -> str:
+        """Write a file that is not made by the model, such as a picture."""
+        full, relative = self._resolve(path)
+        if os.path.exists(full):
+            raise ToolError(f"{relative} already exists")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as handle:
+            handle.write(content)
+        return f"Copied to {relative}.{self._note(relative)}"
+
     def write_file(self, path: str, content: str) -> str:
         full, relative = self._resolve(path)
         if os.path.isdir(full):
