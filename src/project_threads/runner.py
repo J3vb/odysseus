@@ -463,12 +463,12 @@ class Runner:
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
-        can_run = kind == "thread" and await self.commands.available(project)
+        can_run = await self.commands.available(project)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
         seen: dict[str, int] = {}
-        if can_run:
+        if can_run and kind == "thread":
             schemas = [*schemas, RUN_COMMAND]
             await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
         open_calls, text = self.commands.open_calls(chat), ""
@@ -488,6 +488,8 @@ class Runner:
                 documents = self.store.list_documents(project["id"])
                 if documents:
                     extra.append(library.prompt_part(documents))
+                if can_run:
+                    extra += self.commands.home.prompt(project, kind)
                 tools = schemas + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
                     self.pictures.schemas(kind))
                 system = {"role": "system", "content": context.system_prompt(project, kind, can_run, extra)}
@@ -582,7 +584,7 @@ class Runner:
     def known_secrets(self) -> tuple[str, ...]:
         try:
             from src.secret_storage import decrypt
-            logins = tuple(decrypt(secret) for secret in self.store.github_secrets())
+            logins = tuple(decrypt(secret) for secret in (*self.store.github_secrets(), *self.store.all_project_keys()))
             return (*models.known_secrets(), *logins)
         except Exception:
             logger.warning("Could not read the model keys for the log filter", exc_info=True)

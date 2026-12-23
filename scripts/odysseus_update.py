@@ -26,7 +26,7 @@ BRANCH = "custom"
 FETCHED = "refs/odysseus-update/latest"
 SERVICE = "odysseus"
 # These run the commands of threads in Projects. Odysseus works without them.
-BOXES = ("thread-commands", "thread-commands-online")
+BOXES = ("thread-commands", "thread-commands-online", "thread-home-gate", "thread-commands-home")
 STATE_FILE = "odysseus-update.json"
 LOG_FILE = "odysseus-update.log"
 BACKUPS_KEPT = 3
@@ -355,7 +355,7 @@ class Updater:
             if not names:
                 return
             # Docker would make a missing folder as root, and then the commands cannot use it.
-            for name in ("", "threads", "run", "run/offline", "run/online"):
+            for name in ("", "threads", "run", "run/offline", "run/online", "run/home", "run/gate"):
                 folder = self.data / "project_threads" / name
                 if folder.is_symlink():
                     raise UpdateError(f"{folder} is a link.")

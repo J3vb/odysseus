@@ -112,5 +112,50 @@ services:
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
       - ${APP_DATA_DIR:-./data}/project_threads/run/online:/run/box
 
+  # For a project where the user switched on the network at home. The commands run in thread-commands-home, which has
+  # the network of thread-home-gate. That one leaves open only the addresses that the user chose, and no internet.
+  # See src/project_threads/home_gate.py.
+  thread-home-gate:
+    image: *image
+    entrypoint: ["python", "-I", "/box/home_gate.py", "/run/gate/addresses.json"]
+    command: []
+    user: "0:0"
+    working_dir: /
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      # The list of addresses belongs to the user of Odysseus.
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 16
+    mem_limit: 128m
+    stop_grace_period: 1s
+    restart: unless-stopped
+    # An address where nothing answers, so a command cannot ask the internet for names.
+    dns:
+      - 192.0.2.1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - thread-home
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/run/gate:/run/gate:ro
+
+  thread-commands-home:
+    <<: *thread-commands
+    entrypoint: ["python", "-I", "/box/box_server.py", "/app/data/project_threads/threads", "/run/box", "home"]
+    network_mode: "service:thread-home-gate"
+    depends_on:
+      - thread-home-gate
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/run/home:/run/box
+
 networks:
+  thread-home:
+    enable_ipv6: false
   thread-commands:

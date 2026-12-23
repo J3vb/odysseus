@@ -138,6 +138,16 @@ CREATE TABLE IF NOT EXISTS github_logins (
     secret TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS home_addresses (
+    address TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_keys (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    PRIMARY KEY (project_id, name)
+);
 """
 
 # Columns that came later. A database from before gets them when it is opened.
@@ -153,6 +163,7 @@ _ADDED_COLUMNS = (
     ("projects", "commands_ask", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
+    ("projects", "commands_home", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
@@ -354,6 +365,7 @@ class Store:
         documents = [item["id"] for item in self.list_documents(project_id)]
         with self._db() as db:
             db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM project_keys WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM documents WHERE project_id = ?", (project_id,))
@@ -479,6 +491,35 @@ class Store:
     def github_secrets(self) -> list[str]:
         with self._db() as db:
             return [row["secret"] for row in db.execute("SELECT secret FROM github_logins")]
+
+    # The network at home
+
+    def home_addresses(self) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute("SELECT address, name FROM home_addresses ORDER BY rowid")]
+
+    def set_home_addresses(self, items: list[dict]) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM home_addresses")
+            db.executemany("INSERT INTO home_addresses (address, name) VALUES (:address, :name)", items)
+
+    def project_keys(self, project_id: str) -> dict[str, str]:
+        """The names with their encrypted values."""
+        with self._db() as db:
+            return {row["name"]: row["secret"] for row in db.execute(
+                "SELECT name, secret FROM project_keys WHERE project_id = ? ORDER BY name", (project_id,))}
+
+    def save_project_key(self, project_id: str, name: str, secret: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO project_keys (project_id, name, secret) VALUES (?,?,?)", (project_id, name, secret))
+
+    def forget_project_key(self, project_id: str, name: str) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM project_keys WHERE project_id = ? AND name = ?", (project_id, name))
+
+    def all_project_keys(self) -> list[str]:
+        with self._db() as db:
+            return [row["secret"] for row in db.execute("SELECT secret FROM project_keys")]
 
     def forget_pulls(self, project_id: str) -> None:
         """The numbers mean nothing in another repository."""
