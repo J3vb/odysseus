@@ -50,7 +50,7 @@ _ON_FILES = _EXECUTE | _WRITE | _READ | _TRUNCATE
 _LOOK = _EXECUTE | _READ | _LIST
 SYSTEM_FOLDERS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/var/lib", "/var/cache")
 _NO_NEW_PRIVILEGES, _CHILD_SUBREAPER = 38, 36
-_KEYS = "ODYSSEUS_BOX_KEYS"
+_KEYS = "BOX_KEYS"
 _KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 
 
