@@ -17,8 +17,13 @@ _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
 ASKING = "asking"
-# A thread that waits for an answer is not finished, so its work is not sent or merged yet.
-OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING)
+WAITING = "waiting"
+# A thread that waits for an answer is not finished, so its work is not sent or merged yet. WAITING is for a command.
+OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING, WAITING)
+
+# The start of the lists of commands that a project always and never allows.
+ALWAYS = ("npm test", "node --check", "node --test", "pytest", "python -m pytest", "git status", "git diff")
+NEVER = ("git push", "sudo")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -109,6 +114,11 @@ _ADDED_COLUMNS = (
     ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "commands_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_ask", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
+    ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
+    ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -258,7 +268,7 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'asking' OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
@@ -328,6 +338,15 @@ class Store:
         with self._db() as db:
             row = db.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
         return dict(row) if row else None
+
+    def list_threads_with_turn(self) -> list[dict]:
+        """All threads with the name of their project and the number of the last task they got."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT c.*, p.name AS project_name, COALESCE((SELECT m.id FROM messages m WHERE m.chat_id = c.id "
+                "AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS turn "
+                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread'").fetchall()
+        return [dict(row) for row in rows]
 
     def main_chat(self, project_id: str) -> dict:
         return next(chat for chat in self.list_chats(project_id) if chat["kind"] == "main")

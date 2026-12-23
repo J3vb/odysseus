@@ -6,7 +6,9 @@ import base64
 import binascii
 import json
 import os
+import threading
 import uuid
+from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,12 +16,14 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
-from src.project_threads import models
+from src.constants import DATA_DIR, PROJECT_THREADS_DIR
+from src.project_threads import commands, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
+from src.project_threads.laptop import LaptopNews
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
 from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
-from src.project_threads.store import ASKING, OPEN_STATUSES, Store, redact
+from src.project_threads.store import ASKING, OPEN_STATUSES, WAITING, Store, redact
 from src.project_threads.tools import ToolError
 from src.project_threads.web import remember_typed
 from src.tool_security import owner_is_admin_or_single_user
@@ -63,6 +67,18 @@ class MergeRules(BaseModel):
 
 class PullAction(BaseModel):
     action: Literal["retry", "close"]
+
+
+class CommandRules(BaseModel):
+    on: Optional[bool] = None
+    ask: Optional[bool] = None
+    always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+    never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class CommandAnswer(BaseModel):
+    id: str = Field(max_length=64)
+    answer: Literal["once", "always", "no"]
 
 
 class OwnWork(BaseModel):
@@ -119,16 +135,25 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
     pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
+    creating = threading.Lock()
 
     def service() -> Runner:
-        if "runner" not in created:
-            from src.constants import PROJECT_THREADS_DIR
-            target = folder or PROJECT_THREADS_DIR
-            created["runner"] = Runner(Store(target), Git(target))
-            created["runner"].store.prune_log()
-            created["runner"].recover()
-            created["runner"].github_login.clean_up()
-        return created["runner"]
+        with creating:
+            if "runner" not in created:
+                target = folder or PROJECT_THREADS_DIR
+                new = Runner(Store(target), Git(target))
+                new.store.prune_log()
+                new.recover()
+                new.github_login.clean_up()
+                created["runner"] = new
+            return created["runner"]
+
+    def used_store() -> Optional[Store]:
+        """The projects, or None when nobody has used them yet."""
+        used = "runner" in created or os.path.exists(os.path.join(folder or PROJECT_THREADS_DIR, "projects.db"))
+        return service().store if used else None
+
+    laptop_news = LaptopNews(used_store, Path(folder or DATA_DIR))
 
     def user(request: Request) -> str:
         owner = require_user(request)
@@ -157,7 +182,11 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 raise HTTPException(400, "This model is not available on a local model server")
 
     def show_project(project: dict) -> dict:
-        return {**project, "repo_path": shown_folder(project["repo_path"]),
+        always, never = commands.rules_of(project)
+        return {**{key: value for key, value in project.items() if not key.startswith("commands_")},
+                "commands": {"on": bool(project["commands_on"]), "ask": bool(project["commands_ask"]),
+                             "always": always, "never": never},
+                "repo_path": shown_folder(project["repo_path"]),
                 "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
                 "known_checks": json.loads(project["known_checks"]),
                 "ignored_checks": json.loads(project["ignored_checks"])}
@@ -187,6 +216,9 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
         shown["pull"] = show_pull(chat)
+        asked = commands.Commands.asked(chat)
+        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} \
+            if chat["status"] == WAITING and asked else None
         shown["question"] = service().question(chat["id"]) if chat["status"] == ASKING else None
         live = service().live.get(chat["id"])
         shown["live"] = {"activity": live["activity"], "since": live["since"]} if live else None
@@ -387,6 +419,39 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().pulls.wake()
         return show_project(service().store.get_project(project_id))
 
+    @router.get("/projects/{project_id}/commands")
+    async def commands_ready(request: Request, project_id: str):
+        """If commands can run on this computer now, without and with internet."""
+        project_for(request, project_id)
+        boxes = service().commands.boxes
+        return {"ready": await boxes.ready(), "internet_ready": await boxes.ready(internet=True)}
+
+    @router.patch("/projects/{project_id}/commands")
+    async def change_commands(request: Request, project_id: str, body: CommandRules):
+        project_for(request, project_id)
+        fields = {}
+        if body.on is not None:
+            fields["commands_on"] = int(body.on)
+        if body.ask is not None:
+            fields["commands_ask"] = int(body.ask)
+        try:
+            for name in ("always", "never"):
+                if getattr(body, name) is not None:
+                    fields[f"commands_{name}"] = json.dumps(commands.clean_rules(getattr(body, name)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        service().store.update_project(project_id, **fields)
+        return show_project(service().store.get_project(project_id))
+
+    @router.post("/chats/{chat_id}/command")
+    async def answer_command(request: Request, chat_id: str, body: CommandAnswer):
+        project, _ = chat_for(request, chat_id)
+        try:
+            service().commands.answer(project, chat_id, body.id, body.answer)
+        except (Busy, GitError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return show_chat(service().store.get_chat(chat_id))
+
     @router.post("/chats/{chat_id}/pull-request")
     async def pull_request(request: Request, chat_id: str, body: PullAction):
         project, chat = chat_for(request, chat_id)
@@ -544,6 +609,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.get("/chats/{chat_id}/messages")
     async def get_messages(request: Request, chat_id: str, after: int = 0):
         _, chat = chat_for(request, chat_id)
+        if chat["kind"] == "thread":
+            laptop_news.looked_at(chat_id)
         live = service().live.get(chat_id)
         return {"messages": service().store.list_messages(chat_id, after), "chat": show_chat(chat),
                 "text": live["text"] if live else ""}
@@ -604,4 +671,5 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.include_router(router)
     both.include_router(pages)
     both.stop_running_work = stop_running_work
+    both.laptop_news = laptop_news
     return both

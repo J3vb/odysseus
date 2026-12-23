@@ -31,7 +31,7 @@ FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 case "$1 $2" in
 "compose ps") echo container;;
-"compose config") echo image;;
+"compose config") if [ "$3" = --services ]; then cat "$FAKE/services"; else echo image; fi;;
 "compose exec") grep -q broken server.txt && exit 1;;
 "compose up") echo "written by $(cat server.txt)" >> data/chats.txt;;
 "inspect --format") case "$3" in *Restart*) echo 3;; *Running*) echo true;; *) echo false;; esac;;
@@ -63,6 +63,7 @@ def world(tmp_path, monkeypatch):
         folder.mkdir()
     (fake / "docker").write_text(FAKE_DOCKER)
     (fake / "docker").chmod(0o755)
+    (fake / "services").write_text("odysseus\n")
     monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE", str(fake))
     monkeypatch.setenv("BACKUPS", str(tmp_path / "live-backups"))
@@ -208,7 +209,8 @@ def test_local_changes_are_never_overwritten(world):
     state = world.do("install")
     assert state["run"]["message"].endswith("Nothing was changed.")
     assert world.running() == "my own edit"
-    assert not world.calls.exists()
+    calls = world.calls.read_text()
+    assert not any(word in calls for word in ("compose up", "compose stop", "pause", "run --rm"))
     assert "changes that are not on GitHub" in world.do("check")["error"]
 
 
@@ -239,6 +241,32 @@ def test_what_the_container_writes_is_never_trusted(world, tmp_path):
     (data / "odysseus-update.log").symlink_to(outside)
     assert world.do("install")["run"]["to"] == commit
     assert outside.read_text() == "untouched"
+
+
+def test_boxes_for_commands_start_and_never_hold_up_an_update(world):
+    """They get here with an update that was installed by an older updater, so a check starts them too."""
+    names = "thread-commands thread-commands-online"
+    (world.calls.parent / "services").write_text("odysseus\n" + names.replace(" ", "\n") + "\n")
+    world.do("check")
+    assert f"compose up -d --no-deps --pull never {names}" in world.calls.read_text()
+    assert (world.path / "data" / "project_threads" / "run" / "online").is_dir()
+    world.calls.unlink()
+    world.release("two", 11)
+    world.do("check")
+    assert world.do("install")["run"]["status"] == "done"
+    calls = world.calls.read_text()
+    assert calls.index(f"compose stop {names}") < calls.index("pause container")
+    assert calls.index("pull never odysseus") < calls.index(f"--force-recreate {names}")
+
+    # The container can write in the data folder, and Docker would follow a link there.
+    shutil.rmtree(world.path / "data" / "project_threads")
+    (world.path / "data" / "project_threads").symlink_to(world.path)
+    world.calls.unlink()
+    world.release("three", 12)
+    world.do("check")
+    assert world.do("install")["run"]["status"] == "done"
+    assert f"--pull never {names}" not in world.calls.read_text()
+    assert f"--force-recreate {names}" not in world.calls.read_text()
 
 
 # Odysseus Companion

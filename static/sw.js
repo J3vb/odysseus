@@ -171,6 +171,8 @@ const PRECACHE = [
   '/static/js/features/notes/infrastructure/storage.js',
   '/static/js/tasks.js?v=20260914taskmodel1',
   '/static/js/projects.js',
+  '/static/js/laptopProjects.js',
+  '/static/js/projectCommands.js',
   '/static/js/calendar.js?v=20260914emailsource11',
   '/static/js/calendar/utils.js',
   '/static/js/calendar/reminders.js',
