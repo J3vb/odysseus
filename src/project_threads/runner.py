@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import re
 import shutil
 import time
 import uuid
-from typing import AsyncIterator, Callable, Optional
+from typing import AsyncIterator, Callable, Iterable, Optional
 
 from . import context, models
 from .commands import RUN_COMMAND, Commands, WaitForUser
@@ -33,6 +34,8 @@ _LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it 
               "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
 _ROUNDS_WITHOUT_PLAN = 3
 _ROUNDS_WITH_OLD_PLAN = 6
+_BLIND_SECONDS = 120
+_NO_PICTURES = re.compile(r"mmproj|image input|image_url|multimodal|(support|accept|process)\w* (image|vision)", re.IGNORECASE)
 _LOG_CHARS = 2_000
 _SUMMARY_CHARS = 240
 _UNKNOWN_CONTEXT = 16_000
@@ -43,6 +46,9 @@ PULL_STATES = {
     "conflict": "in conflict with newer code, the user has to choose", "blocked": "could not be sent",
     "merged": "merged", "closed": "closed",
 }
+
+
+PNG, JPEG = b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"
 
 
 class RunFailed(RuntimeError):
@@ -120,6 +126,7 @@ class Runner:
         self._tasks: dict[str, asyncio.Task] = {}
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._merge_locks: dict[str, asyncio.Lock] = {}
+        self._blind: dict[tuple[str, str], float] = {}
         self.live: dict[str, dict] = {}
         self.pulls = PullRequests(self, connect)
         self.github_login = GithubLogin(store, connect)
@@ -151,13 +158,18 @@ class Runner:
 
     # Starting and stopping
 
-    def send(self, chat_id: str, text: str, meta: Optional[dict] = None) -> dict:
+    def send(self, chat_id: str, text: str, meta: Optional[dict] = None,
+             pictures: Iterable[tuple[str, bytes]] = ()) -> dict:
         chat = self.store.get_chat(chat_id)
         if chat["status"] in ACTIVE_STATUSES or self.is_working(chat_id):
             raise Busy("This chat is still working. Wait until it is done, or stop it first.")
         self.commands.withdraw(chat, "The user sent a message instead.")
+        by_user = not meta
+        kept = [self.store.add_sent_picture(chat["project_id"], chat_id, *picture) for picture in pictures]
+        if kept:
+            meta = {**(meta or {}), "pictures": kept}
         message = self.store.add_message(chat_id, "user", text, meta)
-        if not meta and chat["pr_number"]:
+        if by_user and chat["pr_number"]:
             self.store.update_chat(chat_id, pr_tries=0, pr_approved=0)
         self.store.log(chat["project_id"], chat_id, "message", text=_short(text))
         self._launch(chat)
@@ -171,7 +183,7 @@ class Runner:
         self._launch(chat)
 
     def start_thread(self, project: dict, title: str, task: str,
-                     endpoint_id: str = "", model: str = "") -> dict:
+                     endpoint_id: str = "", model: str = "", pictures: Iterable[tuple[str, bytes]] = ()) -> dict:
         title, task = " ".join(title.split())[:80], task.strip()
         if not title or not task:
             raise ToolError("A thread needs a title and a task")
@@ -182,7 +194,7 @@ class Runner:
         self.check_space()
         chat = self.store.create_thread(project["id"], title, endpoint_id, model)
         self.store.update_chat(chat["id"], branch=f"odysseus/{_slug(title)}-{chat['id'][:6]}")
-        self.send(chat["id"], task)
+        self.send(chat["id"], task, pictures=pictures)
         return self.store.get_chat(chat["id"])
 
     def _launch(self, chat: dict) -> None:
@@ -371,15 +383,27 @@ class Runner:
             if not calls:
                 system = {"role": "system", "content": context.system_prompt(project, kind, can_run)}
                 stored = self.store.list_messages(chat_id)
-                history = context.fit(context.to_model_messages(stored), budget - context.estimate_tokens([system]))
                 note = _plan_note(stored) if kind == "thread" else ""
-                if note:
-                    history = context.with_note(history, note)
-                request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
-                try:
-                    text, calls = await self._ask(*request)
-                except ModelLooped:
-                    text, calls = await self._ask(*request, again=True)
+                room = budget - context.estimate_tokens([system])
+                pictures = await self._pictures(stored, room, target)
+                while True:
+                    history = context.fit(context.to_model_messages(stored, pictures.get),
+                                          room - len(pictures) * context.PICTURE_TOKENS)
+                    if note:
+                        history = context.with_note(history, note)
+                    request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
+                    try:
+                        text, calls = await self._ask(*request)
+                        break
+                    except ModelLooped:
+                        text, calls = await self._ask(*request, again=True)
+                        break
+                    except RunFailed as exc:
+                        if not pictures or not _NO_PICTURES.search(str(exc)):
+                            raise
+                        # The model runs without eyes. Go on with the text, it then says itself that it cannot see them.
+                        self._blind[(target.url, target.model)] = time.monotonic()
+                        pictures = {}
                 if not calls:
                     if not text.strip():
                         raise RunFailed("The model gave an empty answer. Send a message to try again.")
@@ -402,6 +426,28 @@ class Runner:
             if await self._commit(chat, f"step {step}"):
                 seen.clear()
         raise RunFailed(f"Stopped after {MAX_ROUNDS[kind]} steps. Send a message to continue.")
+
+    async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
+        """The newest pictures of the user, as far as there is room for them."""
+        since = self._blind.get((target.url, target.model))
+        if since is not None and time.monotonic() - since < _BLIND_SECONDS:
+            return {}
+        wanted = [picture["id"] for message in stored for picture in message["meta"].get("pictures", [])]
+        count = min(context.MAX_PICTURES, room // 2 // context.PICTURE_TOKENS)
+        result = {}
+        for picture_id in wanted[-count:] if count > 0 else []:
+            content = await asyncio.to_thread(self._picture, picture_id)
+            if content:
+                kind = "png" if content.startswith(PNG) else "jpeg"
+                result[picture_id] = f"data:image/{kind};base64,{base64.b64encode(content).decode()}"
+        return result
+
+    def _picture(self, picture_id: str) -> bytes:
+        try:
+            with open(self.store.shown_path(picture_id), "rb") as handle:
+                return handle.read()
+        except OSError:
+            return b""
 
     def known_secrets(self) -> tuple[str, ...]:
         try:
@@ -504,8 +550,13 @@ class Runner:
             return value
 
         if name == "start_thread":
-            chat = self.start_thread(project, text("title"), text("task"))
-            return f"Thread started with id {chat['id']}. It reports back when it stops."
+            asked = next((message for message in reversed(self.store.list_messages(self.store.main_chat(project["id"])["id"]))
+                          if message["role"] == "user"), None)
+            pictures = [(picture["name"], content) for picture in (asked["meta"].get("pictures", []) if asked else [])
+                        if (content := self._picture(picture["id"]))]
+            chat = self.start_thread(project, text("title"), text("task"), pictures=pictures)
+            return (f"Thread started with id {chat['id']}. It reports back when it stops."
+                    + (" It also got the pictures of the last message." if pictures else ""))
         if name == "list_threads":
             threads = [chat for chat in self.store.list_chats(project["id"]) if chat["kind"] == "thread"]
             return "\n".join(" | ".join(filter(None, (

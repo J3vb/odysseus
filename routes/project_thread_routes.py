@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
 import uuid
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -16,12 +18,13 @@ from src.project_threads import commands, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.pulls import MERGEABLE, RETRY, MakersBranch
-from src.project_threads.runner import MAX_OVERVIEW_CHARS, Busy, Runner
+from src.project_threads.runner import JPEG, MAX_OVERVIEW_CHARS, PNG, Busy, Runner
 from src.project_threads.store import OPEN_STATUSES, Store, redact
 from src.project_threads.tools import ToolError
 from src.tool_security import owner_is_admin_or_single_user
 
 _MAX_TEXT = 100_000
+_MAX_PICTURE_BYTES = 5_000_000
 NOT_FOUND = "This repository was not found. For a private one, connect GitHub in the settings of Odysseus first."
 
 
@@ -77,11 +80,31 @@ class OwnWork(BaseModel):
     send: bool = False
 
 
+class Picture(BaseModel):
+    name: str = Field(max_length=200)
+    data: str = Field(max_length=_MAX_PICTURE_BYTES * 4 // 3 + 8)
+
+    def read(self) -> tuple[str, bytes]:
+        try:
+            content = base64.b64decode(self.data, validate=True)
+        except (binascii.Error, ValueError):
+            content = b""
+        extension = ".png" if content.startswith(PNG) else ".jpg" if content.startswith(JPEG) else ""
+        if not extension:
+            raise HTTPException(400, "Only .png and .jpg pictures can be sent")
+        name = os.path.splitext(os.path.basename(self.name.replace("\\", "/")))[0].strip()[:60]
+        return (name or "picture") + extension, content
+
+
+Pictures = Annotated[list[Picture], Field(default_factory=list, max_length=4)]
+
+
 class ThreadCreate(BaseModel):
     title: str = Field(min_length=1, max_length=80)
     task: str = Field(min_length=1, max_length=_MAX_TEXT)
     endpoint_id: str = Field(default="", max_length=100)
     model: str = Field(default="", max_length=300)
+    pictures: Pictures
 
 
 class ChatUpdate(BaseModel):
@@ -90,7 +113,8 @@ class ChatUpdate(BaseModel):
 
 
 class Message(BaseModel):
-    text: str = Field(min_length=1, max_length=_MAX_TEXT)
+    text: str = Field(default="", max_length=_MAX_TEXT)
+    pictures: Pictures
 
 
 class Merge(BaseModel):
@@ -542,8 +566,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     async def create_thread(request: Request, project_id: str, body: ThreadCreate):
         project = project_for(request, project_id)
         await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
+        pictures = [picture.read() for picture in body.pictures]
         try:
-            return show_chat(service().start_thread(project, body.title, body.task, body.endpoint_id, body.model))
+            return show_chat(service().start_thread(
+                project, body.title, body.task, body.endpoint_id, body.model, pictures))
         except ToolError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -569,10 +595,11 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.post("/chats/{chat_id}/messages")
     async def send_message(request: Request, chat_id: str, body: Message):
         chat_for(request, chat_id)
-        if not body.text.strip():
+        if not body.text.strip() and not body.pictures:
             raise HTTPException(400, "The message is empty")
+        pictures = [picture.read() for picture in body.pictures]
         try:
-            return service().send(chat_id, body.text.strip())
+            return service().send(chat_id, body.text.strip(), pictures=pictures)
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
 

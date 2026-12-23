@@ -438,13 +438,14 @@ class Store:
         with self._lock:
             with self._db() as db:
                 old = db.execute(
-                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'",
+                    (chat_id, name)).fetchone()
             file_id = uuid.uuid4().hex
             os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
             with open(self.shown_path(file_id), "wb") as handle:
                 handle.write(content)
             with self._db() as db:
-                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name))
+                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'", (chat_id, name))
                 db.execute(
                     "INSERT INTO shown_files (id, project_id, chat_id, name, kind, size, created_at) "
                     "VALUES (?,?,?,?,?,?,?)",
@@ -454,6 +455,21 @@ class Store:
                     os.remove(self.shown_path(old["id"]))
                 except OSError:
                     pass
+
+    def add_sent_picture(self, project_id: str, chat_id: str, name: str, content: bytes) -> dict:
+        """Keep a picture of the user. Pasted screenshots often have the same name, so it can get a number."""
+        stem, extension = os.path.splitext(name)
+        with self._lock:
+            with self._db() as db:
+                taken = {row["name"] for row in db.execute("SELECT name FROM shown_files WHERE chat_id = ?", (chat_id,))}
+            count = 1
+            while name in taken:
+                count += 1
+                name = f"{stem} {count}{extension}"
+            self.show_file(project_id, chat_id, name, "sent", content)
+            with self._db() as db:
+                row = db.execute("SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+        return {"id": row["id"], "name": name}
 
     def list_shown_files(self, project_id: str) -> list[dict]:
         with self._db() as db:
