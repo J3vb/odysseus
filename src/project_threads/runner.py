@@ -27,6 +27,8 @@ MIN_FREE_BYTES = 5 * 1024**3
 MAX_ROUNDS = {"main": 20, "thread": 80}
 MAX_OVERVIEW_CHARS = 12_000
 _SAME_CALL_LIMIT = 4
+_LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it repeated the same text. Go on with the "
+              "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
 _LOG_CHARS = 2_000
 _SUMMARY_CHARS = 240
 _UNKNOWN_CONTEXT = 16_000
@@ -41,6 +43,10 @@ PULL_STATES = {
 
 class RunFailed(RuntimeError):
     pass
+
+
+class ModelLooped(RunFailed):
+    """llm_core stopped the model because it wrote the same text over and over."""
 
 
 def _slug(title: str) -> str:
@@ -68,7 +74,8 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
             if not isinstance(data, dict):
                 continue
             if is_error or "error" in data:
-                raise RunFailed(str(data.get("error") or data.get("text") or "The model server gave an error"))
+                error = str(data.get("error") or data.get("text") or "The model server gave an error")
+                raise (ModelLooped if "started repeating tokens" in error else RunFailed)(error)
             yield data
 
 
@@ -307,7 +314,11 @@ class Runner:
             system = {"role": "system", "content": context.system_prompt(project, kind)}
             history = context.to_model_messages(self.store.list_messages(chat_id))
             history = context.fit(history, budget - context.estimate_tokens([system]))
-            text, calls = await self._ask(project, chat, target, [system, *history], schemas, answer_tokens, step)
+            request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
+            try:
+                text, calls = await self._ask(*request)
+            except ModelLooped:
+                text, calls = await self._ask(*request, again=True)
             if not calls:
                 if not text.strip():
                     raise RunFailed("The model gave an empty answer. Send a message to try again.")
@@ -337,12 +348,15 @@ class Runner:
             return self.store.known_secrets
 
     async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
-                   schemas: list[dict], answer_tokens: int, step: int) -> tuple[str, list[dict]]:
+                   schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, list[dict]]:
         stream = self._stream
         if stream is None:
             from src.llm_core import stream_llm as stream
         live = self.live[chat["id"]]
-        live.update(activity="waiting for the model", text="", since=time.time())
+        live.update(activity="trying again, the model repeated itself" if again else "waiting for the model",
+                    text="", since=time.time())
+        if again:
+            messages = context.with_note(messages, _LOOP_NOTE)
         started, text, calls, usage = time.monotonic(), "", [], {}
         error = ""
         try:
@@ -361,6 +375,9 @@ class Runner:
                     usage = event.get("data") or {}
         except RunFailed as exc:
             error = str(exc)
+            if again and isinstance(exc, ModelLooped):
+                raise RunFailed("The model got stuck repeating itself, also on a second try. The work so far is kept. "
+                                "Send \"continue\" to go on, or give a smaller step.") from exc
             raise
         except asyncio.CancelledError:
             error = "stopped"

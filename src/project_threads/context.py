@@ -58,6 +58,14 @@ def system_prompt(project: dict, kind: str) -> str:
     return "\n\n".join(parts)
 
 
+def with_note(messages: list[dict], note: str) -> list[dict]:
+    """Add a note for this one request. Some models refuse two user messages in a row."""
+    last = messages[-1]
+    if last["role"] == "user" and isinstance(last["content"], str):
+        return [*messages[:-1], {**last, "content": f"{last['content']}\n\n{note}"}]
+    return [*messages, {"role": "user", "content": note}]
+
+
 def to_model_messages(stored: Iterable[dict]) -> list[dict]:
     """Rebuild the conversation. Every tool call gets an answer, also after a stop."""
     result: list[dict] = []

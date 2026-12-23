@@ -378,6 +378,41 @@ async def test_errors_and_loops_end_the_run(setup):
     assert "repeating" in runner.store.get_chat(broken["id"])["error"]
 
 
+def looped():
+    """The stop of llm_core itself, so a change of its text shows up here."""
+    from src.llm_core import _DegenerateStreamGuard
+    block = " ".join(f"word_{index}" for index in range(40)) + " "
+    return [{"delta": block}, json.loads(_DegenerateStreamGuard("m").check(block * 2).split("data: ", 1)[1])]
+
+
+async def test_a_model_that_repeats_itself_gets_one_new_try(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), [call("list_files")], looped(), [{"delta": "Found it"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert (runner.store.get_chat(chat["id"])["status"], len(fake.requests)) == ("done", 4)
+    first, second, _, fourth = [messages for _, messages, _ in fake.requests]
+    assert [m["role"] for m in second] == [m["role"] for m in first]
+    assert second[-1]["content"].startswith(first[-1]["content"]) and "repeated the same text" in second[-1]["content"]
+    assert [m["role"] for m in fourth[-2:]] == ["tool", "user"]
+    stored = [m["content"] for m in runner.store.list_messages(chat["id"])]
+    assert stored[-1] == "Found it" and not any("word_1" in text or "Note from Odysseus" in text for text in stored)
+
+
+async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [looped(), looped()]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    stopped = runner.store.get_chat(chat["id"])
+    assert (stopped["status"], len(fake.requests)) == ("error", 2)
+    assert "also on a second try" in stopped["error"] and "temperature" not in stopped["error"]
+    fake.script["thread"] = [[{"delta": "Done"}]]
+    runner.send(chat["id"], "continue")
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+
+
 async def test_restart_marks_busy_chats(setup):
     runner, project, _ = setup
     thread = runner.store.create_thread(project["id"], "T")
