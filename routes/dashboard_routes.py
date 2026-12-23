@@ -6,28 +6,35 @@ Endpoints:
   POST /api/dashboard/alerts/read     — {id} of {all: true} als gelezen markeren
   DELETE /api/dashboard/alerts        — alles verwijderen
   GET  /api/dashboard/unraid          — Unraid-status
+  POST /api/dashboard/unraid/certificate — het eigen certificaat van de server vertrouwen
   GET  /api/dashboard/network         — adressen uit de project-threads home-list + ping
 
 De Unraid-koppeling leest alleen, via de officiële GraphQL API (Unraid 7.2+). Adres en
-sleutel zijn de parameters UNRAID_URL en UNRAID_API_KEY in Settings, Integrations.
+sleutel zijn de parameters UNRAID_URL en UNRAID_API_KEY in Settings, Integrations. Een
+certificaat dat Unraid zelf maakte staat na een ja van de gebruiker in UNRAID_CERTIFICATE.
 """
 
 import asyncio
+import base64
+import binascii
+import hashlib
 import ipaddress
 import logging
 import os
+import ssl
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core.middleware import require_admin
+from routes.odysseus_update_routes import require_person
 from src.auth_helpers import require_user
-from src.parameters import get_parameter
+from src.parameters import get_parameter, save_parameter
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +52,10 @@ class AlertIn(BaseModel):
 class AlertReadIn(BaseModel):
     id: Optional[str] = None
     all: bool = False
+
+
+class CertificateIn(BaseModel):
+    fingerprint: str
 
 
 def _alert_to_dict(row) -> Dict[str, Any]:
@@ -157,12 +168,21 @@ def setup_dashboard_routes() -> APIRouter:
     async def get_unraid_status(request: Request) -> Dict[str, Any]:
         require_user(request)
         require_admin(request)
-        url, api_key = get_parameter("UNRAID_URL"), get_parameter("UNRAID_API_KEY")
+        url, api_key = _unraid_url(), get_parameter("UNRAID_API_KEY")
         if not url or not api_key:
             return {"connected": False, "setup": True, "reason": "Unraid is nog niet ingesteld."}
-        if "://" not in url:
-            url = f"http://{url}"
-        return await _unraid_status(url.rstrip("/").removesuffix("/graphql"), api_key)
+        return await _unraid_status(url, api_key, get_parameter("UNRAID_CERTIFICATE"))
+
+    # Only a person: a model that could do this could have the key sent to another server.
+    @router.post("/api/dashboard/unraid/certificate", dependencies=[Depends(require_admin), Depends(require_person)])
+    async def trust_unraid_certificate(payload: CertificateIn) -> Dict[str, Any]:
+        certificate = await _shown_certificate(_unraid_url())
+        if certificate is None:
+            raise HTTPException(409, "Unraid antwoordt niet. Probeer het later opnieuw.")
+        if _fingerprint(certificate) != payload.fingerprint:
+            raise HTTPException(409, "Unraid toont nu een ander certificaat. Laad de pagina opnieuw.")
+        save_parameter("UNRAID_CERTIFICATE", base64.b64encode(certificate).decode())
+        return {"status": "success"}
 
     # ── Netwerk ──
 
@@ -251,6 +271,50 @@ class _UnraidError(Exception):
     pass
 
 
+class _UntrustedCertificate(_UnraidError):
+    pass
+
+
+def _unraid_url() -> str:
+    url = get_parameter("UNRAID_URL")
+    if url and "://" not in url:
+        url = f"http://{url}"
+    return url.rstrip("/").removesuffix("/graphql")
+
+
+def _fingerprint(certificate: bytes) -> str:
+    return hashlib.sha256(certificate).hexdigest()
+
+
+async def _shown_certificate(url: str) -> Optional[bytes]:
+    """The certificate that the server shows. This sends nothing, so also not the key."""
+    try:
+        address = httpx.URL(url)
+        if address.scheme != "https":
+            return None
+        shown = await asyncio.to_thread(ssl.get_server_certificate, (address.host, address.port or 443), timeout=5)
+        return ssl.PEM_cert_to_DER_cert(shown)
+    except (OSError, ValueError, httpx.InvalidURL):
+        return None
+
+
+def _trust_only(certificate: bytes) -> ssl.SSLContext:
+    """Accepts this one certificate and no other. The name in it does not matter: it is often not the address."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cadata=certificate)
+    return context
+
+
+def _is_untrusted(error: Optional[BaseException]) -> bool:
+    while error is not None:
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _number(value: Any) -> Optional[float]:
     """Unraid sends big numbers as text, and nothing or NaN for a disk that sleeps."""
     try:
@@ -271,6 +335,8 @@ async def _ask_unraid(client: httpx.AsyncClient, query: str) -> Dict[str, Any]:
     except httpx.TimeoutException:
         raise _UnraidError("Unraid antwoordt niet op tijd.") from None
     except (httpx.HTTPError, httpx.InvalidURL) as error:
+        if _is_untrusted(error):
+            raise _UntrustedCertificate(f"Het certificaat van Unraid is niet geldig: {error}") from None
         raise _UnraidError(f"Geen verbinding met Unraid: {error}") from None
     if response.is_redirect:
         raise _UnraidError(f"Unraid stuurt door naar {response.headers.get('location', '')}. Zet dat adres in UNRAID_URL.")
@@ -328,7 +394,21 @@ _UNRAID_READERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
 }
 
 
-async def _unraid_status(url: str, api_key: str, transport: Optional[httpx.AsyncBaseTransport] = None) -> Dict[str, Any]:
+async def _ask_for_trust(url: str, trusted: str, reason: str) -> Dict[str, Any]:
+    """What the screen needs to ask the user about the certificate of the server."""
+    answer: Dict[str, Any] = {"connected": False, "reason": reason}
+    certificate = await _shown_certificate(url)
+    # The same certificate again: it is too old, so trusting it once more does not help.
+    if certificate is not None and base64.b64encode(certificate).decode() != trusted:
+        answer["certificate"] = {"fingerprint": _fingerprint(certificate), "changed": bool(trusted)}
+        answer["reason"] = ("Unraid toont een ander certificaat dan het certificaat dat je vertrouwt." if trusted else
+                            "Unraid gebruikt een certificaat dat het zelf heeft gemaakt. Odysseus kent dat nog niet.")
+    return answer
+
+
+async def _unraid_status(
+    url: str, api_key: str, certificate: str = "", transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> Dict[str, Any]:
     async def part(client: httpx.AsyncClient, name: str) -> Any:
         data = await _ask_unraid(client, _UNRAID_QUERIES[name])
         try:
@@ -337,7 +417,11 @@ async def _unraid_status(url: str, api_key: str, transport: Optional[httpx.Async
             raise _UnraidError("Unraid gaf een onverwacht antwoord.") from None
 
     try:
-        async with httpx.AsyncClient(base_url=url, headers={"x-api-key": api_key}, timeout=8, transport=transport) as client:
+        verify = _trust_only(base64.b64decode(certificate)) if certificate else True
+    except (binascii.Error, ValueError, ssl.SSLError):
+        return {"connected": False, "reason": "UNRAID_CERTIFICATE klopt niet. Haal het weg uit de parameters."}
+    try:
+        async with httpx.AsyncClient(base_url=url, headers={"x-api-key": api_key}, timeout=8, transport=transport, verify=verify) as client:
             answers = await asyncio.gather(*(part(client, name) for name in _UNRAID_QUERIES), return_exceptions=True)
     except (httpx.InvalidURL, UnicodeEncodeError):
         return {"connected": False, "reason": "UNRAID_URL of UNRAID_API_KEY klopt niet."}
@@ -351,5 +435,8 @@ async def _unraid_status(url: str, api_key: str, transport: Optional[httpx.Async
         else:
             found[name] = answer
     if not found:
+        for answer in answers:
+            if isinstance(answer, _UntrustedCertificate):
+                return await _ask_for_trust(url, certificate, str(answer))
         return {"connected": False, "reason": next(iter(missing.values()))}
     return {"connected": True, "url": url, **found, "missing": missing}
