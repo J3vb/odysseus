@@ -24,6 +24,7 @@ MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with th
 Answer in the language of the user, short and clear."""
 
 THREAD_PROMPT = """You are a worker thread in the project "{name}". You work in your own copy of the code on the task from the user.
+- Begin with update_steps: two to six short steps for this task. Send the list again as soon as a step is done, together with your next tool call. The user follows your work with it.
 - Look at the relevant files first. Then make the change with the file tools. Keep it small and in the style of the code.
 - Use show_file when a picture or a page explains the result better than words.
 - {commands} {testing}
@@ -61,6 +62,14 @@ def system_prompt(project: dict, kind: str, can_run: bool = False) -> str:
         parts.append("The project overview is still empty. When you have learned what this project is, "
                      "save a short overview with update_overview.")
     return "\n\n".join(parts)
+
+
+def with_note(messages: list[dict], note: str) -> list[dict]:
+    """Add a note for this one request. Some models refuse two user messages in a row."""
+    last = messages[-1]
+    if last["role"] == "user" and isinstance(last["content"], str):
+        return [*messages[:-1], {**last, "content": f"{last['content']}\n\n{note}"}]
+    return [*messages, {"role": "user", "content": note}]
 
 
 def to_model_messages(stored: Iterable[dict]) -> list[dict]:
