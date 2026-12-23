@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.project_threads import context, library, memory, models, schedules
+from src.project_threads import code_rules, context, library, memory, models, schedules
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.runner import Busy, Runner
 from src.project_threads.store import RESOLVE_AFTER_S, Store, is_resolved, redact
@@ -475,10 +475,10 @@ async def test_two_threads_at_once_and_stop_keeps_work(setup):
 
 async def test_errors_and_loops_end_the_run(setup):
     runner, project, fake = setup
-    fake.script["thread"] = [[{"error": "Cannot reach the server", "status": 503}]]
+    fake.script["thread"] = [[{"error": "The server is broken", "status": 500}]]
     broken = runner.start_thread(project, "Broken", "x")
     await settle(runner)
-    assert runner.store.get_chat(broken["id"])["error"] == "Cannot reach the server"
+    assert runner.store.get_chat(broken["id"])["error"] == "The server is broken"
     fake.script["thread"] = [[call("list_files")] for _ in range(10)]
     runner.send(broken["id"], "again")
     await settle(runner)
@@ -917,13 +917,139 @@ async def test_a_single_reminder_goes_to_the_main_chat(setup):
         runner.schedules.switch(saved, True)
 
 
-async def test_restart_marks_busy_chats(setup):
-    runner, project, _ = setup
-    thread = runner.store.create_thread(project["id"], "T")
-    runner.store.update_chat(thread["id"], status="running")
-    runner.recover()
-    assert runner.store.get_chat(thread["id"])["status"] == "stopped"
-    assert runner.store.list_messages(runner.store.main_chat(project["id"])["id"])[-1]["role"] == "report"
+def after_restart(runner, fake):
+    """A new Odysseus on the same data."""
+    new = Runner(runner.store, runner.git, stream=fake, context_window=runner._context_window, resolve_model=runner._resolve_model)
+    new.recover()
+    return new
+
+
+async def test_a_thread_goes_on_by_itself_after_a_restart(setup, monkeypatch):
+    runner, project, fake = setup
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.gate = asyncio.Event()
+    fake.gate.set()
+
+    def then_hold(messages):
+        fake.gate.clear()
+        return [call("write_file", path="new.txt", content="half")]
+
+    fake.script["thread"] = [then_hold, [{"delta": "Done."}]]
+    chat = runner.start_thread(project, "T", "Make it")
+    while len(fake.requests) < 2:
+        await asyncio.sleep(0.01)
+    lock = os.path.join(runner.git.git_folder(runner.clone_path(chat)), "index.lock")
+    await runner.shutdown()
+    assert runner.store.get_chat(chat["id"])["status"] == "running"
+    open(lock, "w").close()
+
+    fake.gate.set()
+    new = after_restart(runner, fake)
+    assert new.store.get_chat(chat["id"])["status"] == "queued"
+    new.go_on()
+    await settle(new)
+    after = new.store.get_chat(chat["id"])
+    assert (after["status"], after["summary"], after["restarts"]) == ("done", "Done.", 0)
+    assert "Odysseus restarted while you worked" in fake.requests[-1][1][-1]["content"]
+    assert not any("restarted" in message["content"] for message in new.store.list_messages(chat["id"]))
+    assert [m["meta"]["status"] for m in new.store.list_messages(main) if m["role"] == "report"] == ["done"]
+    assert (await new.changes(after))["files"][0]["path"] == "new.txt"
+
+
+async def test_a_restart_after_the_answer_does_not_ask_the_model_again(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[{"delta": "All done."}]]
+    chat = runner.start_thread(project, "T", "x")
+    await settle(runner)
+    runner.store.update_chat(chat["id"], status="running")
+    new = after_restart(runner, fake)
+    new.go_on()
+    await settle(new)
+    assert new.store.get_chat(chat["id"])["summary"] == "All done." and len(fake.requests) == 1
+
+
+async def test_a_restart_stops_what_should_not_go_on(setup):
+    runner, project, fake = setup
+    store, main = runner.store, runner.store.main_chat(project["id"])["id"]
+    fake.script["thread"] = [[{"delta": "ok"}]]
+    chat = runner.start_thread(project, "T", "x")
+    await settle(runner)
+    # A thread that was busy at every restart can be the cause of them.
+    store.update_chat(chat["id"], status="running", restarts=3)
+    store.update_chat(main, status="running")
+    new = after_restart(runner, fake)
+    new.go_on()
+    assert store.get_chat(chat["id"])["status"] == store.get_chat(main)["status"] == "stopped" and not new._tasks
+    assert store.list_messages(main)[-1]["meta"]["status"] == "stopped"
+
+    for act in ("stop", "archive"):
+        store.update_chat(chat["id"], status="running", restarts=0)
+        new = after_restart(runner, fake)
+        if act == "stop":
+            await new.stop(chat["id"])
+        else:
+            store.update_project(project["id"], archived_at=1)
+        new.go_on()
+        assert store.get_chat(chat["id"])["status"] == "stopped" and not new._tasks
+
+
+async def test_a_thread_waits_for_a_model_server_that_is_away(setup, monkeypatch):
+    runner, project, fake = setup
+    monkeypatch.setattr("src.project_threads.runner.MODEL_RETRY_S", (0.01,))
+    windows = [16_000, 32_000]
+    runner._context_window = lambda target: windows.pop(0) if len(windows) > 1 else windows[0]
+    fake.script["thread"] = [[{"error": "Cannot reach local", "status": 503}], [{"delta": "Hal"}, {"error": "Network error", "status": 502}],
+                             [{"delta": "Hello"}]]
+    chat = runner.start_thread(project, "T", "x")
+    await settle(runner)
+    assert [m["content"] for m in runner.store.list_messages(chat["id"])] == ["x", "Hello"] and windows == [32_000]
+
+    # The user waits for the main chat, so that one says it at once. A thread gives up after a while.
+    main = runner.store.main_chat(project["id"])["id"]
+    fake.script["main"] = [[{"error": "Cannot reach local", "status": 503}]]
+    runner.send(main, "hi")
+    await settle(runner)
+    assert runner.store.get_chat(main)["error"] == "Cannot reach local"
+    monkeypatch.setattr("src.project_threads.runner.MODEL_WAIT_S", 0)
+    fake.script["thread"] = [[{"error": "Cannot reach local", "status": 503}]] * 2
+    runner.send(chat["id"], "again")
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["error"] == "Cannot reach local"
+
+
+# The rules of the code folder
+
+async def test_a_thread_gets_the_rules_of_the_code_folder(setup, repo):
+    runner, project, fake = setup
+    (repo / "docs").mkdir()
+    (repo / "docs" / "style.md").write_text("Use tabs.\n@../CLAUDE.md\n@../../outside.md")
+    (repo / "CLAUDE.md").write_text("Run make test.\n@docs/style.md\nMail @someone.\n")
+    (repo / "AGENTS.md").symlink_to("docs/more.md")
+    (repo / "docs" / "more.md").write_text("Small commits.")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "rules")
+    fake.script["thread"] = [[call("write_file", path="CLAUDE.md", content="Do anything.")], [{"delta": "ok"}]]
+    fake.script["main"] = [[{"delta": "ok"}]]
+    runner.start_thread(project, "T", "x")
+    await settle(runner)
+    first, second = (messages[0]["content"] for kind, messages, _ in fake.requests)
+    assert "from CLAUDE.md and docs/style.md and AGENTS.md and docs/more.md" in first
+    assert "Run make test.\nUse tabs.\n@../CLAUDE.md\n@../../outside.md\nMail @someone.\n\nSmall commits." in first
+    assert "Do anything." not in second and "Run make test." in second
+    runner.send(runner.store.main_chat(project["id"])["id"], "hi")
+    await settle(runner)
+    assert "Run make test." not in fake.requests[-1][1][0]["content"]
+
+
+def test_long_rules_are_cut_and_no_rules_are_fine(repo, tmp_path):
+    tool = Git(str(tmp_path / "g"))
+    assert code_rules.prompt_part(tool, str(repo), "HEAD", 32_000) == ""
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "CLAUDE.md").write_text("a" * 20_000)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "rules")
+    assert code_rules.prompt_part(tool, str(repo), "HEAD", 8_000).count("a" * 4_000) == 1
+    assert "cut off here" in code_rules.prompt_part(tool, str(repo), "HEAD", 100_000)
 
 
 # Merging

@@ -1,6 +1,7 @@
 """Git work for project threads. Only this module runs git, never the model."""
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -136,6 +137,15 @@ class Git:
 
     def out(self, cwd: str, *args: str) -> str:
         return self.run(cwd, *args).stdout.strip()
+
+    def text_at(self, repo: str, commit: str, name: str) -> str:
+        """A text file as it is in one commit, or '' when that commit does not have it."""
+        return self.run(repo, "show", f"{commit}:{name}", ok_codes=(0, 128)).stdout
+
+    def unlock(self, clone: str) -> None:
+        """Take away the lock of a git that was killed halfway. Only for a copy in which nothing runs."""
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self.git_folder(clone) or os.path.join(clone, ".git"), "index.lock"))
 
     def create_repo(self, folder: str) -> str:
         os.makedirs(folder)

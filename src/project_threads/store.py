@@ -196,6 +196,7 @@ _ADDED_COLUMNS = (
     ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
+    ("chats", "restarts", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -208,6 +209,7 @@ _ADDED_COLUMNS = (
     ("chats", "pr_tries", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "pr_heard", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
@@ -556,14 +558,21 @@ class Store:
         with self._db() as db:
             db.execute(f"UPDATE {table} SET {assignments} WHERE id = ?", [*fields.values(), row_id])
 
-    def stop_interrupted_chats(self) -> list[dict]:
-        """Mark work that was busy when the server went down."""
+    def mark_interrupted_chats(self, max_restarts: int) -> list[dict]:
+        """Mark work that was busy when the server went down. A thread waits to go on, the rest is stopped.
+
+        A thread that was busy at each of the last restarts can be their cause, so that one is stopped too."""
+        found = []
         with self._db() as db:
-            rows = db.execute("SELECT * FROM chats WHERE status IN ('queued', 'running')").fetchall()
-            db.execute(
-                "UPDATE chats SET status = 'stopped', error = ? WHERE status IN ('queued', 'running')",
-                ("Odysseus restarted. Send a message to continue.",))
-        return [dict(row) for row in rows]
+            for chat in db.execute("SELECT * FROM chats WHERE status IN ('queued', 'running')").fetchall():
+                goes_on = chat["kind"] == "thread" and chat["restarts"] < max_restarts
+                if goes_on:
+                    db.execute("UPDATE chats SET status = 'queued', restarts = restarts + 1 WHERE id = ?", (chat["id"],))
+                else:
+                    db.execute("UPDATE chats SET status = 'stopped', error = ? WHERE id = ?",
+                               ("Odysseus restarted. Send a message to continue.", chat["id"]))
+                found.append({**dict(chat), "goes_on": goes_on})
+        return found
 
     # GitHub
 
