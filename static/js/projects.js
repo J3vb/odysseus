@@ -36,7 +36,7 @@ const STATUS_LABELS = {
   stopped: 'stopped', error: 'error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
 };
 const LOG_LABELS = {
-  message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
+  message: 'Message', recap: 'Summary', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
   done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', moved: 'Moved from your chats', 'pull request': 'Pull request', github: 'GitHub',
   command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive', project: 'Other project',
 };
