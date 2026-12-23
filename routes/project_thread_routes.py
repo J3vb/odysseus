@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import commands, models
+from src.project_threads import commands, memory, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
@@ -122,6 +122,15 @@ class Message(BaseModel):
     pictures: Pictures
 
 
+class Note(BaseModel):
+    text: str = Field(max_length=2_000)
+
+
+class SkillChoice(BaseModel):
+    name: str = Field(max_length=200)
+    on: bool
+
+
 class Answer(BaseModel):
     message_id: int
     option: int = Field(ge=0, le=3)
@@ -198,7 +207,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 "repo_path": shown_folder(project["repo_path"]),
                 "auto_merge": bool(project["auto_merge"]), "github_public": bool(project["github_public"]),
                 "known_checks": json.loads(project["known_checks"]),
-                "ignored_checks": json.loads(project["ignored_checks"])}
+                "ignored_checks": json.loads(project["ignored_checks"]), "skills": memory.chosen_skills(project)}
 
     def shown_folder(folder: str) -> str:
         """The name of a folder on the computer itself. In Docker it has another name for Odysseus."""
@@ -541,6 +550,45 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         store = service().store
         return {"project": show_project(project), "chats": [show_chat(chat) for chat in store.list_chats(project_id)],
                 "files": [show_file(item) for item in store.list_shown_files(project_id)]}
+
+    @router.get("/projects/{project_id}/memory")
+    def get_memory(request: Request, project_id: str):
+        project = project_for(request, project_id)
+        return {"notes": service().store.list_notes(project_id), "skills": memory.list_skills(project)}
+
+    def save_note(request: Request, project_id: str, text: str, replaces: Optional[int] = None) -> dict:
+        project_for(request, project_id)
+        try:
+            return memory.save_note(service().store, project_id, text, memory.BY_USER, replaces)
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/projects/{project_id}/memory")
+    def add_note(request: Request, project_id: str, body: Note):
+        note = save_note(request, project_id, body.text)
+        remember_typed(service().store, project_id, body.text)
+        return note
+
+    @router.put("/projects/{project_id}/memory/{note_id}")
+    def change_note(request: Request, project_id: str, note_id: int, body: Note):
+        return save_note(request, project_id, body.text, note_id)
+
+    @router.delete("/projects/{project_id}/memory/{note_id}")
+    def delete_note(request: Request, project_id: str, note_id: int):
+        project_for(request, project_id)
+        service().store.delete_note(project_id, note_id)
+        return {"deleted": note_id}
+
+    @router.put("/projects/{project_id}/skills")
+    def choose_skill(request: Request, project_id: str, body: SkillChoice):
+        project = project_for(request, project_id)
+        chosen = set(memory.chosen_skills(project)) - {body.name}
+        if body.on:
+            if body.name not in [skill["name"] for skill in memory.list_skills(project)]:
+                raise HTTPException(404, "This skill does not exist")
+            chosen.add(body.name)
+        service().store.update_project(project_id, skills=json.dumps(sorted(chosen)))
+        return {"skills": sorted(chosen)}
 
     @router.get("/projects/{project_id}/usage")
     def get_usage(request: Request, project_id: str):

@@ -12,14 +12,14 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import context, models
+from . import context, memory, models
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
 from .pulls import Busy, PullRequests
 from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store
-from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError,
+from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, _cut,
                     clean_question, clean_steps, parse_arguments)
 from .web import WEB_TOOLS, WebTools
 
@@ -391,7 +391,7 @@ class Runner:
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
         web = WebTools(self.store, project)
-        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + WEB_TOOLS + (
+        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
         can_run = kind == "thread" and await self.commands.available(project)
         window = await self._window(target)
@@ -407,7 +407,10 @@ class Runner:
             project = self.store.get_project(project["id"])
             calls, open_calls = open_calls, []
             if not calls:
-                system = {"role": "system", "content": context.system_prompt(project, kind, can_run)}
+                skills = await asyncio.to_thread(memory.active_skills, project)
+                extra = memory.prompt_parts(self.store.list_notes(project["id"]), skills)
+                tools = schemas + (memory.SKILL_TOOLS if skills else [])
+                system = {"role": "system", "content": context.system_prompt(project, kind, can_run, extra)}
                 stored = self.store.list_messages(chat_id)
                 note = _plan_note(stored) if kind == "thread" else ""
                 room = budget - context.estimate_tokens([system])
@@ -417,7 +420,7 @@ class Runner:
                                           room - len(pictures) * context.PICTURE_TOKENS)
                     if note:
                         history = context.with_note(history, note)
-                    request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
+                    request = (project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
                         text, calls = await self._ask(*request)
                         break
@@ -560,6 +563,12 @@ class Runner:
             elif name == "update_steps" and chat["kind"] == "thread":
                 clean_steps(arguments.get("steps"))
                 result = "The user sees the list. Go on with the task."
+            elif name == "remember":
+                source = chat["title"] if chat["kind"] == "thread" else memory.BY_MAIN
+                note = memory.save_note(self.store, project["id"], arguments.get("note"), source, arguments.get("replaces"))
+                result = f"Saved as note {note['id']}: {note['text']}"
+            elif name == "read_skill":
+                result = _cut(await asyncio.to_thread(memory.read_skill, project, arguments.get("name")))
             elif name == "ask_user":
                 clean_question(arguments.get("question"), arguments.get("options"))
                 result = "The user sees the question. The next message is the answer."
