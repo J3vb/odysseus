@@ -60,6 +60,28 @@ def test_always_allow_proposes_a_rule(command, rules):
     assert suggest(command, list(ALWAYS)) == rules
 
 
+@pytest.mark.parametrize("box,known,has_keys,asks", [
+    ("offline", False, False, ["ask"]), ("offline", True, False, []), ("offline", False, True, ["ask"]),
+    ("home", False, False, ["ask", "approve"]), ("home", True, True, []), ("home", False, True, ["ask", "approve"]),
+    ("online", False, False, ["ask", "approve"]), ("online", True, False, ["ask", "approve"]),
+    ("online", True, True, ["ask", "approve", "full"])])
+def test_what_each_mode_asks(box, known, has_keys, asks):
+    assert [mode for mode in commands.MODES if commands.needs_yes(mode, box, known, has_keys)] == asks
+
+
+def test_wider_changes_are_for_the_user():
+    project = {"commands_on": 1, "commands_ask": 0, "commands_home": 0,
+               "commands_always": '["npm test", "pytest"]', "commands_never": '["sudo"]'}
+    assert commands.mode_of(project) == "approve" and commands.mode_of({"commands_ask": 7}) == "ask"
+    for change in ({"mode": "full"}, {"home": True}, {"always": ["npm test", "make"]}, {"never": []},
+                   {"mode": "ask", "never": ["git push"]}):
+        assert commands.is_wider(project, change), change
+    for change in ({}, {"on": True}, {"on": False}, {"mode": "ask"}, {"mode": "approve"}, {"home": False},
+                   {"always": ["npm  test"]}, {"never": ["sudo", "git push"]}):
+        assert not commands.is_wider(project, change), change
+    assert commands.is_wider({**project, "commands_on": 0}, {"on": True})
+
+
 def test_rules_are_checked():
     assert clean_rules(["  npm   test ", "", "npm test"]) == ["npm test"]
     for bad in ("npm test && id", "echo 'a b'", "echo $HOME", "x" * 201):
@@ -503,15 +525,53 @@ def test_api_question_and_answer(client, thread):
 
 
 @needs_box
+async def test_full_access_asks_nothing_but_never_still_counts(thread):
+    runner, project, fake = thread
+    runner.store.update_project(project["id"], commands_ask=commands.MODE_NUMBERS["full"])
+    fake.script["thread"] = [
+        [call("run_command", command="touch net.txt", internet=True)], [call("run_command", command="sudo id", internet=True)],
+        [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Full", "do it")
+    await settle(runner)
+    answers = results(runner, chat)
+    assert answers[0].startswith("[passed") and "never allows sudo" in answers[1]
+
+    # A key in the project: a command with internet asks again.
+    runner.commands.home.save_key(project["id"], "SOME_KEY", "abcdef0123456789")
+    fake.script["thread"] = [[call("run_command", command="touch net2.txt", internet=True)]]
+    second = runner.start_thread(project, "Key", "do it")
+    await settle(runner)
+    assert runner.store.get_chat(second["id"])["status"] == "waiting"
+
+
+@needs_box
+def test_wider_mode_answers_the_open_question(client, thread):
+    api, _, project = client
+    thread[2].script["thread"] = [[call("run_command", command="touch one.txt")],
+                                  [call("run_command", command="touch two.txt", internet=True)], [{"delta": "Done"}]]
+    chat_id = api.post(f"{project}/threads", json={"title": "Ask", "task": "do it"}).json()["id"]
+    state = lambda: next(chat for chat in api.get(project).json()["chats"] if chat["id"] == chat_id)  # noqa: E731
+    until(lambda: state()["asked"])
+    # A command without network runs by itself now, one with internet still asks.
+    api.patch(f"{project}/commands", json={"mode": "approve"})
+    until(lambda: (state()["asked"] or {}).get("internet"))
+    api.patch(f"{project}/commands", json={"mode": "approve"})
+    assert state()["status"] == "waiting"
+    api.patch(f"{project}/commands", json={"mode": "full"})
+    until(lambda: state()["status"] == "done")
+
+
+@needs_box
 def test_api_rules(client):
     api, who, project = client
     assert api.get(f"{project}/commands").json() == {"ready": True, "internet_ready": True, "home_ready": False}
     rules = api.get(project).json()["project"]["commands"]
-    assert rules == {"on": True, "ask": True, "always": list(ALWAYS), "never": list(NEVER),
+    assert rules == {"on": True, "mode": "ask", "always": list(ALWAYS), "never": list(NEVER),
                      "home": False, "addresses": [], "keys": []}
-    changed = api.patch(f"{project}/commands", json={"ask": False, "always": ["make  check", "make check"]}).json()["commands"]
-    assert changed == {**rules, "ask": False, "always": ["make check"]}
+    changed = api.patch(f"{project}/commands", json={"mode": "approve", "always": ["make  check", "make check"]}).json()["commands"]
+    assert changed == {**rules, "mode": "approve", "always": ["make check"]}
     assert api.patch(f"{project}/commands", json={"always": ["npm test && id"]}).status_code == 400
+    assert api.patch(f"{project}/commands", json={"mode": "everything"}).status_code == 422
     who["name"] = "other"
     assert api.get(f"{project}/commands").status_code == 404
-    assert api.patch(f"{project}/commands", json={"ask": False}).status_code == 404
+    assert api.patch(f"{project}/commands", json={"mode": "full"}).status_code == 404
