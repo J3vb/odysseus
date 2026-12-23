@@ -32,8 +32,8 @@ from companion_downloads import (
     engine_files,
     model_files,
 )
-from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_size, needs
-from laptop_meter import MemoryStatus, read_gpu
+from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_size, needs, overhead
+from laptop_meter import MemoryStatus
 
 PORT = 18460
 LOOK_SECONDS = 1
@@ -53,7 +53,9 @@ SECRET_VARIABLE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD)$", re.IGNORECASE)
 RUNTIME = ("msvcp140*.dll", "vcruntime140*.dll", "concrt140.dll", "vccorlib140.dll")
 RUNTIME_PAGE = "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
 IN_MEMORY = ("loaded", "loading")
-OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on"}
+# Without a limit llama.cpp keeps up to 8 GB of old conversations for each model.
+OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on", "cache-ram": 2048}
+GPU_FREE = re.compile(r"\(\d+ MiB, (\d+) MiB free\)")
 # What Hermes found to work well for a model is worth keeping. Paths and sizes are not.
 HERMES_OPTIONS = {
     "spec-type",
@@ -114,6 +116,10 @@ def free_memory():
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         raise OSError("Windows did not say how much memory is free")
     return status.available_page_file
+
+
+def safe_environment():
+    return {name: value for name, value in os.environ.items() if not SECRET_VARIABLE.search(name)}
 
 
 def port_answers(port):
@@ -184,7 +190,8 @@ class Library:
         except (OSError, ValueError, TypeError, StopIteration):
             return None
         context = entry.get("context") or CONTEXTS[-1]
-        return round(need["resident"] + extra + OVERHEAD_BYTES + context * need["per_token"])
+        fixed = need["resident"] + extra + overhead(need["resident"])
+        return round(fixed + context * need["per_token"])
 
     def least(self, name, entry):
         """Estimate what this model takes at the very least, with a short conversation."""
@@ -236,6 +243,24 @@ class Engine:
 
     def program(self, build):
         return self.folder / str(build) / "llama-server.exe"
+
+    def gpu_free(self, build):
+        """Return the MiB llama.cpp thinks the GPU has free, or None when it does not say."""
+        program = self.program(build)
+        try:
+            answer = subprocess.run(
+                [str(program), "--list-devices"],
+                cwd=program.parent,
+                env=safe_environment(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=START_SECONDS,
+                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        found = GPU_FREE.findall(answer.stdout.decode("utf-8", "replace"))
+        return max(map(int, found), default=None)
 
     def install(self, on_change, cancelled):
         build, files = engine_files()
@@ -355,27 +380,27 @@ class Server:
             return None
         return {model["id"]: model.get("status") or {} for model in data}
 
-    def start(self, build, margin=0):
+    def start(self, build, margin=None):
         if port_answers(PORT):
             raise ModelError(f"Another program uses port {PORT}.")
         program = self._engine.program(build)
         command = [str(program), "--host", "127.0.0.1", "--port", str(PORT)]
         command += ["--models-preset", str(self.presets), "--no-ui"]
-        command += ["--models-max", str(MOST_MODELS), "--models-memory-margin", str(margin)]
+        if margin is None:
+            command += ["--models-max", "1"]
+        else:
+            command += ["--models-max", str(MOST_MODELS), "--models-memory-margin", str(margin)]
         command += ["--jinja", "--sleep-idle-seconds", str(IDLE_SECONDS)]
         # The file and not the command line, where every program could read the key.
         key_file = self._folder / "server.key"
         key_file.write_bytes(self._key.encode())
         command += ["--api-key-file", str(key_file)]
-        environment = {
-            name: value for name, value in os.environ.items() if not SECRET_VARIABLE.search(name)
-        }
         try:
             with self.log.open("wb") as log:
                 process = subprocess.Popen(
                     command,
                     cwd=program.parent,
-                    env=environment,
+                    env=safe_environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -455,7 +480,7 @@ def hermes_options(presets, name):
 
 
 class Models:
-    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory, gpu=read_gpu):
+    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory):
         local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
         self.folder = Path(folder or local / "Odysseus")
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -467,7 +492,6 @@ class Models:
         self.engine = Engine(self.folder, [self.hermes / "tools"])
         self.server = server or Server(self.folder, self.engine, self._read_key())
         self._memory = memory
-        self._gpu = gpu
         self._settings_path = self.folder / "settings.json"
         self._settings = read_json(self._settings_path, {})
         self._cancelled = set()
@@ -668,7 +692,7 @@ class Models:
         if name in self.server.active():
             return
         need, extra = self.library.need(name, entry)
-        wanted = need["resident"] + extra + OVERHEAD_BYTES
+        wanted = need["resident"] + extra + overhead(need["resident"])
         for other in self.server.active():
             if wanted <= self._measure():
                 break
@@ -683,16 +707,18 @@ class Models:
         self._renew()
         self.server.load(name)
 
-    def _margin(self):
-        """Return the MiB of graphics memory that only seems free.
+    def _margin(self, build):
+        """Return the MiB of graphics memory that only seems free, or None when unknown.
 
         The GPU shares its memory with Windows, and Windows runs out first. llama.cpp only
-        looks at the GPU when it decides which models can stay loaded together.
+        looks at the GPU when it decides which models can stay loaded together. It also does
+        not count the overhead, so that of two models is kept apart here.
         """
-        gpu = self._gpu()
-        if not gpu:
-            return 0
-        return max(0, gpu["total_mb"] - gpu["used_mb"] - self._measure() // (1 << 20))
+        free = self.engine.gpu_free(build)
+        if free is None:
+            return None
+        usable = max(0, self._measure() - 2 * OVERHEAD_BYTES) * 5 // 6
+        return max(0, free - usable // (1 << 20))
 
     def _run_ready(self):
         """Start the models that were downloaded with Run."""
@@ -719,7 +745,7 @@ class Models:
             build = build or next(iter(self.engine.builds()), None) or self._install_engine()
             self._remember(room=self._measure())
             self._write_presets()
-            self.server.start(build, self._margin())
+            self.server.start(build, self._margin(build))
             self._remember(running=True)
         finally:
             self._busy = ""
@@ -760,7 +786,8 @@ class Models:
         def cancelled():
             return name in self._cancelled
 
-        progress = Progress(sum(file["size"] for file in files), on_change)
+        total = sum(file["size"] for file in files)
+        progress = Progress(total, on_change)
         before = 0
         try:
             for file in files:
@@ -771,6 +798,9 @@ class Models:
                     )
                 before += file["size"]
         except Cancelled:
+            part = target.with_name(target.name + ".part")
+            done = before + (part.stat().st_size if part.exists() else 0)
+            on_change({"done": done, "total": total, "seconds_left": None})
             return
         except (DownloadError, OSError) as error:
             self.library.change(name, status="failed", error=str(error))
