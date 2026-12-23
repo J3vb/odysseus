@@ -115,6 +115,7 @@ async def watch(runner: Callable[[], Optional[object]]) -> None:
             if current is not None:
                 current.schedules.look()
                 current.pictures.look()
+                current.messages.look()
         except Exception:
             logger.warning("Could not look at the scheduled tasks", exc_info=True)
         await asyncio.sleep(LOOK_SECONDS)

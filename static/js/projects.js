@@ -9,6 +9,7 @@ import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
 import { commandParts } from './projectCommands.js';
 import { connectionParts } from './projectConnections.js';
+import { messageParts } from './projectMessages.js';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { ProjectVoice } from './projectVoice.js';
 import { fileParts } from './projectFiles.js';
@@ -36,7 +37,7 @@ const STATUS_LABELS = {
 const LOG_LABELS = {
   message: 'Message', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
   done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', 'pull request': 'Pull request', github: 'GitHub',
-  command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive',
+  command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive', project: 'Other project',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['schedules', 'Scheduled'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
 const PULLS = {
@@ -72,8 +73,10 @@ const ACTIONS = {
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread'];
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project'];
+const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
 const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
+const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const RESOLVED = 'Resolved';
 const GROUPS = [
@@ -198,6 +201,7 @@ async function attempt(work) {
 }
 
 const commands = commandParts({ h, button, api, attempt });
+const projectMessages = messageParts({ h, api, attempt });
 const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
 
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
@@ -206,7 +210,8 @@ const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'qu
 const isAsking = chat => chat?.status === 'asking';
 // The thread stopped halfway with a question about a command.
 const isWaiting = chat => chat?.status === 'waiting';
-const waitsFor = chat => (chat.memory ? 'waits for free memory' : chat.connection ? `wants to use ${chat.connection.server}` : 'wants to run a command');
+const waitsFor = chat => (chat.memory ? 'waits for free memory' : chat.connection ? `wants to use ${chat.connection.server}`
+  : chat.outgoing ? 'waits for your answer' : 'wants to run a command');
 const isArchived = () => Boolean(_project?.archived_at);
 const isOpen = chat => isBusy(chat) || isAsking(chat) || isWaiting(chat);
 const madeFiles = () => _files.filter(file => file.kind !== 'sent');
@@ -532,7 +537,7 @@ class ChatPane {
     if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
     for (const item of chatById(this.chatId)?.inbox || []) {
       nodes.push(h('div', { class: 'projects-message is-user is-waiting' },
-        h('div', { class: 'projects-from-main' }, FROM[item.from] ? `${FROM[item.from]}, read at the next step` : 'Read at the next step'),
+        h('div', { class: 'projects-from-main' }, sentBy(item) ? `${sentBy(item)}, read ${item.project ? 'after this' : 'at the next step'}` : 'Read at the next step'),
         h('div', { class: 'projects-text projects-plain' }, [item.text, ...item.pictures].filter(Boolean).join('\n'))));
     }
     if (!nodes.length) {
@@ -566,6 +571,7 @@ class ChatPane {
       if (thread) return startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
       if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
+      if (message.meta.sent_to) return projectMessages.sent(message, calls.get(message.meta.call_id));
       if (message.meta.ok && message.meta.name === 'remember') {
         return h('div', { class: 'projects-aside' }, `Saved to the memory: ${message.content.replace(/^.*?: /, '')}`);
       }
@@ -632,7 +638,7 @@ class ChatPane {
   }
 
   renderQuestion(chat) {
-    const id = isWaiting(chat) ? (chat.asked || chat.memory || chat.connection)?.id || '' : '';
+    const id = isWaiting(chat) ? (chat.asked || chat.memory || chat.connection || chat.outgoing)?.id || '' : '';
     if ((this.question.dataset.id || '') === id) {
       if (id && chat.memory) this.question.querySelector('small').textContent = memoryText(chat.memory);
       return;
@@ -641,8 +647,9 @@ class ChatPane {
     this.question.hidden = !id;
     const done = () => attempt(refresh);
     this.question.replaceChildren(...(id ? [chat.memory ? memoryNode(chat)
-      : chat.connection ? connections.question(chat, done) : commands.question(chat, done)] : []));
-    this.input.placeholder = id ? 'Or tell this thread what to do instead' : this.placeholder;
+      : chat.connection ? connections.question(chat, done)
+        : chat.outgoing ? projectMessages.question(chat, done) : commands.question(chat, done)] : []));
+    this.input.placeholder = id ? (chat.outgoing ? 'Or say what has to change' : 'Or tell this thread what to do instead') : this.placeholder;
     this.input.setAttribute('aria-label', this.input.placeholder);
   }
 
@@ -725,6 +732,10 @@ function actionLines(tools, calls) {
     if (message.meta.connection) {
       const text = connections.what(message.meta.connection);
       if (groups[groups.length - 1]?.line?.text !== text) groups.push({ line: { text, status: ok ? 'done' : 'failed' } });
+      continue;
+    }
+    if (name === 'message_project' && !ok) {
+      groups.push({ line: { text: 'The message to another project was not sent', status: 'failed' } });
       continue;
     }
     if (!ok || OWN_PLACE.includes(name)) continue;
@@ -898,7 +909,7 @@ function needsLine(chat, why) {
 }
 
 function messageNode(message) {
-  if (message.meta.answer_to) return null; // the question shows it
+  if (message.meta.answer_to || message.meta.from === 'start') return null; // the question shows it, or nobody wrote it
   const pictures = (message.meta.pictures || []).map(({ id, name }) => {
     const file = _files.find(item => item.id === id);
     return file ? h('button', { type: 'button', class: 'projects-sent', title: name, onclick: () => openFile(file) }, filePreview(file, true)) : name;
@@ -908,10 +919,10 @@ function messageNode(message) {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
   return h('div', { class: `projects-message is-${message.role}` },
-    FROM[message.meta.from] && h('div', { class: 'projects-from-main' }, FROM[message.meta.from]),
+    sentBy(message.meta) && h('div', { class: 'projects-from-main' }, sentBy(message.meta)),
     message.meta.spoken && h('div', { class: 'voice-spoken' }, icon('mic', 13), 'Spoken'),
     pictures.length > 0 && h('div', { class: 'projects-sent-row' }, pictures),
-    message.role === 'user' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
+    message.role === 'user' && message.meta.from !== 'project' ? message.content && h('div', { class: 'projects-text projects-plain' }, message.content) : markdown(message.content));
 }
 
 // ── Loading ──
@@ -1288,6 +1299,32 @@ function modelSelect(endpointId, model, emptyLabel, props = {}) {
     [['', emptyLabel], ...options].map(([key, label]) => h('option', { value: key, selected: key === value }, label)));
 }
 
+const canThink = (endpointId, model) => _models.some(item => item.endpoint_id === endpointId && item.model === model && item.thinks);
+
+function thinkingButton(chat) {
+  const choose = thinking => attempt(async () => {
+    await api(`/chats/${chat.id}`, 'PATCH', { thinking });
+    await refresh();
+  });
+  return h('button', {
+    type: 'button', class: 'projects-field-input projects-thinking', disabled: isBusy(chat) || isArchived(), 'aria-haspopup': 'menu',
+    onclick: event => popMenu(event, Object.entries(THINKING).map(([value, [label, detail]]) => [
+      h('span', { class: value === chat.thinking ? 'is-chosen' : '' }, label, h('small', {}, detail)), () => choose(value)])),
+  }, THINKING[chat.thinking][0], icon('down', 14));
+}
+
+const thinkingSelect = value => h('select', { class: 'projects-field-input' }, Object.entries(THINKING).map(([key, [label, detail]]) =>
+  h('option', { value: key, selected: key === value }, `${label}: ${detail.charAt(0).toLowerCase()}${detail.slice(1)}`)));
+
+// Only there when Odysseus can switch it for the chosen model.
+function thinkingField(label, select, model) {
+  const node = field(label, select);
+  const look = () => { node.hidden = !canThink(...readModel(model)); };
+  model.addEventListener('change', look);
+  look();
+  return node;
+}
+
 const readModel = select => (select.value ? JSON.parse(select.value) : ['', '']);
 
 function renderThread(body) {
@@ -1302,7 +1339,7 @@ function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
-  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.pull, _threadPane.view]);
+  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, chat.pull, _threadPane.view]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
   const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
@@ -1332,7 +1369,8 @@ function renderThreadHead() {
       h('span', {}, isResolved(chat) ? `resolved, ${stateText(chat)}` : stateText(chat)),
       chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
       chat.pull?.number > 0 && h('span', {}, `into ${_project.base_branch}`),
-      chat.has_changes && h('span', {}, changeText(chat)), select),
+      chat.has_changes && h('span', {}, changeText(chat)), select,
+      canThink(chat.endpoint_id || _project.thread_endpoint_id, chat.model || _project.thread_model) && thinkingButton(chat)),
     pullPanel(chat),
     problem === 'folder' && !isArchived() && ownWorkPanel(),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
@@ -1653,14 +1691,15 @@ function repoWithBranch(value, isRepo, attrs, hint = '') {
 
 function renderNewProject(body) {
   const name = textInput('', { required: true, maxLength: 80 });
+  const goal = textArea('', 3, { maxLength: 4000 });
   const isLink = text => /^(https?:\/\/|git@)?(www\.)?github\.com[/:]/i.test(text);
   const { repo, cloning, chosen } = repoWithBranch('', isLink, { placeholder: 'Empty: Odysseus makes a new folder' });
   const model = modelSelect('', '', 'Choose later');
   if (_models.length === 1) model.selectedIndex = 1;
-  form(body, 'New project', [noModels(), field('Name', name), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
+  form(body, 'New project', [noModels(), field('Name', name), field('What do you want to work on? (optional)', goal), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
     'Create project', async () => {
       const [endpoint_id, modelName] = readModel(model);
-      const project = await api('/projects', 'POST', { name: name.value, repo_path: repo.value, branch: chosen(), endpoint_id, model: modelName });
+      const project = await api('/projects', 'POST', { name: name.value, goal: goal.value, repo_path: repo.value, branch: chosen(), endpoint_id, model: modelName });
       await loadProjects();
       await openProject(project.id);
     }, () => (isLink(repo.value.trim()) ? 'Cloning…' : 'Create project'));
@@ -1689,17 +1728,23 @@ function renderSettings(body) {
   const name = textInput(_project.name, { required: true, maxLength: 80 });
   const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None');
   const thread = modelSelect(_project.thread_endpoint_id, _project.thread_model, 'None');
+  const mainThinking = thinkingSelect(_project.main_thinking);
+  const threadThinking = thinkingSelect(_project.thread_thinking);
+  const goal = textArea(_project.goal, 3, { maxLength: 4000 });
   const instructions = textArea(_project.instructions, 4, { maxLength: 12000 });
   const overview = textArea(_project.overview, 8, { maxLength: 12000 });
   form(body, 'Settings', [
-    noModels(), field('Name', name), field('Model of the main chat', main), field('Model of the threads', thread),
-    field('Instructions for every chat', instructions), field('Goal, decisions and current state', overview),
+    noModels(), field('Name', name), field('Goal', goal),
+    field('Model of the main chat', main), thinkingField('Thinking in the main chat', mainThinking, main),
+    field('Model of the threads', thread), thinkingField('Thinking in new threads', threadThinking, thread),
+    field('Instructions for every chat', instructions), field('Decisions and current state', overview),
     h('div', { class: 'projects-muted', 'data-part': 'code-line' }, codeLine()),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);
     const [thread_endpoint_id, thread_model] = readModel(thread);
     _project = await api(`/projects/${_project.id}`, 'PATCH', {
       name: name.value, main_endpoint_id, main_model, thread_endpoint_id, thread_model,
+      main_thinking: mainThinking.value, thread_thinking: threadThinking.value, goal: goal.value,
       instructions: instructions.value, overview: overview.value,
     });
     uiModule.showToast('Project saved');
@@ -1713,8 +1758,10 @@ function renderSettings(body) {
   });
   const allowed = h('section', { class: 'projects-form projects-github' });
   connections.settings(allowed, own);
+  const others = h('section', { class: 'projects-form projects-github' });
+  projectMessages.settings(others, own);
   const section = h('section', { class: 'projects-form projects-github' });
-  body.append(rules, allowed, section);
+  body.append(rules, allowed, others, section);
   renderGithub(section);
 }
 

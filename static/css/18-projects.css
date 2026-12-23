@@ -451,6 +451,9 @@ body.projects-open .chat-container { display: none; }
 .projects-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .projects-thread-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0 4px; opacity: 1; }
 .projects-thread-meta select { width: auto; max-width: 280px; margin-left: 8px; padding: 3px 6px; }
+.projects-thread-meta .projects-thinking { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 3px 8px; cursor: pointer; }
+.projects-thread-meta .projects-thinking:is(:hover, :focus, [aria-expanded="true"]):not(:disabled) { background: color-mix(in srgb, var(--fg) 13%, var(--bg)); }
+.projects-thread-meta .projects-thinking:disabled { opacity: 0.6; cursor: default; }
 .projects-thread-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .projects-thread-body :is(.projects-scroll, .projects-foot) { padding-left: 0; padding-right: 0; }
 .projects-thread-body :is(.projects-messages, .projects-foot) { max-width: none; }
@@ -694,6 +697,9 @@ textarea.projects-field-input { resize: vertical; }
   #projects-nav-list .projects-nav-menu { display: inline-flex; width: 32px; height: 32px; padding: 0 10px; }
 }
 .projects-menu button { width: 100%; border: 0; background: transparent; font-family: inherit; text-align: left; }
+.projects-menu button:has(small) { height: auto; padding-top: 7px; padding-bottom: 7px; }
+.projects-menu button small { display: block; margin-top: 2px; font-size: 0.92em; opacity: 0.72; }
+.projects-menu button:has(.is-chosen) { background: color-mix(in srgb, var(--fg) 13%, transparent); }
 .projects-nav-count { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .projects-nav-count .projects-dot { width: 8px; height: 8px; }
 .projects-nav-more {
