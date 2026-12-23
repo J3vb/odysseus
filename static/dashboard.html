@@ -339,8 +339,25 @@
             esc(i.status || i.state.toLowerCase()) + '</td></tr>';
         }).join('') + '</table>';
     }
+    function trustCertificate(fingerprint){
+      fetch('/api/dashboard/unraid/certificate', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin', body: JSON.stringify({fingerprint: fingerprint})
+      }).then(function(r){ return r.ok ? null : r.json(); })
+        .then(function(problem){ if (problem) alert(problem.detail); loadUnraid(); });
+    }
     function renderUnraid(data){
       var body = $('unraid-body');
+      var certificate = data && data.certificate;
+      if (certificate) {
+        body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>' + esc(data.reason) + ' ' +
+          (certificate.changed ? 'Vertrouw het alleen als je dat zelf hebt veranderd, bijvoorbeeld door Unraid opnieuw te installeren.'
+            : 'Vertrouw je het, dan onthoudt Odysseus het en stuurt het je sleutel alleen naar deze server.') +
+          '<div class="alert-src" style="margin:8px 0;overflow-wrap:anywhere">Vingerafdruk: ' + esc(certificate.fingerprint.match(/../g).join(':')) + '</div>' +
+          '<button type="button" id="unraid-trust">Vertrouw dit certificaat</button></div>';
+        $('unraid-trust').addEventListener('click', function(){ trustCertificate(certificate.fingerprint); });
+        return;
+      }
       if (!data || !data.connected) {
         body.innerHTML = '<div class="placeholder"><span class="dot unknown"></span>' + esc((data && data.reason) || 'niet bereikbaar') +
           (data && data.setup ? ' Zet bij <a class="inline-link" href="/chat?open=integrations">Settings, Integrations, Parameters</a> het adres van je server in UNRAID_URL en een API-sleutel in UNRAID_API_KEY.' : '') +
