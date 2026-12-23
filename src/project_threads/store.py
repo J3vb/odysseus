@@ -16,6 +16,14 @@ LOG_MAX_BYTES = 2 * 1024**3
 _PRUNE_EVERY = 500
 
 ACTIVE_STATUSES = ("queued", "running")
+ASKING = "asking"
+WAITING = "waiting"
+# A thread that waits for an answer is not finished, so its work is not sent or merged yet. WAITING is for a command.
+OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING, WAITING)
+
+# The start of the lists of commands that a project always and never allows.
+ALWAYS = ("npm test", "node --check", "node --test", "pytest", "python -m pytest", "git status", "git diff")
+NEVER = ("git push", "sudo")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -83,6 +91,12 @@ CREATE TABLE IF NOT EXISTS shown_files (
     created_at REAL NOT NULL,
     UNIQUE (chat_id, name)
 );
+CREATE TABLE IF NOT EXISTS web_addresses (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    address TEXT NOT NULL,
+    url TEXT NOT NULL,
+    PRIMARY KEY (project_id, address)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS github_logins (
     owner TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -100,6 +114,11 @@ _ADDED_COLUMNS = (
     ("projects", "auto_merge", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "known_checks", "TEXT NOT NULL DEFAULT '[]'"),
     ("projects", "ignored_checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "commands_on", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_ask", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
+    ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
+    ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -249,7 +268,7 @@ class Store:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM(c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
@@ -399,6 +418,19 @@ class Store:
             rows = db.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND id > ? ORDER BY id", (chat_id, after)).fetchall()
         return [{**dict(row), "meta": json.loads(row["meta"])} for row in rows]
+
+    # Addresses on the internet that the chats of a project may open
+
+    def add_web_addresses(self, project_id: str, addresses: dict[str, str]) -> None:
+        with self._db() as db:
+            db.executemany("INSERT OR IGNORE INTO web_addresses (project_id, address, url) VALUES (?,?,?)",
+                           [(project_id, address, url) for address, url in addresses.items()])
+
+    def web_address(self, project_id: str, address: str) -> str:
+        with self._db() as db:
+            row = db.execute("SELECT url FROM web_addresses WHERE project_id = ? AND address = ?",
+                             (project_id, address)).fetchone()
+        return row["url"] if row else ""
 
     # Usage, kept when the log is cleaned up
 

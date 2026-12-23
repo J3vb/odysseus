@@ -13,13 +13,15 @@ import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
 from . import context, models
-from .git_ops import Git, GitError
+from .commands import RUN_COMMAND, Commands, WaitForUser
+from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
 from .pulls import Busy, PullRequests
-from .store import ACTIVE_STATUSES, Store
-from .tools import (MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, clean_steps,
-                    parse_arguments)
+from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store
+from .tools import (ASK_TOOLS, MAIN_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError,
+                    clean_question, clean_steps, parse_arguments)
+from .web import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
 
@@ -130,13 +132,16 @@ class Runner:
         self.live: dict[str, dict] = {}
         self.pulls = PullRequests(self, connect)
         self.github_login = GithubLogin(store, connect)
+        self.commands = Commands(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
         return self._merge_locks.setdefault(project["repo_path"], asyncio.Lock())
 
     async def remove_clone(self, chat: dict) -> None:
-        await asyncio.to_thread(shutil.rmtree, self.clone_path(chat), ignore_errors=True)
+        clone = self.clone_path(chat)
+        for folder in (os.path.dirname(clone), self.git.git_folder(clone)):
+            await asyncio.to_thread(remove_folder, folder)
 
     def recover(self) -> None:
         for chat in self.store.stop_interrupted_chats():
@@ -146,9 +151,6 @@ class Runner:
 
     def clone_path(self, chat: dict) -> str:
         return os.path.join(self.store.folder, "threads", chat["project_id"], chat["id"], "repo")
-
-    def is_busy(self, chat_id: str) -> bool:
-        return chat_id in self._tasks
 
     def check_space(self) -> None:
         free = self._free_space()
@@ -161,9 +163,10 @@ class Runner:
     def send(self, chat_id: str, text: str, meta: Optional[dict] = None,
              pictures: Iterable[tuple[str, bytes]] = ()) -> dict:
         chat = self.store.get_chat(chat_id)
-        if chat["status"] in ACTIVE_STATUSES or chat_id in self._tasks:
+        if chat["status"] in ACTIVE_STATUSES or self.is_working(chat_id):
             raise Busy("This chat is still working. Wait until it is done, or stop it first.")
-        by_user = not meta
+        self.commands.withdraw(chat, "The user sent a message instead.")
+        by_user = not meta or "answer_to" in meta
         kept = [self.store.add_sent_picture(chat["project_id"], chat_id, *picture) for picture in pictures]
         if kept:
             meta = {**(meta or {}), "pictures": kept}
@@ -173,6 +176,31 @@ class Runner:
         self.store.log(chat["project_id"], chat_id, "message", text=_short(text))
         self._launch(chat)
         return message
+
+    def is_working(self, chat_id: str) -> bool:
+        return chat_id in self._tasks
+
+    def resume(self, chat: dict) -> None:
+        """Go on after the user answered a question about a command."""
+        self._launch(chat)
+
+    def question(self, chat_id: str) -> Optional[dict]:
+        """The question that still waits for an answer of the user."""
+        for message in reversed(self.store.list_messages(chat_id)):
+            if message["role"] == "user":
+                return None
+            if message["meta"].get("ask"):
+                return {"message_id": message["id"], **message["meta"]["ask"]}
+        return None
+
+    def answer(self, chat_id: str, message_id: int, option: int) -> dict:
+        """The user chose one of the buttons."""
+        question = self.question(chat_id)
+        if not question or question["message_id"] != message_id:
+            raise Busy("This question already has an answer.")
+        if not 0 <= option < len(question["options"]):
+            raise ToolError("This answer does not exist")
+        return self.send(chat_id, question["options"][option]["label"], {"answer_to": message_id})
 
     def start_thread(self, project: dict, title: str, task: str,
                      endpoint_id: str = "", model: str = "", pictures: Iterable[tuple[str, bytes]] = ()) -> dict:
@@ -209,6 +237,10 @@ class Runner:
         if task and not task.done():
             task.cancel()
             await asyncio.wait({task}, timeout=30)
+        chat = self.store.get_chat(chat_id)
+        if chat and chat["status"] == WAITING:
+            self.commands.withdraw(chat, "The user stopped the thread.")
+            self._finish(chat, "stopped", "Stopped. The work so far is kept.")
 
     async def has_no_code(self, project: dict) -> bool:
         """A project that began without a code folder, and in which nothing was made yet."""
@@ -229,11 +261,14 @@ class Runner:
             empty = await self.has_no_code(project)
             if busy():
                 raise Busy("A thread of this project does not stop yet. Try again in a moment.")
+            chats = self.store.list_chats(project["id"])
             self.store.delete_project(project["id"])
         self._slots.pop(project["id"], None)
+        for chat in chats:
+            await self.remove_clone(chat)
         folders = [os.path.join(self.store.folder, "threads", project["id"])] + ([project["repo_path"]] if empty else [])
         for folder in folders:
-            await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
+            await asyncio.to_thread(remove_folder, folder)
 
     async def shutdown(self) -> None:
         await self.pulls.shutdown()
@@ -258,12 +293,20 @@ class Runner:
                 async with slot:
                     self.store.update_chat(chat_id, status="running")
                     answer = await self._work(project, chat)
+                    question = self.question(chat_id)
+                    if question:
+                        self._finish(chat, ASKING, question["question"])
+                        return
                     if self.store.get_project(project["id"])["github_repo"]:
                         self.live[chat_id].update(activity="sending the work to GitHub", since=time.time())
                         # A stop does not cut this short, else GitHub could have work that is not written down here.
                         await asyncio.shield(self.pulls.publish(project, chat_id))
                     self._finish(chat, "done", answer)
                     self.pulls.wake()
+        except WaitForUser:
+            await self._commit_leftovers(chat, "before a question")
+            command = self.commands.asked(self.store.get_chat(chat_id))["command"]
+            self._finish(chat, WAITING, f"Wants to run a command: {command}")
         except asyncio.CancelledError:
             await asyncio.shield(self._commit_leftovers(chat, "stopped"))
             self._finish(chat, "stopped", "Stopped. The work so far is kept.")
@@ -279,7 +322,7 @@ class Runner:
                                summary=" ".join(re.sub(r"[`*#]", "", text).split())[:_SUMMARY_CHARS])
         self.store.log(chat["project_id"], chat["id"], status, ok=status != "error", text=_short(text))
         if chat["kind"] == "thread":
-            pull = self._pull_text(self.store.get_chat(chat["id"]))
+            pull = self._pull_text(self.store.get_chat(chat["id"])) if status not in (ASKING, WAITING) else ""
             self.report(chat, status, f"{text}\n\n{pull}" if pull else text)
 
     @staticmethod
@@ -347,43 +390,53 @@ class Runner:
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         files = FileTools(root, self.git, writable=kind == "thread")
-        schemas = READ_TOOLS + SHOW_TOOLS + (WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
+        web = WebTools(self.store, project)
+        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + WEB_TOOLS + (
+            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else MAIN_TOOLS)
+        can_run = kind == "thread" and await self.commands.available(project)
         window = await self._window(target)
         answer_tokens = min(8192, window // 4)
         budget = window - answer_tokens - 2500
         seen: dict[str, int] = {}
+        if can_run:
+            schemas = [*schemas, RUN_COMMAND]
+            await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
+        open_calls, text = self.commands.open_calls(chat), ""
 
         for step in range(1, MAX_ROUNDS[kind] + 1):
             project = self.store.get_project(project["id"])
-            system = {"role": "system", "content": context.system_prompt(project, kind)}
-            stored = self.store.list_messages(chat_id)
-            note = _plan_note(stored) if kind == "thread" else ""
-            room = budget - context.estimate_tokens([system])
-            pictures = await self._pictures(stored, room, target)
-            while True:
-                history = context.fit(context.to_model_messages(stored, pictures.get),
-                                      room - len(pictures) * context.PICTURE_TOKENS)
-                if note:
-                    history = context.with_note(history, note)
-                request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
-                try:
-                    text, calls = await self._ask(*request)
-                    break
-                except ModelLooped:
-                    text, calls = await self._ask(*request, again=True)
-                    break
-                except RunFailed as exc:
-                    if not pictures or not _NO_PICTURES.search(str(exc)):
-                        raise
-                    # The model runs without eyes. Go on with the text, it then says itself that it cannot see them.
-                    self._blind[(target.url, target.model)] = time.monotonic()
-                    pictures = {}
+            calls, open_calls = open_calls, []
             if not calls:
-                if not text.strip():
-                    raise RunFailed("The model gave an empty answer. Send a message to try again.")
-                self.store.add_message(chat_id, "assistant", text)
-                return text
-            self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
+                system = {"role": "system", "content": context.system_prompt(project, kind, can_run)}
+                stored = self.store.list_messages(chat_id)
+                note = _plan_note(stored) if kind == "thread" else ""
+                room = budget - context.estimate_tokens([system])
+                pictures = await self._pictures(stored, room, target)
+                while True:
+                    history = context.fit(context.to_model_messages(stored, pictures.get),
+                                          room - len(pictures) * context.PICTURE_TOKENS)
+                    if note:
+                        history = context.with_note(history, note)
+                    request = (project, chat, target, [system, *history], schemas, answer_tokens, step)
+                    try:
+                        text, calls = await self._ask(*request)
+                        break
+                    except ModelLooped:
+                        text, calls = await self._ask(*request, again=True)
+                        break
+                    except RunFailed as exc:
+                        if not pictures or not _NO_PICTURES.search(str(exc)):
+                            raise
+                        # The model runs without eyes. Go on with the text, it then says itself that it cannot see them.
+                        self._blind[(target.url, target.model)] = time.monotonic()
+                        pictures = {}
+                if not calls:
+                    if not text.strip():
+                        raise RunFailed("The model gave an empty answer. Send a message to try again.")
+                    self.store.add_message(chat_id, "assistant", text)
+                    return text
+                self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
+            asked = False
             for call in calls:
                 function = call["function"]
                 signature = function["name"] + function["arguments"]
@@ -392,13 +445,22 @@ class Runner:
                     raise RunFailed(f"The model kept repeating the same step ({function['name']}).")
                 if function["name"] != "update_steps":
                     seen = {key: count for key, count in seen.items() if not key.startswith("update_steps")}
-                result, ok = await self._call_tool(project, chat, files, function)
+                if asked:
+                    result, ok = "Error: not done, the user has to answer your question first.", False
+                else:
+                    result, ok = await self._call_tool(project, chat, files, web, call)
                 meta = {"call_id": call["id"], "name": function["name"], "ok": ok}
                 if ok and function["name"] == "update_steps":
                     meta["steps"] = clean_steps(parse_arguments(function["arguments"])["steps"])
+                if ok and function["name"] == "ask_user":
+                    arguments = parse_arguments(function["arguments"])
+                    meta["ask"] = clean_question(arguments.get("question"), arguments.get("options"))
+                    asked = True
                 self.store.add_message(chat_id, "tool", result, meta)
             if await self._commit(chat, f"step {step}"):
                 seen.clear()
+            if asked:
+                return text
         raise RunFailed(f"Stopped after {MAX_ROUNDS[kind]} steps. Send a message to continue.")
 
     async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
@@ -481,7 +543,9 @@ class Runner:
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
         } for index, call in enumerate(calls)]
 
-    async def _call_tool(self, project: dict, chat: dict, files: FileTools, function: dict) -> tuple[str, bool]:
+    async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
+                         call: dict) -> tuple[str, bool]:
+        function, ok = call["function"], True
         name = function["name"]
         self.live[chat["id"]].update(activity=f"using {name}", since=time.time())
         started = time.monotonic()
@@ -489,16 +553,22 @@ class Runner:
             arguments = parse_arguments(function["arguments"])
             if name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
+            elif name in web.names:
+                result = await web.call(name, arguments)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif name == "update_steps" and chat["kind"] == "thread":
                 clean_steps(arguments.get("steps"))
                 result = "The user sees the list. Go on with the task."
+            elif name == "ask_user":
+                clean_question(arguments.get("question"), arguments.get("options"))
+                result = "The user sees the question. The next message is the answer."
             elif chat["kind"] == "main":
                 result = await self._main_tool(project, name, arguments)
+            elif name == "run_command":
+                result, ok = await self.commands.call(project, chat, call, arguments)
             else:
                 raise ToolError(f"Tool {name} does not exist here")
-            ok = True
         except (ToolError, GitError) as exc:
             result, ok = f"Error: {exc}", False
         self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
@@ -560,7 +630,7 @@ class Runner:
     @staticmethod
     def display_status(chat: dict) -> str:
         merged = chat["merged_commit"] and chat["head_commit"] == chat["base_commit"]
-        return "merged" if merged and chat["status"] not in ACTIVE_STATUSES else chat["status"]
+        return "merged" if merged and chat["status"] not in OPEN_STATUSES else chat["status"]
 
     async def changes(self, chat: dict) -> dict:
         if not chat["base_commit"] or not os.path.isdir(self.clone_path(chat)):
@@ -569,13 +639,13 @@ class Runner:
 
     async def merge(self, project: dict, chat_id: str, expected_head: str) -> str:
         if project["github_repo"]:
-            if self.store.get_chat(chat_id)["status"] in ACTIVE_STATUSES:
-                raise Busy("This thread is still working")
+            if self.store.get_chat(chat_id)["status"] in OPEN_STATUSES:
+                raise Busy("This thread is still working, or waits for your answer")
             return await self.pulls.approve(project, chat_id, expected_head)
         async with self.lock(project):
             chat = self.store.get_chat(chat_id)
-            if chat["status"] in ACTIVE_STATUSES:
-                raise Busy("This thread is still working")
+            if chat["status"] in OPEN_STATUSES:
+                raise Busy("This thread is still working, or waits for your answer")
             if not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
                 raise GitError("There is nothing to merge")
             try:

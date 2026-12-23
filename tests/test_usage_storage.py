@@ -224,6 +224,56 @@ def test_clean_up_only_removes_copies_that_changed_nothing(place):
     assert left == {"ignored", "work", "busy"}
     assert place.runner.store.get_chat(place.chats["nothing"]["id"])
     assert os.listdir(os.path.dirname(place.runner.clone_path(place.chats["nothing"]))) == []
+    gits = os.path.join(place.runner.store.folder, "gits")
+    assert sorted(os.listdir(gits)) == sorted(place.chats[name]["id"] for name in left)
+
+
+def test_what_a_command_makes_by_itself_can_go(place):
+    chat = place.chats["nothing"]
+    clone = place.runner.clone_path(chat)
+    place.runner.git.show_git(clone, chat["base_commit"])
+    for folder in ("node_modules/a", "src/__pycache__"):
+        os.makedirs(os.path.join(clone, folder))
+        with open(os.path.join(clone, folder, "x"), "w") as handle:
+            handle.write("made")
+    assert place.runner.git.is_untouched(clone, chat["base_commit"])
+    assert place.client.post("/api/usage-storage/storage/clean-up").json()["removed"] == 1
+
+
+@pytest.mark.parametrize("command", [
+    ("stash", "-u"), ("switch", "-qc", "other"), ("checkout", "-q", "--detach"), ("tag",), ("init", "-q", "inner")])
+def test_work_that_a_command_hid_in_the_copy_stays(place, command):
+    chat = place.chats["nothing"]
+    clone = place.runner.clone_path(chat)
+    place.runner.git.show_git(clone, chat["base_commit"])
+    if command[0] != "init":
+        with open(os.path.join(clone, "draft.txt"), "w") as handle:
+            handle.write("work")
+    if command[0] in ("stash", "init"):
+        git(clone, *command)
+    else:
+        branch = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=clone, capture_output=True, text=True).stdout.strip()
+        if command[0] != "tag":
+            git(clone, *command)
+        git(clone, "add", "draft.txt")
+        git(clone, "commit", "-qm", "hidden")
+        if command[0] == "tag":
+            git(clone, "tag", "keep")
+            git(clone, "reset", "-q", "--hard", chat["base_commit"])
+        elif command[0] == "switch":
+            git(clone, "switch", "-q", branch)
+        else:
+            os.unlink(os.path.join(clone, "draft.txt"))
+    assert not place.runner.git.is_untouched(clone, chat["base_commit"])
+    assert place.client.post("/api/usage-storage/storage/clean-up").json()["removed"] == 0
+
+
+@pytest.mark.parametrize("status", ["waiting", "asking"])
+def test_a_thread_that_waits_for_an_answer_keeps_its_copy(place, status):
+    place.runner.store.update_chat(place.chats["nothing"]["id"], status=status)
+    report = place.client.post("/api/usage-storage/storage/clean-up").json()
+    assert report["removed"] == 0
+    assert "waiting" in {thread["state"] for thread in report["projects"][0]["threads"]}
 
 
 def test_clean_up_leaves_a_thread_that_just_started(place):

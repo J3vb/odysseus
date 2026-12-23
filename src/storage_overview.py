@@ -9,9 +9,9 @@ import time
 import uuid
 from typing import Optional
 
-from src.project_threads.git_ops import GitError
+from src.project_threads.git_ops import GitError, remove_folder
 from src.project_threads.runner import MIN_FREE_BYTES
-from src.project_threads.store import ACTIVE_STATUSES
+from src.project_threads.store import ACTIVE_STATUSES, OPEN_STATUSES
 
 LAPTOP_FILE = "laptop-meter.json"
 MODELS_FILE = os.path.join("laptop-models", "state.json")
@@ -91,14 +91,20 @@ class Storage:
     def _threads(self, project_id: str) -> str:
         return os.path.join(self._runner().store.folder, "threads", project_id)
 
+    def _copy_size(self, project_id: str, chat: dict) -> int:
+        """The files of a thread and its git data, which sits in a folder of its own."""
+        git = self._runner().git.git_folder(self._runner().clone_path(chat))
+        return folder_size(os.path.join(self._threads(project_id), chat["id"])) + (folder_size(git) if git else 0)
+
     def _measure(self, projects: list[dict], chats: dict[str, list[dict]]) -> dict:
         store = self._runner().store
         repos = {os.path.realpath(project["repo_path"]) for project in projects}
         code = {path: folder_size(path, frozenset(repos - {path})) for path in repos}
-        copies = {chat["id"]: folder_size(os.path.join(self._threads(project_id), chat["id"]))
+        copies = {chat["id"]: self._copy_size(project_id, chat)
                   for project_id, items in chats.items() for chat in items if chat["kind"] == "thread"}
         downloads = os.path.realpath(os.path.join(self._data, "huggingface"))
-        skip = frozenset({downloads, os.path.realpath(os.path.join(store.folder, "threads")), *repos})
+        copied = {os.path.realpath(os.path.join(store.folder, name)) for name in ("threads", "gits")}
+        skip = frozenset({downloads, *copied, *repos})
         return {"code": code, "copies": copies, "downloads": folder_size(downloads),
                 "rest": folder_size(self._data, skip)}
 
@@ -109,18 +115,20 @@ class Storage:
             return self._sizes[1]
 
     def _busy(self, chat: dict) -> bool:
-        return chat["status"] in ACTIVE_STATUSES or self._runner().is_busy(chat["id"])
+        return chat["status"] in OPEN_STATUSES or self._runner().is_working(chat["id"])
 
     def _changed_nothing(self, chat: dict) -> bool:
-        """Look at the copy itself. A file that git ignores was never saved anywhere, so it counts as work."""
+        """Look at the copy itself. A file that git ignores was never saved anywhere, so it counts as work.
+
+        Only what a command makes by itself, such as node_modules, does not count.
+        """
         runner = self._runner()
         clone = runner.clone_path(chat)
         if not chat["base_commit"] or chat["head_commit"] != chat["base_commit"] or not os.path.isdir(clone):
             return False
         try:
-            return (runner.git.head(clone) == chat["base_commit"]
-                    and not runner.git.out(clone, "status", "--porcelain", "--ignored", "--untracked-files=all"))
-        except GitError:
+            return runner.git.is_untouched(clone, chat["base_commit"])
+        except (GitError, OSError):
             return False
 
     async def report(self, owner: str, fresh: bool = False) -> dict:
@@ -135,7 +143,8 @@ class Storage:
                 size = sizes["copies"].get(chat["id"], 0)
                 if chat["kind"] != "thread" or not size or not os.path.isdir(self._runner().clone_path(chat)):
                     continue
-                state = "working" if self._busy(chat) else \
+                state = "waiting" if chat["status"] in OPEN_STATUSES and chat["status"] not in ACTIVE_STATUSES else \
+                    "working" if self._busy(chat) else \
                     "nothing" if await asyncio.to_thread(self._changed_nothing, chat) else "kept"
                 threads.append({"id": chat["id"], "title": chat["title"], "state": state, "size": size})
             path = os.path.realpath(project["repo_path"])
@@ -173,12 +182,18 @@ class Storage:
                 if not current or self._busy(current) or current["head_commit"] != chat["head_commit"]:
                     continue
                 clone = runner.clone_path(chat)
-                gone = os.path.join(os.path.dirname(clone), TRASH + uuid.uuid4().hex)
-                try:
-                    os.rename(clone, gone)
-                except OSError:
+                gone = []
+                for folder in (clone, runner.git.git_folder(clone)):
+                    trash = os.path.join(os.path.dirname(folder), TRASH + uuid.uuid4().hex)
+                    try:
+                        os.rename(folder, trash)
+                    except OSError:
+                        break
+                    gone.append(trash)
+                for folder in gone:
+                    await asyncio.to_thread(remove_folder, folder)
+                if not gone:
                     continue
-                await asyncio.to_thread(shutil.rmtree, gone, ignore_errors=True)
                 runner.store.log(project["id"], chat["id"], "copy removed", commit=chat["base_commit"])
                 removed += 1
         return {"removed": removed, **await self.report(owner, fresh=True)}

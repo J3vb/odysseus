@@ -1,9 +1,32 @@
 # Local fix: Qwen4 tool use, context size and web search query (branch local/qwen4-web-search).
 # Undo: delete this file and run "docker compose up -d".
 # The image is pinned because these files must match its version.
+x-image: &image ghcr.io/odysseus-dev/odysseus@sha256:5117c5e07e5976095ce213e601277ff372e0387a67de34c5fd59a3de723e6113
+
+# Commands of threads in Projects run in these containers. They hold the copies of the threads and nothing else of
+# Odysseus: no data, no keys, no Docker. See src/project_threads/box_server.py.
+x-thread-commands: &thread-commands
+  image: *image
+  entrypoint: ["python", "-I", "/box/box_server.py", "/app/data/project_threads/threads", "/run/box"]
+  command: []
+  user: "${PUID:-1000}:${PGID:-1000}"
+  working_dir: /
+  read_only: true
+  tmpfs:
+    - /tmp:size=2g,mode=1777
+  shm_size: 512m
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 2048
+  mem_limit: 12g
+  stop_grace_period: 5s
+  restart: unless-stopped
+
 services:
   odysseus:
-    image: ghcr.io/odysseus-dev/odysseus@sha256:5117c5e07e5976095ce213e601277ff372e0387a67de34c5fd59a3de723e6113
+    image: *image
     environment:
       # Bing added: the other three often refuse automated searches.
       - SEARXNG_GENERAL_ENGINES=bing,google,brave,duckduckgo
@@ -30,6 +53,7 @@ services:
       - ./static/app.js:/app/static/app.js:ro
       - ./static/sw.js:/app/static/sw.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
+      - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/ui_visibility.js:/app/static/js/ui_visibility.js:ro
       - ./static/css/18-projects.css:/app/static/css/18-projects.css:ro
       # Usage and storage.
@@ -38,3 +62,24 @@ services:
       - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro
       - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
       - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
+
+  thread-commands:
+    <<: *thread-commands
+    network_mode: none
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/run/offline:/run/box
+
+  # Only for a command that the user approved with internet, such as installing packages.
+  thread-commands-online:
+    <<: *thread-commands
+    networks:
+      - thread-commands
+    volumes:
+      - ./src/project_threads:/box:ro
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/run/online:/run/box
+
+networks:
+  thread-commands:

@@ -11,7 +11,7 @@ const TABS = [['usage', 'Usage'], ['storage', 'Storage']];
 const PERIODS = [['7', '7 days'], ['30', '30 days'], ['all', 'All time']];
 const PER_BAR = { 1: 'Saved per day', 7: 'Saved per week', 28: 'Saved per 4 weeks' };
 const WHERE = { chats: 'Chats outside projects', deleted: 'Deleted projects' };
-const STATES = { working: 'Working', nothing: 'Changed nothing', kept: 'Not merged, stays' };
+const STATES = { working: 'Working', waiting: 'Waits for you', nothing: 'Changed nothing', kept: 'Not merged, stays' };
 const PARTS = [
   ['models', 'Local models'], ['code', 'Code folders'], ['copies', 'Thread copies'], ['backups', 'Back-ups'],
   ['rest', 'Chats, files and logs'],
