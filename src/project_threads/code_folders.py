@@ -29,7 +29,7 @@ def pick(folders: list[dict], wanted: Any) -> dict:
     text = str(wanted or "").strip().rstrip("/").casefold()
     found = next((folder for name, folder in names.items() if text == name.casefold()), None)
     if found is None:
-        raise ToolError(f"Say in which code folder the thread works. folder must be one of: {', '.join(names)}")
+        raise ToolError(f"Say which code folder you mean. folder must be one of: {', '.join(names)}")
     return found
 
 
@@ -43,6 +43,8 @@ def with_folder(schemas: list[dict], folders: list[dict]) -> list[dict]:
         function = schema["function"]
         spot = function["parameters"] if function["name"] == "start_thread" else \
             function["parameters"]["properties"]["threads"]["items"] if function["name"] == "suggest_threads" else None
+        if function["name"] == "read_git":
+            function["parameters"]["properties"]["folder"] = {**choice, "description": "The code folder to look in. Not needed with thread_id."}
         if spot:
             spot["properties"]["folder"] = choice
             spot["required"] = [*spot["required"], "folder"]
