@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.project_threads import context, models
+from src.project_threads import context, memory, models
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.runner import Busy, Runner
 from src.project_threads.store import Store, redact
@@ -567,6 +567,57 @@ async def test_the_main_chat_can_ask_and_takes_a_typed_answer(setup):
     assert runner.store.list_messages(main)[-1]["content"] == "Fine"
 
 
+async def test_chats_share_a_memory(setup):
+    runner, project, fake = setup
+    mine = memory.save_note(runner.store, project["id"], "Screen text is in English", memory.BY_USER)
+    fake.script["thread"] = [[call("remember", note="The API needs a key")], [call("remember", note="x" * 301)],
+                             [call("remember", note="token ghp_" + "a" * 30)],
+                             [call("remember", note="Screen text is in Dutch", replaces=mine["id"])], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Look at the API", "x")
+    await settle(runner)
+    assert [m["meta"]["ok"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"] == [True, False, False, False]
+    notes = runner.store.list_notes(project["id"])
+    assert [(note["text"], note["source"]) for note in notes] == [
+        ("Screen text is in English", "you"), ("The API needs a key", "Look at the API")]
+    fake.script["main"] = [[call("remember", note="The API needs a key and a name", replaces=notes[1]["id"])], [{"delta": "Fine"}]]
+    main = runner.store.main_chat(project["id"])["id"]
+    runner.send(main, "Better")
+    await settle(runner)
+    system = fake.requests[-1][1][0]["content"]
+    assert "Screen text is in English (from the user)" in system and "a key and a name (from main chat)" in system
+    assert "read_skill" not in fake.requests[-1][2]
+    assert memory.save_note(runner.store, project["id"], "screen text is in english", "x")["id"] == mine["id"]
+    for index in range(memory.MAX_NOTES - 2):
+        memory.save_note(runner.store, project["id"], f"note {index}", "x")
+    with pytest.raises(ToolError, match="full"):
+        memory.save_note(runner.store, project["id"], "one more", "x")
+
+
+@pytest.fixture
+def skills(monkeypatch):
+    class Skills:
+        def index_for(self, owner=None, active_toolsets=None):
+            assert (owner, active_toolsets) == ("me", [])
+            return [{"name": name, "description": f"About {name}"} for name in ("sql", "notes")]
+
+        def read_skill_md(self, name, owner=None):
+            return f"How to {name}"
+
+    monkeypatch.setattr(memory, "_skills", Skills)
+
+
+async def test_only_chosen_skills_can_be_read(setup, skills):
+    runner, project, fake = setup
+    runner.store.update_project(project["id"], skills='["sql", "gone"]')
+    fake.script["thread"] = [[call("read_skill", name="sql")], [call("read_skill", name="notes")], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Query", "x")
+    await settle(runner)
+    results = [m["content"] for m in runner.store.list_messages(chat["id"]) if m["role"] == "tool"]
+    assert results == ["How to sql", "Error: This skill is not switched on for this project"]
+    system = fake.requests[0][1][0]["content"]
+    assert "- sql: About sql" in system and "About notes" not in system
+
+
 async def test_restart_marks_busy_chats(setup):
     runner, project, _ = setup
     thread = runner.store.create_thread(project["id"], "T")
@@ -715,6 +766,23 @@ def test_api_answers_a_question(client, setup):
     assert api.post(url, json=body).json()["content"] == "Sidebar"
     assert api.post(url, json=body).status_code == 409
     assert wait_for("done")["question"] is None
+
+
+def test_api_memory_and_skills(client, setup, skills):
+    api, _, _ = client
+    base = f"/api/project-threads/projects/{setup[1]['id']}"
+    note = api.post(base + "/memory", json={"text": " Use  tabs "}).json()
+    assert (note["text"], note["source"]) == ("Use tabs", "you")
+    assert api.post(base + "/memory", json={"text": " "}).status_code == 400
+    assert api.put(f"{base}/memory/{note['id']}", json={"text": "Use spaces"}).json()["text"] == "Use spaces"
+    assert api.put(f"{base}/memory/999", json={"text": "x"}).status_code == 400
+    assert api.put(base + "/skills", json={"name": "sql", "on": True}).json() == {"skills": ["sql"]}
+    assert api.put(base + "/skills", json={"name": "nope", "on": True}).status_code == 404
+    shown = api.get(base + "/memory").json()
+    assert [(skill["name"], skill["on"]) for skill in shown["skills"]] == [("sql", True), ("notes", False)]
+    api.delete(f"{base}/memory/{note['id']}")
+    assert api.get(base + "/memory").json()["notes"] == []
+    assert api.put(base + "/skills", json={"name": "sql", "on": False}).json() == {"skills": []}
 
 
 def test_api_search_shows_the_place_of_the_text(client, setup):

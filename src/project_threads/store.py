@@ -97,6 +97,14 @@ CREATE TABLE IF NOT EXISTS web_addresses (
     url TEXT NOT NULL,
     PRIMARY KEY (project_id, address)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_project ON notes(project_id, id);
 CREATE TABLE IF NOT EXISTS github_logins (
     owner TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -120,6 +128,7 @@ _ADDED_COLUMNS = (
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "position", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "skills", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_note", "TEXT NOT NULL DEFAULT ''"),
@@ -303,6 +312,7 @@ class Store:
         shown = [item["id"] for item in self.list_shown_files(project_id)]
         with self._db() as db:
             db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE project_id = ?)", (project_id,))
             db.execute("DELETE FROM chats WHERE project_id = ?", (project_id,))
@@ -461,6 +471,29 @@ class Store:
                 "ORDER BY m.id DESC LIMIT :rest",
                 {"owner": owner, "found": found, "rest": limit - len(rows)}).fetchall()
         return [dict(row) for row in rows]
+
+    # Memory of a project
+
+    def list_notes(self, project_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT id, text, source, created_at FROM notes WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_note(self, project_id: str, text: str, source: str) -> dict:
+        now = time.time()
+        with self._db() as db:
+            cursor = db.execute("INSERT INTO notes (project_id, text, source, created_at) VALUES (?,?,?,?)",
+                                (project_id, text, source, now))
+        return {"id": cursor.lastrowid, "text": text, "source": source, "created_at": now}
+
+    def change_note(self, project_id: str, note_id: int, text: str, source: str) -> None:
+        with self._db() as db:
+            db.execute("UPDATE notes SET text = ?, source = ?, created_at = ? WHERE id = ? AND project_id = ?",
+                       (text, source, time.time(), note_id, project_id))
+
+    def delete_note(self, project_id: str, note_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM notes WHERE id = ? AND project_id = ?", (note_id, project_id))
 
     # Usage, kept when the log is cleaned up
 

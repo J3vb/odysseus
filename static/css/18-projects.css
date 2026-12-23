@@ -489,6 +489,14 @@ textarea.projects-field-input { resize: vertical; }
 .projects-from { align-self: stretch; }
 
 .projects-clone { display: flex; flex-direction: column; gap: 8px; margin-top: -6px; overflow-wrap: anywhere; }
+.projects-memory { display: flex; flex-direction: column; gap: 28px; }
+.projects-memory p { margin: 4px 0 10px; }
+.projects-memory-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--projects-line); }
+.projects-memory-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.projects-memory-row small { display: block; margin-top: 2px; font-size: 12px; opacity: 0.72; }
+.projects-memory-add { display: flex; gap: 8px; margin-top: 6px; }
+.projects-memory-add input { flex: 1; min-width: 0; }
+
 .projects-github { margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--projects-line); }
 .projects-choice { display: flex; align-items: flex-start; gap: 16px; cursor: pointer; }
 .projects-choice > span { flex: 1; }
