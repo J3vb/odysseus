@@ -2428,6 +2428,7 @@ export async function threadsNow() {
   const newest = (a, b) => b.at - a.at;
   const all = lists.flat();
   return {
+    all: projects.filter(project => !project.archived).map(({ id, name }) => ({ id, name })),
     waiting: all.filter(({ chat }) => isAsking(chat) || isWaiting(chat) || isReady(chat)).map(item => row(item, isAsking(item.chat)
       ? item.chat.question?.question || 'asks you something'
       : isWaiting(item.chat) ? waitsFor(item.chat) : PULLS[item.chat.pull?.state]?.why || 'ready to merge')).sort(newest),

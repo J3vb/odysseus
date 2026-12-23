@@ -57,6 +57,7 @@ Vendored in `static/lib/` and served directly:
 
 | Library | Purpose | License |
 |---|---|---|
+| [three.js](https://github.com/mrdoob/three.js) v0.188.0 | The 3D board of the dashboard (`three/three.module.min.js`) | MIT ([full notice](licenses/three-MIT-LICENSE.txt)) |
 | [highlight.js](https://github.com/highlightjs/highlight.js) v11.9.0 | Code syntax highlighting | BSD-3-Clause ([full notice](licenses/highlightjs-BSD-3-Clause.txt)) |
 | [SheetJS / xlsx](https://github.com/SheetJS/sheetjs) v0.20.3 (`xlsx.full.min.js`) | Spreadsheet (`.xlsx`) read/write | Apache-2.0 ([full notice](licenses/SheetJS-Apache-2.0.txt)) |
 | [docx](https://github.com/dolanmiu/docx) v8.5.0 (`docx.umd.min.js`) | Generate `.docx` documents | MIT and bundled permissive notices ([full notices](licenses/docx-8.5.0-NOTICES.txt)) |
@@ -70,7 +71,9 @@ either. Only the `.woff2` KaTeX fonts are shipped, matching `static/fonts/`; the
 `.woff` and `.ttf` variants its stylesheet also lists are never requested by a
 browser that supports `woff2`. The bundles are the published npm artifacts,
 unmodified — `.gitattributes` turns the whitespace check off for `static/lib/`
-so they can stay byte-identical to upstream.
+so they can stay byte-identical to upstream. three.js is the exception: npm has no
+minified build of it, so `build/three.module.js` was bundled and minified with esbuild.
+It is loaded only when the dashboard opens.
 
 Exact artifact hashes, upstream archive members, local filename mappings and
 notice sources are recorded in [THIRD_PARTY_PROVENANCE.json](THIRD_PARTY_PROVENANCE.json).

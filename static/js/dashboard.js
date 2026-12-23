@@ -1,270 +1,208 @@
-// The dashboard, in the place of the empty chat: what waits for the user, the Unraid server and the home network.
-// Talks to /api/dashboard (routes/dashboard_routes.py) and to the threads of the projects.
+// The dashboard, in the place of the empty chat: a living board of the home (dashboardBoard.js) with what the user needs around it.
+// What is on it comes from dashboardModules.js. A browser without 3D, and a phone below the board, shows the panels in one list.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
-import settingsModule from './settings.js?v=20260912writingstyle3';
-import { h, icon, button, ago, hideSidebarOnPhone, closeProjects, openProjectThread, threadsNow } from './projects.js';
+import { h, icon, hideSidebarOnPhone, closeProjects } from './projects.js';
+import { MODULES, REFRESH_MS, call, many, messageRow, threadRow } from './dashboardModules.js';
 
-const API = `${window.location.origin}/api/dashboard`;
-const REFRESH_MS = 30_000;
-const DISK_FULL = 95;
-const BUSY = 90;
 const BUTTONS = ['sidebar-dashboard-btn', 'rail-dashboard'];
 // A click on one of these shows something in the place of the dashboard.
 const CHAT_BUTTONS = '#session-list, #sidebar-new-chat-btn, #rail-new-session, #sidebar-brand-btn, #mobile-new-chat-btn, #tool-compare-btn, #rail-compare';
-const DISK_PROBLEMS = {
-  DISK_DSBL: 'is disabled', DISK_DSBL_NEW: 'is disabled', DISK_NP_DSBL: 'is missing', DISK_NP_MISSING: 'is missing',
-  DISK_INVALID: 'is not valid', DISK_WRONG: 'is the wrong disk', DISK_NEW: 'is new',
-};
-const UNRAID_PARTS = {
-  system: 'the version', load: 'CPU and memory', array: 'the disks', parity: 'the parity check', docker: 'the containers', vms: 'the virtual machines',
-};
-const LOADERS = {
-  threads: threadsNow,
-  messages: () => call('/alerts'),
-  unraid: () => call('/unraid'),
-  network: () => call('/network'),
-};
+const NARROW = '(max-width: 1000px)';
+const SOURCES = [{ id: 'messages', load: () => call('/dashboard/alerts') }, ...MODULES.filter(module => module.load)];
 
 let _view = null;
 // Whether the dashboard comes back when Projects or Usage is closed: yes, until the user opens a chat.
 let _isHome = false;
-let _timer = null;
+let _timers = [];
 let _shown = {};
 let _data = {};
+let _read = {};
+let _board = null;
+let _sizes = null;
+// The module in the panel: null is the overview, undefined is nothing chosen yet.
+let _chosen;
 
-async function call(path, method = 'GET', body = undefined) {
-  const response = await fetch(API + path, {
-    method, credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
-  });
-  const answer = await response.json().catch(() => null);
-  if (response.status === 403 && method === 'GET') return { hidden: true };
-  if (!response.ok) throw new Error(typeof answer?.detail === 'string' ? answer.detail : `The server answered with ${response.status}`);
-  return answer;
-}
+const part = name => _view.querySelector(`[data-part="${name}"]`);
+const chosen = () => (_chosen === undefined ? MODULES.find(({ id }) => _read[id]?.urgent)?.id || null : _read[_chosen] ? _chosen : null);
 
-// ── Words and numbers ──
-
-const many = (count, one, more) => `${count} ${count === 1 ? one : more}`;
-const percent = (part, whole) => Math.min(100, Math.round((100 * part) / whole));
-
-// Disks are sold in steps of 1000, and Unraid counts the same way.
-function size(bytes) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  let step = 0;
-  let value = bytes;
-  while (value >= 1000 && step < units.length - 1) {
-    value /= 1000;
-    step += 1;
-  }
-  return `${value.toFixed(value >= 100 || step < 4 ? 0 : 1).replace('.0', '')} ${units[step]}`;
-}
-
-function diskName(name) {
-  const [, word, number] = /^(disk|parity|cache)(\d*)$/.exec(name) || [];
-  return word ? `${word[0].toUpperCase()}${word.slice(1)}${number && ` ${number}`}` : name;
-}
-
-const diskProblem = disk => (disk.status === 'DISK_OK' || !disk.status ? '' : DISK_PROBLEMS[disk.status] || 'has a problem');
-const isUnhealthy = item => /unhealthy/i.test(item.status || '');
-
-function serverProblems(unraid) {
-  if (!unraid || unraid.hidden || unraid.setup) return [];
-  if (unraid.certificate) return ['Your server waits for your trust.'];
-  if (!unraid.connected) return ['Your server cannot be reached.'];
-  const { array, parity } = unraid;
-  return [
-    ...(array && array.state !== 'STARTED' ? ['The disks of your server are off.'] : []),
-    ...(array?.disks || []).filter(diskProblem).map(disk => `${diskName(disk.name)} ${diskProblem(disk)}.`),
-    ...(parity?.errors ? [`The parity check found ${many(parity.errors, 'error', 'errors')}.`] : []),
-    ...(unraid.docker || []).filter(isUnhealthy).map(item => `${item.name} is unhealthy.`),
-  ];
-}
+// ── What there is to say ──
 
 function headline() {
-  const { threads, messages, unraid } = _data;
-  const problems = serverProblems(unraid);
-  const waiting = threads?.waiting?.length || 0;
-  const unread = messages?.unread || 0;
+  const problems = MODULES.flatMap(({ id }) => (_read[id]?.problems || []).map(text => ({ text, id })));
+  const waiting = _data.projects?.waiting?.length || 0;
+  const unread = _data.messages?.unread || 0;
   const lines = [
     ...problems.slice(0, 2),
-    problems.length > 2 && `Your server has ${many(problems.length - 2, 'more problem', 'more problems')}.`,
-    waiting > 0 && many(waiting, 'thread waits for you.', 'threads wait for you.'),
-    unread > 0 && many(unread, 'new message.', 'new messages.'),
+    problems.length > 2 && { text: `And ${many(problems.length - 2, 'more problem', 'more problems')}.`, id: problems[2].id },
+    waiting > 0 && { text: many(waiting, 'thread waits for you.', 'threads wait for you.'), id: 'projects' },
+    unread > 0 && { text: many(unread, 'new message.', 'new messages.'), id: null },
   ].filter(Boolean);
   if (lines.length) return lines;
-  if (Object.keys(LOADERS).some(part => !(part in _data))) return ['One moment, looking around.'];
-  return [unraid?.connected && 'Your server is fine.', 'Nothing waits for you.'].filter(Boolean);
+  if (SOURCES.some(({ id }) => !(id in _data))) return [{ text: 'One moment, looking around.' }];
+  return [_data.server?.connected && { text: 'Your server is fine.', id: 'server' }, { text: 'Nothing waits for you.' }].filter(Boolean);
 }
 
-// ── The parts of the page ──
-
-function heading(title, note, ...rest) {
-  return h('header', { class: 'dash-head' }, h('h2', {}, title), note && h('span', { class: 'dash-muted' }, note), ...rest);
-}
-
-function threadRow(item) {
-  return h('li', {}, h('button', { type: 'button', class: 'dash-row', onclick: () => openProjectThread(item.projectId, item.id) },
-    h('span', { class: `projects-dot is-${item.dot}` }),
-    h('span', { class: 'dash-row-text' }, h('strong', {}, item.title), h('span', {}, item.why)),
-    h('span', { class: 'dash-row-side' }, h('span', {}, item.project), h('span', {}, ago(item.at)))));
-}
-
-function messageRow(message) {
-  const read = async () => {
-    await attempt(() => call('/alerts/read', 'POST', { id: message.id }));
-    await load('messages');
-  };
-  const kind = { warn: 'waiting', error: 'error' }[message.level] || 'done';
-  return h('li', { class: 'dash-row' },
-    h('span', { class: `projects-dot is-${kind}` }),
-    h('span', { class: 'dash-row-text' }, h('strong', {}, message.title), message.body && h('span', {}, message.body)),
-    h('span', { class: 'dash-row-side' }, message.source && h('span', {}, message.source), message.created_at && h('span', {}, ago(Date.parse(message.created_at) / 1000))),
-    button('Got it', read, { 'aria-label': `Got it: ${message.title}` }));
-}
-
-function waitingPart() {
-  const { waiting = [], working = [] } = _data.threads || {};
+function overview() {
+  const { waiting = [], working = [] } = _data.projects || {};
   const unread = (_data.messages?.alerts || []).filter(message => !message.read);
-  const rows = [...unread.map(messageRow), ...waiting.map(threadRow)];
-  return [
-    rows.length > 0 && h('section', { 'aria-label': 'Waits for you' }, heading('Waits for you'), h('ul', { class: 'dash-rows' }, rows)),
-    working.length > 0 && h('section', { 'aria-label': 'Working now' }, heading('Working now'),
-      h('ul', { class: 'dash-names is-wide' }, working.map(item => h('li', {}, h('span', { class: 'projects-dot is-running' }),
-        h('button', { type: 'button', onclick: () => openProjectThread(item.projectId, item.id) }, item.title), h('small', {}, `${item.project}, ${ago(item.at)}`))))),
-  ];
+  const list = (title, rows) => rows.length > 0 && h('section', {}, h('h3', {}, title), h('ul', { class: 'dash-rows' }, rows));
+  return [list('Waits for you', [...unread.map(messageRow), ...waiting.map(threadRow)]), list('Working now', working.map(threadRow))].filter(Boolean);
 }
 
-function bay(disk) {
-  const problem = diskProblem(disk);
-  const full = disk.size ? percent(disk.used || 0, disk.size) : null;
-  const state = problem ? 'is-wrong' : full >= DISK_FULL ? 'is-full' : '';
-  const tray = h('div', { class: 'dash-tray' }, h('span', { class: 'dash-led' }), full !== null && h('span', { class: 'dash-fill' }));
-  tray.style.setProperty('--full', `${full || 0}%`);
-  return h('li', { class: `dash-bay ${state} is-${disk.kind}` }, tray,
-    h('strong', {}, diskName(disk.name)),
-    state && h('span', { class: 'dash-wrong' }, problem.replace(/^(is|has) /, '') || 'almost full'),
-    full !== null && h('span', {}, `${full}% of ${size(disk.size)}`),
-    !problem && h('span', { class: 'dash-muted' }, disk.temp ? `${Math.round(disk.temp)} °C` : 'asleep'));
+function state({ items = [], urgent }) {
+  const states = items.map(item => item.state);
+  return urgent ? 'waits' : ['wrong', 'waits', 'busy', 'ok'].find(name => states.includes(name)) || (items.length ? 'off' : 'ok');
 }
 
-function meter(label, value, note = '') {
-  const bar = h('span', { class: `dash-meter ${value >= BUSY ? 'is-full' : ''}` }, h('span', {}));
-  bar.firstChild.style.width = `${value}%`;
-  return h('div', { class: 'dash-reading' }, h('dt', {}, label), h('dd', {}, h('strong', {}, `${Math.round(value)}%`), note && h('span', { class: 'dash-muted' }, note), bar));
+// ── Drawing ──
+
+// Only what changed is drawn again, so a click or the keyboard focus is not lost.
+function changed(name, value) {
+  const print = JSON.stringify(value);
+  if (_shown[name] === print) return false;
+  _shown[name] = print;
+  return true;
 }
 
-function readings({ array, load, parity }) {
-  return h('dl', { class: 'dash-readings' },
-    array?.total > 0 && meter('Storage', percent(array.used, array.total), `${size(array.total - array.used)} free`),
-    typeof load?.cpu === 'number' && meter('CPU', load.cpu),
-    typeof load?.memory === 'number' && meter('Memory', load.memory),
-    parity?.status === 'RUNNING' && meter('Parity check', parity.progress || 0));
-}
-
-function programs(title, items) {
-  if (!items?.length) return null;
-  const running = item => item.state === 'RUNNING';
-  const rank = item => (isUnhealthy(item) ? 0 : running(item) ? 1 : 2);
-  const sorted = [...items].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  return h('section', { class: 'dash-programs', 'aria-label': title }, heading(title, `${items.filter(running).length} of ${items.length} running`),
-    h('ul', { class: 'dash-names' }, sorted.map(item => {
-      const state = isUnhealthy(item) ? 'unhealthy' : running(item) ? '' : { SHUTOFF: 'off', PAUSED: 'paused' }[item.state] || 'stopped';
-      return h('li', { class: ['is-wrong', '', 'is-off'][rank(item)], title: item.status || '' }, h('span', { class: 'dash-led' }), h('span', {}, item.name), state && h('small', {}, state));
-    })));
-}
-
-function trustPart({ certificate, reason }) {
-  const trust = async () => {
-    await attempt(() => call('/unraid/certificate', 'POST', { fingerprint: certificate.fingerprint }));
-    await load('unraid');
-  };
-  return h('div', { class: 'dash-notice' }, h('p', {}, reason, ' ', certificate.changed
-    ? 'Only trust it when you changed this yourself, for example by installing Unraid again.'
-    : 'When you trust it, Odysseus remembers it and sends your key to this server only.'),
-  h('p', { class: 'dash-muted dash-print' }, `Fingerprint ${certificate.fingerprint.match(/../g).join(':')}`),
-  button('Trust this certificate', trust, { kind: 'is-main' }));
-}
-
-function serverPart() {
-  const { unraid } = _data;
-  if (!unraid || unraid.hidden) return [];
-  const part = (...content) => h('section', { class: 'dash-server', 'aria-label': 'Server' }, content);
-  const toParameters = label => button(label, () => settingsModule.open('integrations'));
-  if (unraid.certificate) return [part(heading('Server'), trustPart(unraid))];
-  if (unraid.setup) {
-    return [part(heading('Server'), h('div', { class: 'dash-notice' },
-      h('p', {}, 'See your Unraid server here. Add its address as UNRAID_URL and an API key as UNRAID_API_KEY under Parameters.'), toParameters('Open Parameters')))];
+function draw() {
+  if (!_view) return;
+  _read = Object.fromEntries(MODULES.map(module => [module.id, module.read(_data)]).filter(([, found]) => found));
+  const lines = headline();
+  if (changed('headline', lines)) {
+    part('headline').replaceChildren(...lines.flatMap(({ text, id }) => [
+      id === undefined ? h('span', {}, text) : h('button', { type: 'button', onclick: () => choose(id) }, text), ' ']).slice(0, -1));
   }
-  if (!unraid.connected) return [part(heading('Server'), h('div', { class: 'dash-notice' }, h('p', {}, unraid.reason), toParameters('Open Parameters')))];
-  const { array, system, missing = {} } = unraid;
-  return [
-    part(
-      heading('Server', system?.version && `Unraid ${system.version}`, /^https?:/.test(unraid.url)
-        && h('a', { class: 'dash-link', href: unraid.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open Unraid')),
-      h('div', { class: 'dash-machine' },
-        array?.disks.length > 0 && h('ul', { class: 'dash-bays', 'aria-label': 'Disks' }, array.disks.map(bay)), readings(unraid)),
-      Object.entries(missing).map(([name, why]) => h('p', { class: 'dash-muted' }, `Nothing known about ${UNRAID_PARTS[name]}. ${why}`))),
-    programs('Containers', unraid.docker),
-  ];
+  const now = chosen();
+  const shown = MODULES.filter(({ id }) => _read[id]);
+  if (changed('modules', shown.map(({ id }) => [id, _read[id].note, state(_read[id]), id === now]))) {
+    const focused = document.activeElement?.closest?.('[data-module]')?.dataset.module;
+    part('modules').replaceChildren(...shown.map(({ id, title }) => h('button', {
+      type: 'button', class: `dash-module is-${state(_read[id])}`, 'data-module': id, 'aria-pressed': String(id === now), onclick: () => choose(id === chosen() ? null : id),
+    }, h('span', { class: 'dash-led' }), h('strong', {}, title), h('span', {}, _read[id].note))));
+    if (focused) part('modules').querySelector(`[data-module="${focused}"]`)?.focus();
+  }
+  drawPanels(shown, now);
+  _board?.update(shown.filter(({ id }) => _read[id].items?.length).map(({ id, title, link }) => ({ id, title, link, items: _read[id].items })),
+    { state: 'ok', levels: _read.core?.levels || [] });
+  _board?.focus(now);
+  measure();
 }
 
-function networkPart() {
-  const { network } = _data;
-  if (!network?.devices?.length) return null;
-  return h('section', { class: 'dash-programs', 'aria-label': 'Home network' }, heading('Home network'),
-    h('ul', { class: 'dash-names' }, network.devices.map(device => h('li', { class: device.online ? '' : 'is-off', title: device.address },
-      h('span', { class: 'dash-led' }), h('span', {}, device.name || device.address),
-      !device.online && h('small', {}, device.online === false ? 'no answer' : device.note || 'unknown')))));
+function drawPanels(shown, now) {
+  const panels = part('panels');
+  for (const { id, title, make, sources } of [
+    { id: 'overview', make: overview, sources: [_data.messages, _data.projects] },
+    ...shown.map(module => ({ ...module, make: _read[module.id].panel, sources: [_data[module.id] || _data[module.link], _read[module.id].note] })),
+  ]) {
+    let panel = panels.querySelector(`[data-panel="${id}"]`);
+    if (!panel) {
+      panel = h('section', { class: 'dash-panel', 'data-panel': id, 'aria-label': title || 'Overview' });
+      panels.append(panel);
+    }
+    if (changed(`panel-${id}`, sources)) {
+      const content = make();
+      panel.replaceChildren(...[title && h('header', { class: 'dash-head' }, h('h2', {}, title), h('span', { class: 'dash-muted' }, _read[id].note),
+        h('button', { type: 'button', class: 'projects-icon-btn dash-close', title: 'Close', 'aria-label': `Close ${title}`, onclick: () => choose(null) }, icon('close', 18))), ...content].filter(Boolean));
+      panel.classList.toggle('is-empty', !content.length);
+    }
+    panel.classList.toggle('is-chosen', id === (now || 'overview'));
+  }
+  const known = ['overview', ...shown.map(({ id }) => id)];
+  for (const panel of panels.querySelectorAll('.dash-panel')) {
+    if (known.includes(panel.dataset.panel)) continue;
+    delete _shown[`panel-${panel.dataset.panel}`];
+    panel.remove();
+  }
+  // On a phone the panels stand below each other, in the order of the modules.
+  for (const [at, id] of known.entries()) panels.querySelector(`[data-panel="${id}"]`).style.order = at;
 }
 
-function restPart() {
-  const parts = [programs('Virtual machines', _data.unraid?.vms), networkPart()].filter(Boolean);
-  return [parts.length > 0 && h('div', { class: 'dash-pair' }, parts)];
+function choose(id) {
+  _chosen = id;
+  draw();
+  const isList = window.matchMedia(NARROW).matches || !_board;
+  if (isList && id) part('panels').querySelector(`[data-panel="${id}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
-const PARTS = { waiting: [waitingPart, 'threads', 'messages'], server: [serverPart, 'unraid'], rest: [restPart, 'unraid', 'network'] };
+// The board stays in the part of the screen that no text covers.
+function measure() {
+  if (!_board) return;
+  if (window.matchMedia(NARROW).matches) {
+    _board.setFree({ left: 6, top: 6, right: 6, bottom: 6 });
+    return;
+  }
+  const whole = _view.getBoundingClientRect();
+  const panel = part('panels').querySelector('.dash-panel.is-chosen:not(.is-empty)');
+  _board.setFree({
+    left: 24, top: part('headline').getBoundingClientRect().bottom - whole.top - 34,
+    right: panel ? whole.right - panel.getBoundingClientRect().left + 12 : 24,
+    bottom: whole.bottom - _view.querySelector('.dash-dock').getBoundingClientRect().top - 8,
+  });
+}
+
+function hover(found) {
+  const tip = part('tip');
+  tip.hidden = !found;
+  if (!found) return;
+  const { item, x, y } = found;
+  tip.replaceChildren(h('strong', {}, item.name), ...(item.lines || []).filter(Boolean).map(line => h('span', {}, line)));
+  const [width, height] = [tip.offsetWidth, tip.offsetHeight];
+  tip.style.transform = `translate(${Math.round(Math.min(x + 18, _view.clientWidth - width - 12))}px, ${Math.round(Math.max(8, y - height - 14))}px)`;
+}
+
+function pick({ zone, item }) {
+  if (item?.open) item.open();
+  else choose(zone && _read[zone] ? zone : null);
+}
+
+async function startBoard() {
+  const view = _view;
+  try {
+    if (!document.createElement('canvas').getContext('webgl2')) throw new Error('this browser has no WebGL 2');
+    const { createBoard } = await import('./dashboardBoard.js');
+    if (view !== _view) return;
+    const board = await createBoard(part('stage'), { onHover: hover, onPick: pick });
+    if (view !== _view) {
+      board.dispose();
+      return;
+    }
+    _board = board;
+    view.classList.add('has-board');
+    draw();
+  } catch (error) {
+    // Without 3D the panels say the same.
+    console.warn('The dashboard has no board:', error.message);
+    view.classList.add('is-list');
+  }
+}
 
 // ── Loading ──
 
-async function attempt(work) {
-  try {
-    await work();
-  } catch (error) {
-    uiModule.showError(error.message);
-  }
-}
-
-// Only what changed is drawn again, so a click or the keyboard focus is not lost.
-function draw() {
-  if (!_view) return;
-  const words = headline();
-  const title = _view.querySelector('h1');
-  if (title.textContent !== words.join(' ')) title.replaceChildren(...words.flatMap(line => [h('span', {}, line), ' ']).slice(0, -1));
-  for (const [name, [make, ...sources]] of Object.entries(PARTS)) {
-    const print = JSON.stringify(sources.map(source => _data[source]));
-    if (_shown[name] === print) continue;
-    _shown[name] = print;
-    _view.querySelector(`[data-part="${name}"]`).replaceChildren(...make().filter(Boolean));
-  }
-}
-
-async function load(name) {
+async function load(source) {
   const view = _view;
   try {
-    _data[name] = await LOADERS[name]();
+    _data[source.id] = await source.load();
   } catch (error) {
-    // A part that was known stays on the screen. The next round tries again.
-    if (!_data[name]) _data[name] = name === 'unraid' ? { connected: false, reason: error.message } : {};
+    // What was known stays on the screen. The next round tries again.
+    if (!_data[source.id]) _data[source.id] = source.id === 'server' ? { connected: false, reason: error.message } : {};
   }
   if (view === _view) draw();
 }
 
 function loadAll() {
-  clearTimeout(_timer);
-  _timer = setTimeout(loadAll, REFRESH_MS);
-  if (!document.hidden) for (const name of Object.keys(LOADERS)) load(name);
+  _timers.forEach(clearInterval);
+  _timers = SOURCES.map(source => setInterval(() => !document.hidden && load(source), source.every || REFRESH_MS));
+  if (!document.hidden) SOURCES.forEach(load);
+}
+
+async function onAct({ detail: { name, work } }) {
+  try {
+    await work();
+  } catch (error) {
+    uiModule.showError(error.message);
+  }
+  await load(SOURCES.find(({ id }) => id === name));
 }
 
 // ── Opening and closing ──
@@ -306,6 +244,10 @@ function toChat() {
   closeDashboard();
 }
 
+function onKey(event) {
+  if (event.key === 'Escape' && chosen() && _view.contains(event.target)) choose(null);
+}
+
 function openDashboard() {
   hideSidebarOnPhone();
   if (_view) return;
@@ -315,21 +257,37 @@ function openDashboard() {
   closeProjects();
   document.dispatchEvent(new Event('dashboard-opened'));
   _shown = {};
+  _chosen = undefined;
   _view = h('main', { class: 'projects-view dashboard-view', id: 'dashboard-view', 'aria-label': 'Dashboard' },
-    h('div', { class: 'dash-page' }, h('h1', { 'aria-live': 'polite' }), askForm(), Object.keys(PARTS).map(name => h('div', { class: 'dash-part', 'data-part': name }))));
+    h('canvas', { class: 'dash-stage', 'data-part': 'stage', 'aria-hidden': 'true' }),
+    h('h1', { 'data-part': 'headline', 'aria-live': 'polite' }),
+    h('div', { class: 'dash-dock' }, askForm(), h('nav', { class: 'dash-modules', 'data-part': 'modules', 'aria-label': 'Parts of the dashboard' })),
+    h('div', { class: 'dash-panels', 'data-part': 'panels' }),
+    h('div', { class: 'dash-tip', 'data-part': 'tip', hidden: true, 'aria-hidden': 'true' }));
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('dashboard-open');
   document.addEventListener('click', onDocumentClick, true);
+  document.addEventListener('keydown', onKey);
+  document.addEventListener('dashboard-act', onAct);
+  _sizes = new ResizeObserver(measure);
+  _sizes.observe(_view);
   markButtons();
   draw();
   loadAll();
+  startBoard();
   if (window.innerWidth >= 768) _view.querySelector('textarea').focus({ preventScroll: true });
 }
 
 function closeDashboard() {
   if (!_view) return;
-  clearTimeout(_timer);
+  _timers.forEach(clearInterval);
+  _timers = [];
+  _sizes.disconnect();
+  _board?.dispose();
+  _board = null;
   document.removeEventListener('click', onDocumentClick, true);
+  document.removeEventListener('keydown', onKey);
+  document.removeEventListener('dashboard-act', onAct);
   document.body.classList.remove('dashboard-open');
   _view.remove();
   _view = null;

@@ -110,6 +110,9 @@ services:
       - ./core/database.py:/app/core/database.py:ro
       - ./routes/dashboard_routes.py:/app/routes/dashboard_routes.py:ro
       - ./static/js/dashboard.js:/app/static/js/dashboard.js:ro
+      - ./static/js/dashboardBoard.js:/app/static/js/dashboardBoard.js:ro
+      - ./static/js/dashboardModules.js:/app/static/js/dashboardModules.js:ro
+      - ./static/lib/three/three.module.min.js:/app/static/lib/three/three.module.min.js:ro
       - ./static/css/dashboard.css:/app/static/css/dashboard.css:ro
 
   thread-commands:
