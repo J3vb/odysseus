@@ -159,6 +159,7 @@ function modelRow(model) {
       buttons = button('unload', 'Unload', id);
     } else {
       if (status === 'sleeping') tag = '<span class="lm-tag busy">Asleep</span>';
+      if (model.run) tag = '<span class="lm-tag busy">Starting</span>';
       if (model.least) parts.push(`needs about ${size(model.least)} of memory`);
       buttons = status === 'sleeping' ? button('unload', 'Unload', id) : button('load', 'Load', id);
     }
