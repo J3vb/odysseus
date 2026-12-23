@@ -1894,9 +1894,25 @@ export async function openProjects(id = '', create = false) {
   schedule();
 }
 
+// The results for the search window of Odysseus (search-chat.js), in groups per project.
+export async function searchProjects(text) {
+  const { results } = await api(`/search?q=${encodeURIComponent(text)}`);
+  const labels = { project: 'Project', thread: 'Thread', user: 'You', assistant: 'AI', main: 'Main chat' };
+  const groups = new Map();
+  for (const item of results) {
+    if (!groups.has(item.project_id)) groups.set(item.project_id, { name: `Projects, ${item.project}`, items: [] });
+    groups.get(item.project_id).items.push({
+      role: labels[item.kind], text: item.text, time: new Date(item.at * 1000).toISOString(),
+      dot: item.chat && dotKind(item.chat), note: item.chat && (isAsking(item.chat) || isWaiting(item.chat) || isReady(item.chat)) ? 'needs you' : '',
+      open: () => openProjectThread(item.project_id, item.chat_id),
+    });
+  }
+  return [...groups.values()];
+}
+
 export async function openProjectThread(projectId, threadId) {
   await openProjects(projectId);
-  if (_view && _project?.id === projectId) await attempt(() => openThread(threadId));
+  if (threadId && _view && _project?.id === projectId) await attempt(() => openThread(threadId));
 }
 
 export function closeProjects() {
@@ -1932,4 +1948,4 @@ export function initProjects() {
   openLinkedThread();
 }
 
-export default { initProjects, openProjects, closeProjects };
+export default { initProjects, openProjects, closeProjects, searchProjects };
