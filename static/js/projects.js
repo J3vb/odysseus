@@ -52,6 +52,8 @@ const ACTIONS = {
   write_file: [name => `Wrote ${name}`, count => `Wrote ${count} files`],
   edit_file: [name => `Changed ${name}`, count => `Changed ${count} files`],
   delete_file: [name => `Deleted ${name}`, count => `Deleted ${count} files`],
+  web_search: [text => `Searched the web for "${text}"`, count => `Searched the web for ${count} questions`],
+  read_page: [url => `Read ${siteName(url)}`, count => `Read ${count} web pages`],
   list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
 };
@@ -657,9 +659,17 @@ function shownBy(message, call, chatId) {
 function toolDetail(call) {
   try {
     const values = JSON.parse(call?.function.arguments || '{}');
-    return String(values.path || values.name || values.title || values.text || '');
+    return String(values.path || values.name || values.title || values.text || values.query || values.url || '');
   } catch {
     return ''; // the model sent broken arguments, the output says so
+  }
+}
+
+function siteName(url) {
+  try {
+    return new URL(url.includes('://') ? url : `https://${url}`).hostname.replace(/^www\./, '');
+  } catch {
+    return 'a web page';
   }
 }
 
