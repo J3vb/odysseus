@@ -163,7 +163,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.get("/github")
     async def github_state(request: Request):
-        return service().github_login.state(user(request))
+        return await service().github_login.check(user(request))
 
     @router.post("/github/login")
     async def github_start(request: Request):
@@ -231,7 +231,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         folder = os.path.join(parent, name.split("/")[1])
         if os.path.lexists(folder) and (not os.path.isdir(folder) or os.listdir(folder)):
             current = await asyncio.to_thread(git.inspect, folder)
-            if name.casefold() not in {repo_of(address) for address in await asyncio.to_thread(git.remotes, folder)}:
+            if name.casefold() not in {repo.casefold() for repo in await repos_of(folder)}:
                 raise GitError(f"{shown_folder(folder)} already exists and holds something else")
             if current != branch:
                 raise GitError(f"{shown_folder(folder)} already exists and is on branch {current}. Choose that branch, "
@@ -240,11 +240,24 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             await asyncio.to_thread(git.clone_from_github, github.git_url, github.git_config(), branch, folder)
         return name, folder, branch
 
-    def repo_of(address: str) -> str:
+    async def repos_of(folder: str, branch: str = "") -> list[str]:
+        """The GitHub repositories that belong to a folder, the most likely one first."""
+        found = []
+        for address in await asyncio.to_thread(service().git.remotes, folder, branch):
+            if "github.com" in address:
+                try:
+                    found.append(clean_repo(address))
+                except GithubError:
+                    pass
+        return list(dict.fromkeys(found))
+
+    @router.get("/projects/{project_id}/github")
+    async def repositories_of_project(request: Request, project_id: str):
+        project = project_for(request, project_id)
         try:
-            return clean_repo(address.replace("git@github.com:", "github.com/")).casefold()
-        except GithubError:
-            return ""
+            return {"repositories": await repos_of(project["repo_path"], project["base_branch"])}
+        except GitError as exc:
+            raise HTTPException(400, redact(str(exc))) from exc
 
     @router.post("/projects/{project_id}/github")
     async def link_repository(request: Request, project_id: str, body: RepoLink):
@@ -331,12 +344,15 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             owner, name, repo, branch, project_id,
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
-        if linked and service().store.github_login(owner):
-            try:
-                await service().pulls.link(project, linked)
-            except GithubError as exc:
-                # The project works without pull requests too, so this only leaves a note.
-                service().store.update_project(project_id, github_note=redact(str(exc)))
+        if service().store.github_login(owner):
+            for candidate in [linked] if linked else await repos_of(repo, branch):
+                try:
+                    await service().pulls.link(project, candidate)
+                    break
+                except GithubError as exc:
+                    # The project works without pull requests too, so this only leaves a note.
+                    if linked:
+                        service().store.update_project(project_id, github_note=redact(str(exc)))
         return show_project(service().store.get_project(project_id))
 
     @router.get("/projects/{project_id}")

@@ -26,7 +26,8 @@ class FakeGithub:
 
     def __init__(self, folder):
         self.folder, self.pulls, self.results, self.mergeable = str(folder), {}, {}, True
-        self.default = ["Python tests", "gitleaks"]
+        self.default, self.login_error = ["Python tests", "gitleaks"], None
+        self.unknown = set()
         self.about = {"full_name": "me/code", "private": False, "fork": True, "default_branch": "dev",
                       "permissions": {"push": True}}
 
@@ -39,9 +40,13 @@ class FakeGithub:
                 self.git_url = fake.folder
 
             def login(self):
+                if fake.login_error:
+                    raise fake.login_error
                 return "me"
 
             def repository(self):
+                if repo in fake.unknown:
+                    raise GithubError("not found", 404)
                 return fake.about
 
             def branch_head(self, branch):
@@ -381,7 +386,7 @@ def test_client_errors_are_readable_and_hold_no_key():
         return Github(KEY, "me/code", transport=httpx.MockTransport(
             lambda request: httpx.Response(status, json={"message": "no"}, headers=headers)))
 
-    for status, text in ((401, "Connect GitHub again"), (403, "may not do this"), (404, "was not found")):
+    for status, text in ((401, "Sign in again"), (403, "may not do this"), (404, "was not found")):
         with pytest.raises(GithubError, match=text) as caught:
             client(status).repository()
         assert KEY not in str(caught.value)
@@ -392,7 +397,8 @@ def test_client_errors_are_readable_and_hold_no_key():
 
 
 def test_repository_names():
-    for text in ("me/code", "https://github.com/me/code", "github.com/me/code.git", "https://www.github.com/me/code/"):
+    for text in ("me/code", "https://github.com/me/code", "github.com/me/code.git", "https://www.github.com/me/code/",
+                 "git@github.com:me/code.git", "ssh://git@github.com/me/code", "https://x:y@github.com/me/code.git"):
         assert clean_repo(text) == "me/code"
     for text in ("", "code", "https://evil.example/me/code", "me/code/tree/main", "--upload-pack=x/y z"):
         with pytest.raises(GithubError):
@@ -455,6 +461,30 @@ async def test_signing_in_keeps_only_an_encrypted_login(signing):
     assert not [name for name in os.listdir(store.folder) if name.startswith("gh-")]
 
 
+async def test_signing_in_asks_for_a_login_that_does_not_end(signing):
+    login, _ = signing(f'grep -q "expiring_credentials: disabled" "$GH_CONFIG_DIR/config.yml" || exit 1\n'
+                       f'echo {KEY} > "$GH_CONFIG_DIR/key"')
+    await login.start("me")
+    await asyncio.wait_for(login._open["me"]["task"], 10)
+    assert login.state("me")["login"] == "me"
+
+
+async def test_a_refused_login_is_not_shown_as_signed_in(signing, world):
+    login, store = signing("sleep 60")
+    store.save_github_login("me", "me", "enc:" + KEY)
+    assert (await login.check("me"))["login"] == "me"
+    world[3].login_error = GithubError("GitHub could not be reached")
+    assert (await login.check("me"))["login"] == "me"
+    world[3].login_error = GithubError("refused", 401)
+    state = await login.check("me")
+    assert state["login"] == "" and "Sign in again" in state["error"]
+    # The new code shows while the old login is still there.
+    await login.start("me")
+    state = await login.check("me")
+    assert state["code"] == "AB12-CD34" and state["login"] == "" and state["error"] == ""
+    await login.cancel("me")
+
+
 async def test_signing_in_can_fail_or_be_cancelled(signing):
     login, store = signing("echo denied; exit 1")
     await login.start("me")
@@ -512,6 +542,41 @@ def test_api_never_overwrites_a_folder(client, world):
     assert "something else" in api.post("/api/project-threads/projects", json=body).json()["detail"]
     git(folder, "remote", "add", "origin", "git@github.com:Me/Code.git")
     assert api.post("/api/project-threads/projects", json=body).json()["repo_path"] == str(folder)
+
+
+def test_api_connects_a_folder_to_its_own_repository(client, world):
+    api, who, shared = client
+    base = "/api/project-threads/projects"
+
+    def folder(name, **remotes):
+        path = shared / name
+        path.mkdir()
+        (path / "x").write_text("x")
+        git(path, "init", "-q", "-b", "custom")
+        git(path, "add", ".")
+        git(path, "commit", "-qm", "x")
+        for remote, address in remotes.items():
+            git(path, "remote", "add", remote, address)
+        return str(path)
+
+    def create(path):
+        return api.post(base, json={"name": "X", "repo_path": path}).json()
+
+    # The makers' repository comes first, but the user may not write to it.
+    world[3].unknown = {"makers/code"}
+    both = {"origin": "https://github.com/makers/code.git", "fork": "git@github.com:me/code.git"}
+    project = create(folder("both", **both))
+    assert project["github_repo"] == "me/code" and project["github_note"] == ""
+    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["makers/code", "me/code"]}
+    git(shared / "both", "config", "branch.custom.remote", "fork")
+    assert api.get(f"{base}/{project['id']}/github").json() == {"repositories": ["me/code", "makers/code"]}
+    # Nothing to connect to is no problem and gives no message.
+    for path in (folder("other", origin="https://gitlab.example/me/code.git"),
+                 folder("theirs", origin="https://github.com/makers/code"), folder("alone")):
+        project = create(path)
+        assert project["github_repo"] == "" and project["github_note"] == ""
+    who["name"] = "other"
+    assert api.get(f"{base}/{project['id']}/github").status_code == 404
 
 
 def test_api_rules_and_owner(client, world):
@@ -589,3 +654,9 @@ def test_a_field_with_suggestions_can_be_made():
     """
     result = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
     assert json.loads(result.stdout) == [{"list": "names", "form": "f"}, "x"]
+
+
+def test_a_thread_without_a_pull_request_shows_no_zeros():
+    source = (Path(__file__).resolve().parents[1] / "static/js/projects.js").read_text()
+    head = source[source.index("function renderThreadHead"):source.index("function pullPanel")]
+    assert "pull?.number &&" not in head and head.count("pull?.number > 0 &&") == 3

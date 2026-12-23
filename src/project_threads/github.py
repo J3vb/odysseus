@@ -24,8 +24,8 @@ class GithubError(RuntimeError):
 
 
 def clean_repo(text: str) -> str:
-    """Accept owner/name and the address of a repository."""
-    name = re.sub(r"^(?:https?://)?(?:www\.)?github\.com/", "", text.strip())
+    """Accept owner/name and the address of a repository, also the one that git uses."""
+    name = re.sub(r"^(?:(?:https?|ssh)://)?(?:[^/@\s]*@)?(?:www\.)?github\.com[:/]", "", text.strip())
     name = re.sub(r"(?:\.git)?/*$", "", name)
     if not _REPO.fullmatch(name):
         raise GithubError("Write the repository as owner/name")
@@ -69,7 +69,7 @@ class Github:
         if limited:
             text = "GitHub asks to wait a while, there were too many requests"
         elif response.status_code == 401:
-            text = "GitHub no longer accepts the login. Connect GitHub again in the settings"
+            text = "GitHub no longer accepts the login. Sign in again in the settings of Odysseus, under Integrations"
         elif response.status_code == 403:
             text = f"The GitHub login may not do this: {detail}"
         else:
