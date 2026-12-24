@@ -128,12 +128,14 @@ def test_a_parent_that_is_gone_is_still_known(laptop):
 
 def test_git_bash_loses_the_parents_but_not_claude(tmp_path):
     laptop = Laptop(tmp_path)
-    laptop.marked = {81}
-    laptop.add(81, "timeout.exe", 79, 1, r"C:\Git\timeout.exe")
-    laptop.add(82, "UnrealInsights.exe", 81, 2 * GB, r"C:\Epic\UnrealInsights.exe", description="Hub for UE5 " + "x" * 80)
+    # The setting shows in what a wrapper of Git Bash started, but not in the wrapper itself.
+    laptop.marked = {80, 82}
+    laptop.add(79, "timeout.exe", 78, 1, r"C:\Git\timeout.exe")
+    laptop.add(80, "python.exe", 79, 1, r"C:\Python\python.exe")
+    laptop.add(82, "UnrealInsights.exe", 80, 2 * GB, r"C:\Epic\UnrealInsights.exe", description="Hub for UE5 " + "x" * 80)
     laptop.add(83, "docker-agent.exe", 1, GB, r"C:\Docker\docker-agent.exe")
     groups = laptop.look()
-    assert groups["claude"]["programs"][0]["chain"] == ["Claude", "Unreal Insights"]
+    assert groups["claude"]["programs"][0]["chain"] == ["Claude", "Python", "Unreal Insights"]
     assert groups["odysseus"]["programs"][0]["name"] == "linux"
 
 

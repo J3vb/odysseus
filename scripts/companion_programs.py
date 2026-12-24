@@ -319,8 +319,7 @@ class Programs:
                 parent = parent if parent and parent != key and parent[1] <= key[1] else None
                 about = self._known[key]
                 about["parent"] = parent
-                if not parent and about["path"] and not about["claude"]:
-                    about["orphan_of_claude"] = self._from_claude(key[0])
+                about["from_claude"] = bool(about["path"]) and not about["claude"] and self._from_claude(key[0])
         needed = set()
         for key in alive:
             while key and key in self._known and key not in needed:
@@ -340,13 +339,13 @@ class Programs:
             "title": self._title(name, found),
             "ours": ours,
             "claude": low == "claude" or (low == "node" and "claude-code" in command),
-            "project": unreal_project(found["command"]),
+            "project": "" if low in WRAPPERS else unreal_project(found["command"]),
         }
 
     def _title(self, name, found):
         if inside(found["path"], self._hermes):
             return "Hermes"
-        known, described = NAMES.get(name.lower()), stem(found["description"])
+        known, described = NAMES.get(name.lower()), stem(found["description"]).replace("\u2024", ".")
         if known or not described or len(described) > LONGEST_TITLE:
             return known or spaced(name)[:LONGEST_TITLE] or "Unknown program"
         return spaced(described)
@@ -376,7 +375,7 @@ class Programs:
         if key[0] == self._own:
             return "odysseus", "companion"
         row = f"{about['title']}\n{about['project']}"
-        if any(part["claude"] or part.get("orphan_of_claude") for part in line):
+        if any(part["claude"] or part["from_claude"] for part in line):
             return "claude", "Claude" if about["claude"] else row
         if not path or inside(path, self._windows):
             return "windows", ""
@@ -421,8 +420,9 @@ class Programs:
             else:
                 key = row["biggest"][1]
                 whole = self._line(key)
-                line = ["Claude"] if whole[0].get("orphan_of_claude") else []
-                line += [about["title"] for about in whole if about["name"] not in WRAPPERS]
+                line = [about["title"] for about in whole if about["name"] not in WRAPPERS]
+                if any(about["from_claude"] for about in whole) and not any(about["claude"] for about in whole):
+                    line.insert(0, "Claude")
                 chain = [step for index, step in enumerate(line) if index == 0 or step != line[index - 1]]
                 program |= {
                     "project": project,
