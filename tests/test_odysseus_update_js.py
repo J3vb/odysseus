@@ -110,3 +110,31 @@ def test_the_steps_are_in_the_order_of_the_updater():
     run = {**OLD, "status": "running", "step": odysseus_update.BACKUP}
     html = ask(f"(state = {json.dumps({'run': run, 'companion': True})}, progressView())")
     assert 'aria-current="step"' in html.split("Back up your data")[0].rsplit("<li", 1)[1]
+
+
+def test_going_back_asks_what_to_do_with_the_data():
+    state = {"can_go_back": True, "can_go_back_data": True, "previous_at": 1766560440, "working": None}
+    html = ask(f"(state = {json.dumps(state)}, goBackView())")
+    assert re.findall(r'<input type="radio"[^>]*value="(\w+)"( checked)?', html) == [
+        ("rollback", " checked"),
+        ("rollback_data", ""),
+    ]
+    assert "from after that are gone" in html
+
+
+def test_without_a_backup_there_is_nothing_to_choose():
+    state = {"can_go_back": True, "can_go_back_data": False, "previous_at": None, "working": None}
+    html = ask(f"(state = {json.dumps(state)}, goBackView())")
+    assert "radio" not in html and "Your data stays as it is now" in html
+
+
+@pytest.mark.parametrize("restore, text", [("", "Your data stayed as it was"), ("update-1.tar", "just before the update")])
+def test_what_happened_to_the_data_after_going_back(restore, text):
+    run = {**OLD, "action": "rollback", "restore": restore}
+    assert text in ask(f"(state = {json.dumps({'run': run})}, doneView())")
+
+
+@pytest.mark.parametrize("action", ["rollback", "rollback_data"])
+def test_the_progress_of_going_back_starts_before_the_updater_answers(action):
+    state = {"waiting": action, "companion": True}
+    assert "Get the previous version" in ask(f"(state = {json.dumps(state)}, progressView())")

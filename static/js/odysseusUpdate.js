@@ -190,10 +190,16 @@ const VIEWS = { ready: readyView, progress: progressView, done: doneView, failed
 
 function setHtml(element, html) {
   if (element.dataset.html === html) return;
-  const focused = element.contains(document.activeElement) ? document.activeElement.dataset.action : null;
+  const active = element.contains(document.activeElement) ? document.activeElement : null;
+  const focused = active?.dataset.action ?? null;
+  const chosen = element.querySelector('input[type="radio"]:checked')?.value;
+  const onChoice = active?.type === 'radio';
   element.dataset.html = html;
   element.innerHTML = html;
-  if (focused) (element.querySelector(`[data-action="${focused}"]`) ?? element.querySelector('button'))?.focus();
+  const choiceNow = chosen && element.querySelector(`input[type="radio"][value="${chosen}"]`);
+  if (choiceNow) choiceNow.checked = true;
+  if (onChoice && choiceNow) choiceNow.focus();
+  else if (focused || onChoice) (element.querySelector(`[data-action="${focused}"]`) ?? element.querySelector('button'))?.focus();
 }
 
 function renderDialog() {
