@@ -21,6 +21,10 @@ ANSWER_FILE = "laptop-projects-companion.json"
 LOOK_SECONDS = 2
 # Odysseus writes at least every 10 seconds. After this long it is not running.
 STALE_SECONDS = 30
+# Odysseus is really down after this many looks in a row. Looks and not minutes, because a laptop that sleeps does not look.
+DOWN_LOOKS = 150
+SETTINGS_FILE = "laptop-projects-settings.json"
+UPDATE_FILE = "odysseus-update.json"
 # At the start only news that is still fresh is shown.
 FRESH_SECONDS = 120
 APP_ID = "Odysseus.Companion"
@@ -91,11 +95,13 @@ def toast_xml(item, url):
     link = url
     if item.get("project_id"):
         link += "/?" + urlencode({"project": item["project_id"], "thread": item["chat_id"]})
+    elif item.get("problem_id"):
+        link += "/?" + urlencode({"problem": item["problem_id"]})
     lines = [item["title"], item["why"]]
     if item.get("project"):
         lines.append(f"Project: {item['project']}")
     texts = "".join(f"<text>{escape(plain(line))}</text>" for line in lines)
-    button = "Open thread" if item.get("chat_id") else "Open Odysseus"
+    button = "Open thread" if item.get("chat_id") else "See the problem" if item.get("problem_id") else "Open Odysseus"
     return (
         f'<toast activationType="protocol" launch={quoteattr(link)}>'
         f'<visual><binding template="ToastGeneric">{texts}</binding></visual>'
@@ -110,7 +116,7 @@ def show_toast(item, url):
     environment = {
         **os.environ,
         "ODYSSEUS_TOAST": toast_xml(item, url),
-        "ODYSSEUS_TOAST_TAG": item.get("chat_id") or "test",
+        "ODYSSEUS_TOAST_TAG": item.get("chat_id") or (f"problem-{item['problem_id']}" if item.get("problem_id") else "test"),
         "ODYSSEUS_TOAST_APP": APP_ID,
     }
     subprocess.run(
@@ -139,6 +145,7 @@ class Projects:
         self._last_news = None
         self._awake = False
         self._answer = None
+        self._down = 0
         self.note = ""
 
     def start(self):
@@ -177,7 +184,32 @@ class Projects:
         state = self._read()
         self._keep_awake(state or {})
         if state:
+            self._down = 0
             self._tell(state)
+        else:
+            self._look_down()
+
+    def _file(self, name):
+        try:
+            found = json.loads(self._state_path.with_name(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def _look_down(self):
+        """Odysseus cannot say itself that it is down, so that is done here, once."""
+        if self._down >= DOWN_LOOKS:
+            return
+        if (self._file(UPDATE_FILE).get("run") or {}).get("status") == "running":
+            self._down = 0
+            return
+        self._down += 1
+        if self._down == DOWN_LOOKS and self._file(SETTINGS_FILE).get("notify") is not False:
+            why = "Look in Docker Desktop if its containers are running, or restart the laptop."
+            try:
+                self._show({"title": "Odysseus does not answer", "why": why}, self._url)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def _keep_awake(self, state):
         working = state.get("working") or 0

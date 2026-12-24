@@ -1,16 +1,18 @@
 // Usage of the local models, the space on the disk and what runs on the laptop, in the place of the chat.
-// Talks to /api/usage-storage (routes/usage_storage_routes.py); laptopPrograms.js draws the tab Laptop.
+// Talks to /api/usage-storage (routes/usage_storage_routes.py); laptopPrograms.js draws the tab Laptop, problems.js the tab Problems.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openProjectThread } from './projects.js';
 import { programsPage } from './laptopPrograms.js';
+import { ProblemsTab, showCount } from './problems.js';
 
 const API = `${window.location.origin}/api/usage-storage`;
 const PROGRAMS = `${window.location.origin}/api/laptop-programs`;
 const PROGRAMS_MS = 3000;
+const PROBLEMS_MS = 5000;
 const CHOICE_KEY = 'odysseus-usage-choice';
 const BUTTONS = ['usage-storage-btn', 'rail-usage-storage'];
-const TABS = [['usage', 'Usage'], ['storage', 'Storage'], ['laptop', 'Laptop']];
+const TABS = [['usage', 'Usage'], ['storage', 'Storage'], ['laptop', 'Laptop'], ['problems', 'Problems']];
 const PERIODS = [['7', '7 days'], ['30', '30 days'], ['all', 'All time']];
 const PER_BAR = { 1: 'Saved per day', 7: 'Saved per week', 28: 'Saved per 4 weeks' };
 const WHERE = { chats: 'Chats outside projects', deleted: 'Deleted projects' };
@@ -28,6 +30,7 @@ let _turn = 0;
 let _timer = null;
 let _choice = { period: '30', price: 'sonnet' };
 let _open = new Set();
+let _problems = null;
 
 // ── Numbers ──
 
@@ -107,6 +110,19 @@ async function loadPrograms() {
     _body.replaceChildren(page(h('p', { role: 'alert' }, error.message)));
   }
   if (!document.hidden) _timer = setTimeout(loadPrograms, PROGRAMS_MS);
+}
+
+async function loadProblems() {
+  clearTimeout(_timer);
+  const turn = ++_turn;
+  if (!_body.firstElementChild) _body.replaceChildren(page(h('p', { role: 'status' }, 'Looking for problems…')));
+  try {
+    await _problems.load();
+  } catch (error) {
+    if (turn !== _turn || !_view) return;
+    if (!_body.querySelector('.problems')) _body.replaceChildren(page(h('p', { role: 'alert' }, error.message)));
+  }
+  if (turn === _turn && _view && !document.hidden) _timer = setTimeout(loadProblems, PROBLEMS_MS);
 }
 
 function showPrograms(report) {
@@ -317,17 +333,24 @@ function showStorage(report, removed = null) {
 
 // ── Opening and closing ──
 
-function showTab(tab) {
+function showTab(tab, problem = 0) {
   _tab = tab;
   for (const node of _view.querySelectorAll('[role="tab"]')) {
     const on = node.dataset.tab === tab;
     node.classList.toggle('active', on);
     node.setAttribute('aria-selected', String(on));
-    if (on) _body.setAttribute('aria-labelledby', node.id);
+    if (!on) continue;
+    _body.setAttribute('aria-labelledby', node.id);
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   clearTimeout(_timer);
   _body.replaceChildren();
-  if (tab === 'laptop') loadPrograms();
+  _turn += 1;
+  if (tab === 'problems') {
+    _problems = new ProblemsTab(_body);
+    if (problem) _problems.want(problem);
+    loadProblems();
+  } else if (tab === 'laptop') loadPrograms();
   else load();
 }
 
@@ -382,8 +405,20 @@ function leaveUsage() {
   document.dispatchEvent(new Event('view-left'));
 }
 
+// A notification from Odysseus Companion links to its problem, see scripts/companion_projects.py.
+function openLinkedProblem() {
+  const wanted = new URLSearchParams(window.location.search);
+  const problem = Number(wanted.get('problem'));
+  if (!problem) return;
+  wanted.delete('problem');
+  const rest = wanted.toString();
+  window.history.replaceState(null, '', window.location.pathname + (rest && `?${rest}`) + window.location.hash);
+  openUsage();
+  showTab('problems', problem);
+}
+
 function init() {
-  document.head.append(h('link', { rel: 'stylesheet', href: '/static/css/usage-storage.css' }));
+  for (const name of ['usage-storage', 'problems']) document.head.append(h('link', { rel: 'stylesheet', href: `/static/css/${name}.css` }));
   try {
     _choice = { ..._choice, ...JSON.parse(localStorage.getItem(CHOICE_KEY)) };
   } catch { /* a broken value, so the standard choice stays */ }
@@ -394,8 +429,15 @@ function init() {
     if (!_view) openUsage();
     showTab('laptop');
   });
+  document.addEventListener('problem-wanted', ({ detail }) => {
+    if (!_view) openUsage();
+    showTab('problems', detail);
+  });
+  showCount(BUTTONS);
+  openLinkedProblem();
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && _view && _tab === 'laptop') loadPrograms();
+    if (!document.hidden && _view && _tab === 'problems') loadProblems();
   });
   for (const opened of ['projects-opened', 'dashboard-opened', 'second-brain-opened']) document.addEventListener(opened, closeUsage);
 }

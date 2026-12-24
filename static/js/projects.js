@@ -78,6 +78,7 @@ const ACTIONS = {
   message_thread: [() => 'Sent a message to a thread', count => `Sent ${count} messages to threads`],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
   list_projects: [() => 'Looked at your projects', () => 'Looked at your projects'],
+  list_problems: [() => 'Looked at what went wrong', () => 'Looked at what went wrong'],
   read_project: [name => `Looked at the project ${name}`, count => `Looked at ${count} projects`],
   search_brain: [text => `Looked in Second brain for "${text}"`, count => `Looked in Second brain for ${count} things`],
   read_brain: [name => `Read ${name} in Second brain`, count => `Read ${count} pages in Second brain`],
@@ -86,7 +87,7 @@ const ACTIONS = {
 // These show something in the chat themselves, so they need no line in the list.
 const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'save_brain', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
 const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
-const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
+const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const RESOLVED = 'Resolved';

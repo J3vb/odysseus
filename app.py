@@ -905,6 +905,27 @@ from routes.odysseus_update_routes import default_updates, setup_odysseus_update
 odysseus_updates = default_updates(research_handler)
 app.include_router(setup_odysseus_update_routes(odysseus_updates))
 
+# Everything that goes wrong, in one list
+from pathlib import Path
+from routes.problem_routes import setup_problem_routes
+from src.problem_watch import ProblemWatch, problems_path, start_log
+from src.problems import LogProblems, Problems
+
+
+def _secrets_for_problems() -> tuple:
+    from src.project_threads import models
+    return project_thread_router.runner().known_secrets() if project_thread_router.used_store() else models.known_secrets()
+
+
+problem_log = LogProblems()
+start_log(problem_log)
+problem_watch = ProblemWatch(
+    Problems(problems_path(DATA_DIR), project_thread_router.laptop_news.tell_problem, _secrets_for_problems),
+    problem_log, Path(DATA_DIR), project_thread_router.used_store, odysseus_updates.read,
+)
+app.include_router(setup_problem_routes(problem_watch, project_thread_router.runner))
+project_thread_router.when_made(lambda runner: setattr(runner.dashboard, "problems", problem_watch.problems.as_text))
+
 # Model A/B Comparison
 from routes.compare.compare_routes import setup_compare_routes
 app.include_router(setup_compare_routes(session_manager))
@@ -1446,6 +1467,7 @@ async def _startup_event():
     _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.watch_schedules()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.watch_exam()))
+    _startup_tasks.append(asyncio.create_task(problem_watch.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
     # containment grants, and stop trusting background-job records whose pid the

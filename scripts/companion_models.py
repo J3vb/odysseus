@@ -334,6 +334,16 @@ def process_program(pid):
         kernel32.CloseHandle(handle)
 
 
+def last_error(log):
+    """Return the last line of a log that tells what went wrong."""
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace")[-20_000:].splitlines()
+    except OSError:
+        return ""
+    wrong = [line.strip() for line in lines if re.search(r"error|fail|unable|out of memory", line, re.I)]
+    return f"Its log says: {wrong[-1][:300]}" if wrong else ""
+
+
 class Server:
     """One llama.cpp server that loads and swaps the models itself.
 
@@ -399,6 +409,9 @@ class Server:
         key_file = self._folder / "server.key"
         key_file.write_bytes(self._key.encode())
         command += ["--api-key-file", str(key_file)]
+        # The reason of a crash is in the log of the time before.
+        if self.log.exists() and self.log.stat().st_size:
+            os.replace(self.log, self.log.with_name("server.previous.log"))
         try:
             with self.log.open("wb") as log:
                 process = subprocess.Popen(
@@ -421,7 +434,8 @@ class Server:
                 break
             time.sleep(0.5)
         self.stop()
-        raise ModelError("llama.cpp did not start. See server.log in the Odysseus folder.")
+        said = last_error(self.log)
+        raise ModelError(f"llama.cpp did not start. {said or 'See server.log in the Odysseus folder.'}")
 
     def stop(self):
         pid = self.pid()

@@ -7,6 +7,7 @@ import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openHom
 import { emblem } from './dashboardChat.js';
 import { Dictation } from './projectVoice.js';
 import { MODULES, REFRESH_MS, call, many, messageRow } from './dashboardModules.js';
+import { actionButton, actionsOf, howOften } from './problems.js';
 import { CLAUDE_SOURCE, claudeParts, readClaude } from './dashboardClaude.js';
 
 const BUTTONS = ['sidebar-dashboard-btn', 'rail-dashboard'];
@@ -18,6 +19,7 @@ const MOST_CLOSED = 50;
 const FRESH_S = 86_400;
 const SOURCES = [
   { id: 'projects', load: () => call('/project-threads/dashboard/now'), every: 5000 },
+  { id: 'problems', load: () => call('/problems'), every: 10_000 },
   { id: 'messages', load: () => call('/dashboard/alerts') },
   ...MODULES.filter(module => module.load),
   CLAUDE_SOURCE,
@@ -236,6 +238,34 @@ function drawQuestion() {
   ].filter(Boolean));
 }
 
+// ── The window with something that went wrong ──
+
+function drawProblem() {
+  const closed = closedKeys();
+  const keyFor = problem => `problem ${problem.id} ${problem.opened_at}`;
+  // A question of a project goes first, and there is room for one window.
+  const problem = questionNow() ? null : (_data.problems?.groups?.needs || [])
+    .find(item => !item.muted && !closed.includes(keyFor(item)) && Date.now() / 1000 - item.last_at < FRESH_S);
+  const place = part('problem');
+  if (!changed('problem', problem || null)) return;
+  place.hidden = !problem;
+  if (!problem) {
+    place.replaceChildren();
+    return;
+  }
+  const again = () => _view && load(SOURCES.find(({ id }) => id === 'problems'));
+  const [first] = actionsOf(problem);
+  place.replaceChildren(
+    h('header', {}, h('div', {}, h('h2', {}, problem.title), h('small', {}, howOften(problem))),
+      iconButton('Close', 'close', () => {
+        localStorage.setItem(CLOSED_KEY, JSON.stringify([...closedKeys(), keyFor(problem)].slice(-MOST_CLOSED)));
+        draw();
+      })),
+    h('p', {}, problem.why),
+    h('div', { class: 'dash-options' }, first && actionButton(first, 'is-main', again),
+      button('See the problem', () => document.dispatchEvent(new CustomEvent('problem-wanted', { detail: problem.id })))));
+}
+
 function draw() {
   if (!_view) return;
   _read = Object.fromEntries(MODULES.map(module => [module.id, module.read(_data)]).filter(([, found]) => found));
@@ -243,6 +273,7 @@ function draw() {
   drawClaude();
   drawDetails();
   drawQuestion();
+  drawProblem();
 }
 
 // ── Loading ──
@@ -315,6 +346,7 @@ function openDashboard() {
       h('div', { class: 'projects-chat', 'data-part': 'chat' }), h('div', { class: 'dash-model', 'data-part': 'home-model' })),
     h('aside', { class: 'dash-side', 'aria-label': 'What happens in your projects' },
       h('div', { class: 'dash-pop', 'data-part': 'pop', role: 'region', 'aria-label': 'A project needs you', 'aria-live': 'polite', hidden: true }),
+      h('div', { class: 'dash-pop is-problem', 'data-part': 'problem', role: 'region', 'aria-label': 'Something went wrong', 'aria-live': 'polite', hidden: true }),
       h('div', { class: 'dash-column', 'data-part': 'column' }),
       h('section', { class: 'dash-claude', 'data-part': 'claude', 'aria-label': 'Claude subscription', hidden: true }),
       h('div', { class: 'dash-details', 'data-part': 'details', hidden: true })));
