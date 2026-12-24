@@ -208,7 +208,7 @@ async def test_a_thread_changes_only_itself_and_goes_on_later(app):
 
     fake.script["thread"] = [said("Looked.")]
     runner.schedules._now = lambda: schedule["next_at"] + 1
-    runner.schedules.look()
+    await runner.schedules.look()
     await settle(runner)
     last = [message for message in runner.store.list_messages(chat["id"]) if message["role"] == "user"][-1]
     assert (last["content"], last["meta"]["from"]) == ("Look again", "schedule")

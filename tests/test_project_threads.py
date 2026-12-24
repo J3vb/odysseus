@@ -72,6 +72,11 @@ class FakeModel:
 @pytest.fixture
 def setup(tmp_path, repo, monkeypatch):
     monkeypatch.setattr(models, "known_secrets", lambda: ("key-from-the-settings",))
+
+    async def always_there(url):
+        return True
+
+    monkeypatch.setattr(schedules, "model_answers", always_there)
     store, fake = Store(str(tmp_path / "data")), FakeModel()
     runner = Runner(store, Git(store.folder), stream=fake, context_window=lambda target: 32_000,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
@@ -869,19 +874,19 @@ async def test_a_scheduled_task_starts_a_thread_once(setup):
     runner.schedules._now = lambda: now[0]
     plan = runner.schedules.save(project["id"], task="Check the tests\nand tell me", repeat="daily", at="08:00", day="",
                                  zone="Europe/Brussels", target="thread")
-    runner.schedules.look()
+    await runner.schedules.look()
     assert not runner._tasks
     now[0] = moment("2026-12-26T12:00:00+01:00")  # the laptop was off for days
     fake.script["thread"] = [[{"delta": "Fine"}], [{"delta": "Fine"}]]
-    runner.schedules.look()
-    runner.schedules.look()
+    await runner.schedules.look()
+    await runner.schedules.look()
     await settle(runner)
     first, = [chat for chat in runner.store.list_chats(project["id"]) if chat["kind"] == "thread"]
     assert first["title"] == "Check the tests"
     assert "[A scheduled task of the user" in fake.requests[0][1][-1]["content"]
     assert runner.store.get_schedule(plan["id"])["next_at"] == moment("2026-12-27T08:00:00+01:00")
     now[0] = moment("2026-12-27T08:00:10+01:00")
-    runner.schedules.look()
+    await runner.schedules.look()
     await settle(runner)
     assert is_resolved(runner.store.get_chat(first["id"]))
     assert len(runner.store.list_chats(project["id"])) == 3
@@ -894,7 +899,7 @@ async def test_a_scheduled_task_waits_for_the_thread_of_last_time(setup):
     plan = runner.schedules.save(project["id"], task="Check", repeat="daily", at="08:00", day="", zone="UTC", target="thread")
     runner.schedules.run(plan)
     runner.store.update_schedule(plan["id"], next_at=1)
-    runner.schedules.look()
+    await runner.schedules.look()
     assert "not finished yet" in runner.store.get_schedule(plan["id"])["note"]
     fake.gate.set()
     await settle(runner)
@@ -909,12 +914,102 @@ async def test_a_single_reminder_goes_to_the_main_chat(setup):
                                  zone="Europe/Brussels", target="main")
     now[0] += 3601
     fake.script["main"] = [[{"delta": "Think of it"}]]
-    runner.schedules.look()
+    await runner.schedules.look()
     await settle(runner)
     saved = runner.store.get_schedule(plan["id"])
     assert not saved["is_on"] and len(fake.requests) == 1
     with pytest.raises(ToolError, match="already over"):
         runner.schedules.switch(saved, True)
+
+
+def away_until(monkeypatch, is_there):
+    asked = []
+
+    async def answers(url):
+        asked.append(url)
+        return is_there[0]
+
+    monkeypatch.setattr(schedules, "model_answers", answers)
+    return asked
+
+
+@pytest.mark.parametrize("repeat, day, is_on", [("daily", "", 1), ("once", "2026-12-23", 0)])
+async def test_a_missed_task_waits_until_the_model_can_be_reached(setup, monkeypatch, repeat, day, is_on):
+    runner, project, fake = setup
+    now, is_there = [moment("2026-12-23T07:00:00+01:00")], [False]
+    asked = away_until(monkeypatch, is_there)
+    runner.schedules._now = lambda: now[0]
+    plans = [runner.schedules.save(project["id"], task=f"Check {target}", repeat=repeat, at="08:00", day=day,
+                                   zone="Europe/Brussels", target=target) for target in ("thread", "main")]
+    for text in ("2026-12-23T08:00:10+01:00", "2026-12-24T09:00:00+01:00", "2026-12-25T12:00:00+01:00"):
+        now[0] = moment(text)
+        await runner.schedules.look()
+    assert len(asked) == 3 and not fake.requests and not runner._tasks
+    waiting = [runner.store.get_schedule(plan["id"]) for plan in plans]
+    assert all(item["note"] == schedules.WAITS and item["is_on"] and item["next_at"] <= now[0] for item in waiting)
+
+    is_there[0] = True
+    fake.script = {"thread": [[{"delta": "Fine"}]], "main": [[{"delta": "Fine"}]]}
+    runner = after_restart(runner, fake)
+    runner.schedules._now = lambda: now[0]
+    for _ in range(2):
+        await runner.schedules.look()
+        await settle(runner)
+    assert len(fake.requests) == 2
+    for plan in plans:
+        saved = runner.store.get_schedule(plan["id"])
+        assert (saved["note"], saved["is_on"]) == ("", is_on)
+        assert saved["next_at"] == (moment("2026-12-26T08:00:00+01:00") if is_on else 0)
+
+
+async def test_a_task_that_waits_can_be_changed_removed_or_started_by_hand(setup, monkeypatch):
+    runner, project, fake = setup
+    is_there = [False]
+    away_until(monkeypatch, is_there)
+    fields = {"repeat": "daily", "at": "08:00", "day": "", "zone": "UTC", "target": "main"}
+    by_hand, removed = (runner.schedules.save(project["id"], task=task, **fields)["id"] for task in ("By hand", "Removed"))
+    for schedule_id in (by_hand, removed):
+        runner.store.update_schedule(schedule_id, next_at=1)
+    await runner.schedules.look()
+    fake.script["main"] = [[{"delta": "Fine"}]]
+    runner.schedules.run_now(runner.store.get_schedule(by_hand))
+    await settle(runner)
+    assert runner.store.get_schedule(by_hand)["next_at"] > time.time()
+
+    async def answers(url):
+        runner.store.delete_schedule(removed)
+        return True
+
+    monkeypatch.setattr(schedules, "model_answers", answers)
+    await runner.schedules.look()
+    await settle(runner)
+    assert len(fake.requests) == 1
+
+
+async def test_a_schedule_without_a_model_says_so_instead_of_waiting(setup, monkeypatch):
+    runner, project, _ = setup
+    asked = away_until(monkeypatch, [False])
+
+    def none_chosen(*_):
+        raise models.ModelUnavailable("Choose a model in the project settings first")
+
+    runner._resolve_model = none_chosen
+    plan = runner.schedules.save(project["id"], task="Check", repeat="daily", at="08:00", day="", zone="UTC", target="main")
+    runner.store.update_schedule(plan["id"], next_at=1)
+    await runner.schedules.look()
+    await settle(runner)
+    assert not asked and "Choose a model" in runner.store.main_chat(project["id"])["error"]
+
+
+@pytest.mark.parametrize("meta, waits", [({"from": "schedule"}, True), (None, False)])
+async def test_the_main_chat_waits_for_the_model_with_a_scheduled_task(setup, monkeypatch, meta, waits):
+    monkeypatch.setattr("src.project_threads.runner.MODEL_RETRY_S", (0,))
+    runner, project, fake = setup
+    chat = runner.store.main_chat(project["id"])["id"]
+    fake.script["main"] = [[{"error": "Loading model", "status": 503}], [{"delta": "Fine"}]]
+    runner.send(chat, "Check", meta)
+    await settle(runner)
+    assert runner.store.get_chat(chat)["status"] == ("idle" if waits else "error")
 
 
 def after_restart(runner, fake):

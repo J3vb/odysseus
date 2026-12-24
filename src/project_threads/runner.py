@@ -47,7 +47,7 @@ _LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it 
 _RESTART_NOTE = ("[Note from Odysseus: Odysseus restarted while you worked on this. Your files are kept, but a command or tool that was "
                  "busy did not finish. Look at what is already done, then go on with the task.]")
 MAX_RESTARTS = 3
-# How long a thread waits for a model server that is away, for example because the laptop starts up.
+# How long a thread or a scheduled task waits for a model server that is away, for example because the laptop starts up.
 MODEL_WAIT_S = 30 * 60
 MODEL_RETRY_S = (5, 10, 20, 30, 60)
 # How long one step of a thread lets an answer on the dashboard go first, when both use the same model server.
@@ -671,6 +671,9 @@ class Runner:
         return self._resolve_model(project["owner"], chat["endpoint_id"] or project[f"{chat['kind']}_endpoint_id"],
                                    chat["model"] or project[f"{chat['kind']}_model"])
 
+    def model_url(self, project: dict, chat: dict) -> str:
+        return self._target(project, chat).url
+
     def _steady_prompt(self, chat_id: str, current: str) -> str:
         """The system text for this step. When it changes, a local model reads the whole chat again, because it stands in
         front. A note or overview that the chat saved itself is in its messages already, so that can wait for a better moment."""
@@ -716,6 +719,8 @@ class Runner:
         earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
         notes = [_RESTART_NOTE] if again else []
         away_since, tries = 0.0, 0
+        # The user sees at once that the server is away. Work that started by itself waits for it.
+        is_patient = kind == "thread" or self.last_from_user(chat_id)["meta"].get("from") == "schedule"
         seen: dict[str, int] = {}
         if can_run and kind == "thread":
             schemas = [*schemas, RUN_COMMAND]
@@ -787,7 +792,7 @@ class Runner:
                     except ModelAway:
                         now = time.monotonic()
                         away_since = away_since or now
-                        if kind == "main" or now - away_since > MODEL_WAIT_S:
+                        if not is_patient or now - away_since > MODEL_WAIT_S:
                             raise
                         away = True
                         break

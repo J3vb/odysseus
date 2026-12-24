@@ -965,7 +965,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.post("/schedules/{schedule_id}/run")
     async def run_schedule(request: Request, schedule_id: int):
         try:
-            return {"chat_id": service().schedules.run(schedule_for(request, schedule_id))}
+            return {"chat_id": service().schedules.run_now(schedule_for(request, schedule_id))}
         except (ToolError, Busy, GitError) as exc:
             raise HTTPException(409, f"Not started: {exc}") from exc
 
