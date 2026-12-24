@@ -339,7 +339,9 @@ function showTab(tab, problem = 0) {
     const on = node.dataset.tab === tab;
     node.classList.toggle('active', on);
     node.setAttribute('aria-selected', String(on));
-    if (on) _body.setAttribute('aria-labelledby', node.id);
+    if (!on) continue;
+    _body.setAttribute('aria-labelledby', node.id);
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   clearTimeout(_timer);
   _body.replaceChildren();
@@ -437,7 +439,7 @@ function init() {
     if (!document.hidden && _view && _tab === 'laptop') loadPrograms();
     if (!document.hidden && _view && _tab === 'problems') loadProblems();
   });
-  for (const opened of ['projects-opened', 'dashboard-opened']) document.addEventListener(opened, closeUsage);
+  for (const opened of ['projects-opened', 'dashboard-opened', 'second-brain-opened']) document.addEventListener(opened, closeUsage);
 }
 
 init();

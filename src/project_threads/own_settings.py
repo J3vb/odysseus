@@ -158,7 +158,7 @@ class OwnSettings:
             meta = message["meta"]
             if message["role"] == "user":
                 return not (meta.get("from") or meta.get("by") or meta.get("moved")), outside
-            outside = outside or message["role"] == "report" or meta.get("name") in _OUTSIDE or bool(meta.get("connection"))
+            outside = outside or message["role"] == "report" or meta.get("name") in _OUTSIDE or bool(meta.get("connection") or meta.get("web"))
         return False, outside
 
     def _check(self, chat: dict, ask: Optional[tuple], title: str, text: str, wider: bool = False, yes: str = "", no: str = "") -> None:

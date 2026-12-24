@@ -16,6 +16,7 @@ import { CHANGES, ownSettingParts } from './projectOwnSettings.js';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { ProjectVoice } from './projectVoice.js';
 import { dashboardParts } from './dashboardChat.js';
+import { brainParts } from './projectBrain.js';
 import { fileParts } from './projectFiles.js';
 import { scheduleParts } from './projectSchedules.js';
 
@@ -42,6 +43,7 @@ const LOG_LABELS = {
   message: 'Message', recap: 'Summary', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
   done: 'Done', asking: 'Question', idle: 'Answered', stopped: 'Stopped', error: 'Error', moved: 'Moved from your chats', 'pull request': 'Pull request', github: 'GitHub',
   command: 'Command', connection: 'Connection', waiting: 'Waits for you', schedule: 'Scheduled', archive: 'Archive', project: 'Other project',
+  'second brain': 'Second brain',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['schedules', 'Scheduled'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
 const PULLS = {
@@ -78,10 +80,12 @@ const ACTIONS = {
   list_projects: [() => 'Looked at your projects', () => 'Looked at your projects'],
   list_problems: [() => 'Looked at what went wrong', () => 'Looked at what went wrong'],
   read_project: [name => `Looked at the project ${name}`, count => `Looked at ${count} projects`],
+  search_brain: [text => `Looked in Second brain for "${text}"`, count => `Looked in Second brain for ${count} things`],
+  read_brain: [name => `Read ${name} in Second brain`, count => `Read ${count} pages in Second brain`],
   search_chat: [text => `Looked for "${text}" in this chat`, count => `Looked for ${count} things in this chat`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'save_brain', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
 const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
 const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
@@ -218,6 +222,7 @@ async function attempt(work) {
 const commands = commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current: () => _project });
 const projectMessages = messageParts({ h, api, attempt });
 const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
+const brain = brainParts({ h, button, attempt });
 const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
 
 const home = dashboardParts({
@@ -320,7 +325,7 @@ function stateText(chat) {
   return isReady(chat) && !needsPull(chat) ? 'ready to merge' : STATUS_LABELS[chat.status];
 }
 
-function markdown(text) {
+export function markdown(text) {
   const holder = document.createElement('template');
   holder.innerHTML = markdownModule.mdToHtml(text);
   // The model writes this text. An image address in it would be loaded without a click.
@@ -558,7 +563,8 @@ class ChatPane {
       const key = JSON.stringify([shows, _isHome && message.role === 'assistant' && activeProjects().map(project => project.name)]);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.meta.passed ? home.passed(message)
+      const node = message.meta.gathered ? brain.card(message.meta.brain_saved)
+        : message.meta.passed ? home.passed(message)
         : message.role === 'report' ? needsLine(thread, why)
           : _isHome && message.role === 'assistant' ? message.content && home.answer(message) : messageNode(message, message === this.messages[0]);
       this.nodes.set(message.id, { key, node });
@@ -639,6 +645,7 @@ class ChatPane {
           this.render();
         })));
     }
+    if (message.meta.brain_saved) result.push(this.keep(`brain-${message.id}`, [], () => brain.card(message.meta.brain_saved)));
     const { suggested } = message.meta;
     if (suggested) {
       const started = suggested.map(item => chatById(item.chat_id)).map(chat => chat && [chat.title, chat.status, dotKind(chat)]);
@@ -884,7 +891,7 @@ function shownBy(message, call, chatId) {
 function toolDetail(call) {
   try {
     const values = JSON.parse(call?.function.arguments || '{}');
-    return String(values.path || values.name || values.title || values.text || values.query || values.url || '');
+    return String(values.path || values.name || values.title || values.text || values.query || values.page || values.url || '');
   } catch {
     return ''; // the model sent broken arguments, the output says so
   }

@@ -91,6 +91,8 @@ class FakeLaptop:
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(voice, "LOOK_SECONDS", 0.01)
     monkeypatch.setattr(models, "resolve", lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    # The dashboard looks for a local model; without this it reads the database that other tests share.
+    monkeypatch.setattr(models, "list_models", lambda owner: [])
     store = ThreadStore(str(tmp_path / "threads"))
     runner = Runner(store, Git(store.folder), stream=FakeStream(), context_window=lambda target: 32_000)
     project = store.create_project("me", "Shop", str(tmp_path / "repo"), "main")

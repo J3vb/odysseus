@@ -107,6 +107,12 @@ services:
       - ./src/task_scheduler.py:/app/src/task_scheduler.py:ro
       - ./routes/task/task_routes.py:/app/routes/task/task_routes.py:ro
       - ./static/js/tasks.js:/app/static/js/tasks.js:ro
+      # Second brain.
+      - ./src/second_brain:/app/src/second_brain:ro
+      - ./routes/second_brain_routes.py:/app/routes/second_brain_routes.py:ro
+      - ./static/js/secondBrain.js:/app/static/js/secondBrain.js:ro
+      - ./static/js/projectBrain.js:/app/static/js/projectBrain.js:ro
+      - ./static/css/second-brain.css:/app/static/css/second-brain.css:ro
       # Usage and storage.
       - ./src/local_usage.py:/app/src/local_usage.py:ro
       - ./src/storage_overview.py:/app/src/storage_overview.py:ro

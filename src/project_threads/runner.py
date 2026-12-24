@@ -14,6 +14,7 @@ import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
 from . import code_folders, code_rules, context, gallery, git_view, library, memory, models, recap, text_tools, threads_view
+from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
@@ -185,6 +186,7 @@ class Runner:
         self.settings = OwnSettings(self)
         self.news = ThreadNews(self)
         self.dashboard = Dashboard(self)
+        self.brain = ProjectBrain(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -265,7 +267,9 @@ class Runner:
         project = self.store.get_project(chat["project_id"])
         threads = "" if chat["kind"] != "main" else \
             self.dashboard.in_message(project["owner"]) if project["is_dashboard"] else threads_view.in_message(self, project["id"])
-        message = self.store.add_message(chat["id"], "user", text, {**meta, "threads": threads} if threads else meta)
+        pages = self.brain.hint(project, chat, text, meta)
+        message = self.store.add_message(chat["id"], "user", text, {
+            **meta, **({"threads": threads} if threads else {}), **({"brain_hint": pages} if pages else {})})
         if chat["restarts"]:
             self.store.update_chat(chat["id"], restarts=0)
         if meta.get("from") != "github" and chat["pr_number"]:
@@ -300,6 +304,9 @@ class Runner:
 
     def has_question(self, chat: dict) -> bool:
         return chat["status"] == WAITING or bool(self.question(chat["id"]))
+
+    def has_work(self) -> bool:
+        return bool(self._tasks)
 
     def is_working(self, chat_id: str) -> bool:
         return chat_id in self._tasks
@@ -379,6 +386,7 @@ class Runner:
         self.live[chat["id"]] = {"activity": "waiting", "text": "", "since": time.time()}
         if chat["id"] in self._tidying:
             self._tidying.pop(chat["id"]).cancel()
+        self.brain.cancel(chat["id"])
         task = asyncio.create_task(self._run(chat["id"], again))
         self._tasks[chat["id"]] = task
 
@@ -419,6 +427,22 @@ class Runner:
             if self._tidying.get(chat["id"]) is asyncio.current_task():
                 del self._tidying[chat["id"]]
 
+    async def ask_once(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict], session_id: str,
+                       answer_tokens: int) -> str:
+        """One question beside the chat, without tools."""
+        text, stream = "", self._stream
+        if stream is None:
+            from src.llm_core import stream_llm as stream
+        async for event in ask_model(stream, target, messages, [], session_id, "off", temperature=0.2,
+                                     max_tokens=answer_tokens if target.is_local else CLOUD_ANSWER_TOKENS):
+            if isinstance(event.get("delta"), str) and not event.get("thinking"):
+                text += event["delta"]
+            elif event.get("type") == "usage":
+                usage = event.get("data") or {}
+                self.store.add_usage(project["id"], chat["id"], target.model, target.is_local, 0,
+                                     usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
+        return text
+
     async def _tidy(self, project: dict, chat: dict, target: models.ModelTarget, limit: int) -> None:
         """Replace the older part of the main chat by a summary, only for the model. See recap.py."""
         plan = recap.plan(chat, self.store.list_messages(chat["id"]), min(limit, await self._window(target) // 2))
@@ -426,21 +450,10 @@ class Runner:
             return
         if plan.older and chat["id"] in self.live:
             self.live[chat["id"]].update(activity="summarizing the older messages", since=time.time())
-        started, text, error, usage = time.monotonic(), recap.summary_of(chat), "", {}
+        started, text, error = time.monotonic(), recap.summary_of(chat), ""
         try:
             for part in recap.requests(plan.older):
-                new = ""
-                stream = self._stream
-                if stream is None:
-                    from src.llm_core import stream_llm as stream
-                async for event in ask_model(stream, target, recap.question(text, part), [], f"recap-{chat['id']}", "off", temperature=0.2,
-                                             max_tokens=recap.ANSWER_TOKENS if target.is_local else CLOUD_ANSWER_TOKENS):
-                    if isinstance(event.get("delta"), str) and not event.get("thinking"):
-                        new += event["delta"]
-                    elif event.get("type") == "usage":
-                        usage = event.get("data") or {}
-                        self.store.add_usage(project["id"], chat["id"], target.model, target.is_local, 0,
-                                             usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
+                new = await self.ask_once(project, chat, target, recap.question(text, part), f"recap-{chat['id']}", recap.ANSWER_TOKENS)
                 if not new.strip():
                     raise RunFailed("The model gave no summary")
                 text = new
@@ -491,6 +504,7 @@ class Runner:
             await asyncio.to_thread(gallery.bring_in, self.store.folder)
             if self.is_working(chat_id):
                 raise Busy("This thread does not stop yet. Try again in a moment.")
+            self.brain.cancel(chat_id)
             self.store.delete_thread(chat_id)
         await self.remove_clone(chat)
 
@@ -540,6 +554,8 @@ class Runner:
             if self._busy_chats(project["id"]):
                 raise Busy("A thread of this project does not stop yet. Try again in a moment.")
             chats = self.store.list_chats(project["id"])
+            for chat in chats:
+                self.brain.cancel(chat["id"])
             self.store.delete_project(project["id"])
         self._slots.pop(project["id"], None)
         for chat in chats:
@@ -552,7 +568,7 @@ class Runner:
         self._closing = True
         await self.pulls.shutdown()
         await self.github_login.shutdown()
-        tasks = [*self._tasks.values(), *self._tidying.values()]
+        tasks = [*self._tasks.values(), *self._tidying.values(), *self.brain.looking.values()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -594,6 +610,7 @@ class Runner:
                         # A stop does not cut this short, else GitHub could have work that is not written down here.
                         await asyncio.shield(self.pulls.publish(project, chat_id))
                     self._finish(chat, "done", answer)
+                    self.brain.done(chat)
                     self.messages.give(chat_id, answer)
                     self.pulls.wake()
         except WaitForUser:
@@ -729,7 +746,7 @@ class Runner:
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         can_run = not on_dashboard and await self.commands.available(project)
-        schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
+        schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + BRAIN_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
             [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         window, answer_tokens, budget = await self._sizes(target)
@@ -761,7 +778,7 @@ class Runner:
                     last_step = step - 1 + MAX_ROUNDS[kind]
                     seen.clear()
                 skills = await asyncio.to_thread(memory.active_skills, project)
-                extra = [None if on_dashboard else settings_prompt(kind), *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
+                extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
                 extra += [rules, earlier]
                 if documents:
@@ -1000,6 +1017,9 @@ class Runner:
                 result = await asyncio.to_thread(added.call, name, arguments)
             elif name in web.names:
                 result = await web.call(name, arguments)
+            elif name in self.brain.names:
+                result, shown = await asyncio.to_thread(self.brain.call, project, chat, name, arguments)
+                about.update(shown)
             elif name in self.pictures.names:
                 result, pictures = await self.pictures.call(project, chat, files, call, arguments)
                 made.extend(pictures)

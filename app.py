@@ -897,6 +897,10 @@ from routes.usage_storage_routes import default_usage, setup_usage_storage_route
 local_usage = default_usage()
 app.include_router(setup_usage_storage_routes(local_usage, project_thread_router.runner))
 
+# Second brain
+from routes.second_brain_routes import setup_second_brain_routes
+app.include_router(setup_second_brain_routes())
+
 from routes.odysseus_update_routes import default_updates, setup_odysseus_update_routes
 odysseus_updates = default_updates(research_handler)
 app.include_router(setup_odysseus_update_routes(odysseus_updates))
