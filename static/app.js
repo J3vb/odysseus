@@ -3440,14 +3440,6 @@ function initializeEventListeners() {
     });
   }
 
-  // A question typed on the dashboard goes to a new chat.
-  document.addEventListener('dashboard-ask', async ({ detail }) => {
-    await _handleNewChatAction();
-    el('message').value = detail;
-    el('message').dispatchEvent(new Event('input', { bubbles: true }));
-    _submitChatFormDirect(el('chat-form'));
-  });
-
   // Mobile new chat button — always go to blank welcome screen.
   // The send path at chat.js:354 will auto-create a session using /api/default-chat
   // on first submit, so users can start typing before models finish loading and

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
 from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal, is_local_endpoint
@@ -73,3 +73,10 @@ def known_secrets() -> tuple[str, ...]:
 
     with SessionLocal() as db:
         return tuple({row.api_key for row in db.query(ModelEndpoint).all() if row.api_key})
+
+
+def free_stream(*args, **kwargs) -> AsyncIterator[str]:
+    """Ask the model without waiting for a thread that uses it. Its server answers several at once."""
+    from src.llm_core import _stream_llm_inner
+
+    return _stream_llm_inner(*args, **kwargs)

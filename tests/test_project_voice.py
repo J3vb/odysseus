@@ -63,7 +63,7 @@ class FakeStream:
 
 class FakeLaptop:
     def __init__(self):
-        self.found, self.spoken, self.fails = [], [], ""
+        self.found, self.spoken, self.sounds, self.fails = [], [], [], ""
 
     def state(self):
         return {"companion": True, "status": "running", "voices": ["nathalie"], "choices": ["nathalie", "rdh"],
@@ -76,6 +76,7 @@ class FakeLaptop:
     async def listen(self, sound):
         if self.fails:
             raise VoiceError(self.fails)
+        self.sounds.append(sound)
         return self.found.pop(0) if self.found else QUIET
 
     async def speak(self, text, chosen):
@@ -111,7 +112,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "send", send)
     world.store, world.laptop, world.stream = Store(str(tmp_path / "voice")), FakeLaptop(), FakeStream()
     world.talk = lambda **options: voice.Conversation(
-        project, runner, world.store, world.laptop, "nathalie", "normal", options.pop("news", True),
+        options.pop("project", project), runner, world.store, world.laptop, "nathalie", "normal", options.pop("news", True),
         stream=world.stream, clock=lambda: world.now)
     return world
 
@@ -322,6 +323,20 @@ def test_voice_knows_the_memory_of_the_project(world):
     asyncio.run(run())
 
 
+def test_on_the_dashboard_it_is_the_voice_above_all_projects(world):
+    async def run():
+        ask(world, world.main)
+        world.stream.steps = [said("Er is een vraag.")]
+        talk = world.talk(project=world.runner.dashboard.open("me"))
+        await hear(talk, world, SPEAKS, heard("Wat is er?"), QUIET)
+        await answered(talk)
+        prompt = world.stream.requests[0][0][0]["content"]
+        assert "the main agent above all projects" in prompt and "its main chat asks the user something" in prompt
+        assert "There are no threads yet" not in prompt
+        await talk.shutdown()
+    asyncio.run(run())
+
+
 def test_a_command_is_only_allowed_on_the_screen(world):
     async def run():
         thread = world.runner.store.create_thread(world.project["id"], "Knop")
@@ -471,6 +486,32 @@ def test_a_talk_through_the_api(world, api):
     assert client.post(f"{talk}/sound", content=b"\0\0").status_code == 404
     turns = client.get(project).json()["conversations"][0]["turns"]
     assert [turn["content"] for turn in turns] == ["Dag", "Hallo."]
+
+
+def test_speech_is_written_down_for_a_field(world, api):
+    client, who = api
+    writing = f"/api/project-voice/writing/{client.post('/api/project-voice/writing').json()['id']}/sound"
+    world.laptop.found = [SPEAKS, heard("Neem Kraken,"), heard("en Coinbase als reserve.")]
+    assert client.post(writing, content=b"\0\0").json() == {"text": "", "missed": False}
+    assert client.post(writing, content=b"\0\0").json()["text"] == "Neem Kraken,"
+    who["name"] = "somebody else"
+    assert client.post(writing, content=b"\0\0").status_code == 404
+    who["name"] = "me"
+    # The laptop gives the last words after a silence, which the page does not have to send.
+    assert client.post(f"{writing}?last=true", content=b"\1\0").json()["text"] == "en Coinbase als reserve."
+    assert world.laptop.sounds[-1][:2] == b"\1\0" and len(world.laptop.sounds[-1]) > 32_000
+    assert client.post(writing, content=b"\0\0").status_code == 404
+    assert world.stream.requests == []
+
+
+def test_writing_down_and_a_talk_do_not_hear_at_the_same_time(world, api):
+    client, _ = api
+    writing = f"/api/project-voice/writing/{client.post('/api/project-voice/writing').json()['id']}/sound"
+    talk = client.post(f"/api/project-voice/projects/{world.project['id']}").json()["id"]
+    assert client.post(writing, content=b"\0\0").status_code == 404
+    assert client.post("/api/project-voice/writing").status_code == 409
+    client.delete(f"/api/project-voice/talks/{talk}")
+    assert client.post("/api/project-voice/writing").status_code == 200
 
 
 def test_events_come_as_a_stream_until_the_end(world, api):

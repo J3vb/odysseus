@@ -1,15 +1,26 @@
-// The dashboard, in the place of the empty chat: a living board of the home (dashboardBoard.js) with what the user needs around it.
-// What is on it comes from dashboardModules.js. A browser without 3D, and a phone below the board, shows the panels in one list.
+// The dashboard, in the place of the empty chat: the chat with Odysseus (openHome in projects.js), next to it what needs the user,
+// what was found and what works, and a window on top for a question of a project.
+// The server and the network at home come from dashboardModules.js.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
-import { h, icon, hideSidebarOnPhone, closeProjects } from './projects.js';
-import { MODULES, REFRESH_MS, call, many, messageRow, threadRow } from './dashboardModules.js';
+import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openHome, refreshHome, homeVoice, openProjectThread, whyReady } from './projects.js';
+import { emblem } from './dashboardChat.js';
+import { Dictation } from './projectVoice.js';
+import { MODULES, REFRESH_MS, call, many, messageRow } from './dashboardModules.js';
 
 const BUTTONS = ['sidebar-dashboard-btn', 'rail-dashboard'];
 // A click on one of these shows something in the place of the dashboard.
 const CHAT_BUTTONS = '#session-list, #sidebar-new-chat-btn, #rail-new-session, #sidebar-brand-btn, #mobile-new-chat-btn, #tool-compare-btn, #rail-compare';
-const NARROW = '(max-width: 1000px)';
-const SOURCES = [{ id: 'messages', load: () => call('/dashboard/alerts') }, ...MODULES.filter(module => module.load)];
+const CLOSED_KEY = 'odysseus-dashboard-closed';
+const MOST_CLOSED = 50;
+// An older question still stands in the list, but does not open a window by itself.
+const FRESH_S = 86_400;
+const SOURCES = [
+  { id: 'projects', load: () => call('/project-threads/dashboard/now'), every: 5000 },
+  { id: 'messages', load: () => call('/dashboard/alerts') },
+  ...MODULES.filter(module => module.load),
+];
+const COUNTED = { question: ['question', 'questions'], approval: ['approval', 'approvals'], ready: ['thread is ready', 'threads are ready'], error: ['error', 'errors'] };
 
 let _view = null;
 // Whether the dashboard comes back when Projects or Usage is closed: yes, until the user opens a chat.
@@ -18,44 +29,21 @@ let _timers = [];
 let _shown = {};
 let _data = {};
 let _read = {};
-let _board = null;
-let _sizes = null;
-// The module in the panel: null is the overview, undefined is nothing chosen yet.
-let _chosen;
+// What the user opened in the column: 'home', 'messages' or nothing.
+let _details = '';
+// The question that the user opened from the list. Otherwise the newest one that was not closed.
+let _asked = '';
+let _writer = null;
 
 const part = name => _view.querySelector(`[data-part="${name}"]`);
-const chosen = () => (_chosen === undefined ? MODULES.find(({ id }) => _read[id]?.urgent)?.id || null : _read[_chosen] ? _chosen : null);
-
-// ── What there is to say ──
-
-function headline() {
-  const problems = MODULES.flatMap(({ id }) => (_read[id]?.problems || []).map(text => ({ text, id })));
-  const waiting = _data.projects?.waiting?.length || 0;
-  const unread = _data.messages?.unread || 0;
-  const lines = [
-    ...problems.slice(0, 2),
-    problems.length > 2 && { text: `And ${many(problems.length - 2, 'more problem', 'more problems')}.`, id: problems[2].id },
-    waiting > 0 && { text: many(waiting, 'thread waits for you.', 'threads wait for you.'), id: 'projects' },
-    unread > 0 && { text: many(unread, 'new message.', 'new messages.'), id: null },
-  ].filter(Boolean);
-  if (lines.length) return lines;
-  if (SOURCES.some(({ id }) => !(id in _data))) return [{ text: 'One moment, looking around.' }];
-  return [_data.server?.connected && { text: 'Your server is fine.', id: 'server' }, { text: 'Nothing waits for you.' }].filter(Boolean);
-}
-
-function overview() {
-  const { waiting = [], working = [] } = _data.projects || {};
-  const unread = (_data.messages?.alerts || []).filter(message => !message.read);
-  const list = (title, rows) => rows.length > 0 && h('section', {}, h('h3', {}, title), h('ul', { class: 'dash-rows' }, rows));
-  return [list('Waits for you', [...unread.map(messageRow), ...waiting.map(threadRow)]), list('Working now', working.map(threadRow))].filter(Boolean);
-}
-
-function state({ items = [], urgent }) {
-  const states = items.map(item => item.state);
-  return urgent ? 'waits' : ['wrong', 'waits', 'busy', 'ok'].find(name => states.includes(name)) || (items.length ? 'off' : 'ok');
-}
-
-// ── Drawing ──
+const keyOf = item => `${item.chat_id} ${item.question?.message_id || item.at}`;
+const closedKeys = () => {
+  try {
+    return JSON.parse(localStorage.getItem(CLOSED_KEY)) || [];
+  } catch {
+    return [];
+  }
+};
 
 // Only what changed is drawn again, so a click or the keyboard focus is not lost.
 function changed(name, value) {
@@ -65,117 +53,186 @@ function changed(name, value) {
   return true;
 }
 
-function draw() {
-  if (!_view) return;
-  _read = Object.fromEntries(MODULES.map(module => [module.id, module.read(_data)]).filter(([, found]) => found));
-  const lines = headline();
-  if (changed('headline', lines)) {
-    part('headline').replaceChildren(...lines.flatMap(({ text, id }) => [
-      id === undefined ? h('span', {}, text) : h('button', { type: 'button', onclick: () => choose(id) }, text), ' ']).slice(0, -1));
-  }
-  const now = chosen();
-  const shown = MODULES.filter(({ id }) => _read[id]);
-  if (changed('modules', shown.map(({ id }) => [id, _read[id].note, state(_read[id]), id === now]))) {
-    const focused = document.activeElement?.closest?.('[data-module]')?.dataset.module;
-    part('modules').replaceChildren(...shown.map(({ id, title }) => h('button', {
-      type: 'button', class: `dash-module is-${state(_read[id])}`, 'data-module': id, 'aria-pressed': String(id === now), onclick: () => choose(id === chosen() ? null : id),
-    }, h('span', { class: 'dash-led' }), h('strong', {}, title), h('span', {}, _read[id].note))));
-    if (focused) part('modules').querySelector(`[data-module="${focused}"]`)?.focus();
-  }
-  drawPanels(shown, now);
-  _board?.update(shown.filter(({ id }) => _read[id].items?.length).map(({ id, title, link }) => ({ id, title, link, items: _read[id].items })),
-    { state: 'ok', levels: _read.core?.levels || [] });
-  _board?.focus(now);
-  measure();
+// ── The column next to the chat ──
+
+const unreadMessages = () => (_data.messages?.alerts || []).filter(message => !message.read);
+
+function perProject(items) {
+  const groups = new Map();
+  for (const item of items) groups.set(item.project_id, [...(groups.get(item.project_id) || []), item]);
+  return [...groups.values()];
 }
 
-function drawPanels(shown, now) {
-  const panels = part('panels');
-  for (const { id, title, make, sources } of [
-    { id: 'overview', make: overview, sources: [_data.messages, _data.projects] },
-    ...shown.map(module => ({ ...module, make: _read[module.id].panel, sources: [_data[module.id] || _data[module.link], _read[module.id].note] })),
-  ]) {
-    let panel = panels.querySelector(`[data-panel="${id}"]`);
-    if (!panel) {
-      panel = h('section', { class: 'dash-panel', 'data-panel': id, 'aria-label': title || 'Overview' });
-      panels.append(panel);
-    }
-    if (changed(`panel-${id}`, sources)) {
-      const content = make();
-      panel.replaceChildren(...[title && h('header', { class: 'dash-head' }, h('h2', {}, title), h('span', { class: 'dash-muted' }, _read[id].note),
-        h('button', { type: 'button', class: 'projects-icon-btn dash-close', title: 'Close', 'aria-label': `Close ${title}`, onclick: () => choose(null) }, icon('close', 18))), ...content].filter(Boolean));
-      panel.classList.toggle('is-empty', !content.length);
-    }
-    panel.classList.toggle('is-chosen', id === (now || 'overview'));
+function needText(items) {
+  const [first] = items;
+  if (items.length === 1) {
+    return { question: first.is_main ? 'asks you something' : `asks about ${first.title}`, approval: 'waits for your approval', ready: whyReady(first.pull), error: 'stopped with an error' }[first.kind];
   }
-  const known = ['overview', ...shown.map(({ id }) => id)];
-  for (const panel of panels.querySelectorAll('.dash-panel')) {
-    if (known.includes(panel.dataset.panel)) continue;
-    delete _shown[`panel-${panel.dataset.panel}`];
-    panel.remove();
-  }
-  // On a phone the panels stand below each other: the chosen one, then the order of the modules.
-  for (const [at, id] of known.entries()) panels.querySelector(`[data-panel="${id}"]`).style.order = id === now ? -1 : at;
+  const counts = Object.entries(COUNTED).map(([kind, words]) => [items.filter(item => item.kind === kind).length, words]).filter(([count]) => count);
+  return counts.map(([count, words]) => many(count, ...words)).join(', ');
 }
 
-function choose(id) {
-  _chosen = id;
+const goTo = item => openProjectThread(item.project_id, item.is_main ? '' : item.chat_id);
+const isAsking = item => item.kind === 'question' || item.kind === 'approval';
+
+function openNeed(items) {
+  const asking = items.find(isAsking);
+  if (!asking) {
+    goTo(items[0]);
+    return;
+  }
+  _asked = keyOf(asking);
+  draw();
+  part('pop').querySelector('.dash-options button, input')?.focus();
+}
+
+function show(name) {
+  _details = name;
+  draw();
+  if (name) part('details').querySelector('button')?.focus();
+}
+
+function row(key, name, state, text, open, sign) {
+  return h('li', {}, h('button', { type: 'button', class: 'dash-row', 'data-row': key, onclick: open }, emblem(name, state, sign),
+    h('span', {}, h('strong', {}, name), h('small', {}, text))));
+}
+
+function columnRows() {
+  const { needs = [], working = [] } = _data.projects || {};
+  const unread = unreadMessages();
+  const problems = MODULES.flatMap(({ id }) => _read[id]?.problems || []);
+  const waits = MODULES.find(({ id }) => _read[id]?.waits);
+  const notes = MODULES.filter(({ id }) => _read[id]);
+  const atHome = notes.length > 0 && !problems.length && !waits;
+  return [
+    ['Needs you', [
+      ...perProject(needs).map(items => [`need-${items[0].project_id}`, items[0].project, items.every(item => item.kind === 'error') ? 'wrong' : 'ask', needText(items), () => openNeed(items)]),
+      ...(waits ? [['trust', 'Your server', 'ask', _read[waits.id].waits, () => show('home'), 'server']] : []),
+    ]],
+    ['Found something', [
+      ...(problems.length ? [['problems', 'At home', 'wrong', problems.length > 1 ? `${problems[0]} And ${problems.length - 1} more.` : problems[0], () => show('home'), 'server']] : []),
+      ...(unread.length ? [['messages', 'Messages', 'find', unread.length > 1 ? many(unread.length, 'message', 'messages') : unread[0].title, () => show('messages'), 'mail']] : []),
+    ]],
+    ['Working', perProject(working).map(items => [`work-${items[0].project_id}`, items[0].project, 'work',
+      items.length > 1 ? `${items.length} chats at work` : items[0].is_main ? 'thinks about its answer' : items[0].title, () => goTo(items[0])])],
+    ['At home', atHome ? [['home', 'Server and network', 'quiet', `${notes[0].title} ${_read[notes[0].id].note}`, () => show('home'), 'server']] : []],
+  ].filter(([, rows]) => rows.length);
+}
+
+function drawColumn() {
+  const groups = columnRows();
+  const isQuiet = _data.projects && !groups.some(([title]) => title !== 'At home');
+  if (!changed('column', [groups, isQuiet, _data.projects?.needs?.map(keyOf)])) return;
+  const focused = document.activeElement?.closest?.('[data-row]')?.dataset.row;
+  part('column').replaceChildren(
+    ...(isQuiet ? [h('p', { class: 'dash-quiet' }, 'Nothing waits for you, and nothing is working.')] : []),
+    ...groups.map(([title, rows]) => h('section', {}, h('h2', {}, title), h('ul', {}, rows.map(values => row(...values))))));
+  if (focused) part('column').querySelector(`[data-row="${focused}"]`)?.focus();
+}
+
+function drawDetails() {
+  const place = part('details');
+  const shown = _details === 'messages' ? unreadMessages() : MODULES.filter(({ id }) => _read[id]);
+  if (!shown.length) _details = '';
+  if (!changed('details', [_details, _details && _data])) return;
+  place.hidden = !_details;
+  if (!_details) {
+    place.replaceChildren();
+    return;
+  }
+  const focused = place.contains(document.activeElement);
+  place.replaceChildren(
+    h('header', {}, iconButton('Back', 'back', () => show('')), h('h2', {}, _details === 'messages' ? 'Messages' : 'At home')),
+    ...(_details === 'messages' ? [h('ul', {}, shown.map(messageRow))]
+      : shown.map(({ id, title }) => h('section', {}, h('div', { class: 'dash-head' }, h('h3', {}, title), h('span', { class: 'dash-muted' }, _read[id].note)), _read[id].panel()))));
+  if (focused) place.querySelector('button').focus();
+}
+
+// ── The window with a question of a project ──
+
+function questionNow() {
+  const asking = (_data.projects?.needs || []).filter(isAsking);
+  const closed = closedKeys();
+  return asking.find(item => keyOf(item) === _asked)
+    || asking.find(item => !closed.includes(keyOf(item)) && Date.now() / 1000 - item.at < FRESH_S);
+}
+
+function closeQuestion(item) {
+  localStorage.setItem(CLOSED_KEY, JSON.stringify([...closedKeys().filter(key => key !== keyOf(item)), keyOf(item)].slice(-MOST_CLOSED)));
+  _asked = '';
   draw();
 }
 
-// The board stays in the part of the screen that no text covers.
-function measure() {
-  if (!_board) return;
-  if (window.matchMedia(NARROW).matches) {
-    _board.setFree({ left: 6, top: 6, right: 6, bottom: 6 });
+async function passOn(item, answer, place) {
+  const controls = [...place.querySelectorAll('button, input')];
+  controls.forEach(control => { control.disabled = true; });
+  try {
+    await call('/project-threads/dashboard/answers', { chat_id: item.chat_id, message_id: item.question.message_id, answer });
+    _asked = '';
+    await refreshHome();
+  } catch (error) {
+    controls.forEach(control => { control.disabled = false; });
+    uiModule.showError(error.message);
+  }
+  await load(SOURCES[0]);
+}
+
+function answerForm(item, place) {
+  const field = h('input', { type: 'text', placeholder: 'Or just tell me', 'aria-label': `Answer for ${item.project}`, maxLength: 8000 });
+  const attempt = async work => {
+    try {
+      return await work();
+    } catch (error) {
+      uiModule.showError(error.message);
+      return null;
+    }
+  };
+  _writer = new Dictation(field, { h, icon, attempt }, () => {
+    const voice = homeVoice();
+    if (!voice) throw new Error('The chat is not there yet. Try again in a moment.');
+    return voice.isReady();
+  });
+  const writer = _writer;
+  return h('form', {
+    class: 'dash-tell',
+    onsubmit: async event => {
+      event.preventDefault();
+      await attempt(() => writer.finish());
+      if (field.value.trim()) await passOn(item, field.value.trim(), place);
+    },
+  }, field, writer.button, h('button', { type: 'submit', class: 'projects-send', title: 'Send', 'aria-label': 'Send' }, icon('send', 18)));
+}
+
+function drawQuestion() {
+  const item = questionNow();
+  const place = part('pop');
+  if (!changed('pop', item ? [keyOf(item), item.why] : null)) return;
+  _writer?.cancel();
+  _writer = null;
+  place.hidden = !item;
+  if (!item) {
+    place.replaceChildren();
     return;
   }
-  const whole = _view.getBoundingClientRect();
-  const panel = part('panels').querySelector('.dash-panel.is-chosen:not(.is-empty)');
-  // The board fades out below the headline, so that the words stay readable.
-  const top = part('headline').getBoundingClientRect().bottom - whole.top;
-  _view.style.setProperty('--dash-top', `${Math.round(top)}px`);
-  _board.setFree({
-    left: 24, top: top + 14,
-    right: panel ? whole.right - panel.getBoundingClientRect().left + 12 : 24,
-    bottom: whole.bottom - _view.querySelector('.dash-dock').getBoundingClientRect().top - 8,
-  });
+  const { question } = item;
+  place.replaceChildren(...[
+    h('header', {}, emblem(item.project, 'ask'), h('div', {}, h('h2', {}, `${item.project} needs you`), h('small', {}, item.is_main ? 'from its main chat' : `from the thread ${item.title}`)),
+      iconButton('Close', 'close', () => closeQuestion(item))),
+    h('p', {}, question ? question.question : item.why || 'It waits for your approval.'),
+    question && h('div', { class: 'dash-options' }, question.options.map(option => h('button', {
+      type: 'button', class: `projects-btn ${option.recommended ? 'is-main' : ''}`, onclick: () => passOn(item, option.label, place),
+    }, h('span', {}, option.label, option.detail && h('small', {}, option.detail))))),
+    question && answerForm(item, place),
+    question ? h('button', { type: 'button', class: 'dash-go', onclick: () => goTo(item) }, 'Go to the project') : button('Go to the project', () => goTo(item), { kind: 'is-main' }),
+  ].filter(Boolean));
 }
 
-function hover(found) {
-  const tip = part('tip');
-  tip.hidden = !found;
-  if (!found) return;
-  const { item, x, y } = found;
-  tip.replaceChildren(h('strong', {}, item.name), ...(item.lines || []).filter(Boolean).map(line => h('span', {}, line)));
-  const [width, height] = [tip.offsetWidth, tip.offsetHeight];
-  tip.style.transform = `translate(${Math.round(Math.min(x + 18, _view.clientWidth - width - 12))}px, ${Math.round(Math.max(8, y - height - 14))}px)`;
-}
-
-function pick({ zone, item }) {
-  if (item?.open) item.open();
-  else choose(zone && _read[zone] ? zone : null);
-}
-
-async function startBoard() {
-  const view = _view;
-  try {
-    if (!document.createElement('canvas').getContext('webgl2')) throw new Error('this browser has no WebGL 2');
-    const { createBoard } = await import('./dashboardBoard.js');
-    if (view !== _view) return;
-    const board = await createBoard(part('stage'), { onHover: hover, onPick: pick });
-    if (view !== _view) {
-      board.dispose();
-      return;
-    }
-    _board = board;
-    view.classList.add('has-board');
-    draw();
-  } catch (error) {
-    // Without 3D the panels say the same.
-    console.warn('The dashboard has no board:', error.message);
-    view.classList.add('is-list');
-  }
+function draw() {
+  if (!_view) return;
+  _read = Object.fromEntries(MODULES.map(module => [module.id, module.read(_data)]).filter(([, found]) => found));
+  drawColumn();
+  drawDetails();
+  drawQuestion();
 }
 
 // ── Loading ──
@@ -217,25 +274,6 @@ function markButtons() {
   }
 }
 
-function askForm() {
-  const send = () => {
-    const text = field.value.trim();
-    if (!text) return;
-    toChat();
-    document.dispatchEvent(new CustomEvent('dashboard-ask', { detail: text }));
-  };
-  const field = h('textarea', {
-    class: 'projects-input', rows: 1, placeholder: 'Ask something in a new chat', 'aria-label': 'Ask something in a new chat',
-    onkeydown: event => {
-      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-      event.preventDefault();
-      send();
-    },
-  });
-  return h('form', { class: 'dash-ask', onsubmit: event => { event.preventDefault(); send(); } }, field,
-    h('button', { type: 'submit', class: 'projects-send', title: 'Send', 'aria-label': 'Send' }, icon('send', 18)));
-}
-
 function onDocumentClick(event) {
   if (event.target.closest(CHAT_BUTTONS)) toChat();
 }
@@ -246,7 +284,9 @@ function toChat() {
 }
 
 function onKey(event) {
-  if (event.key === 'Escape' && chosen() && _view.contains(event.target)) choose(null);
+  if (event.key !== 'Escape' || !_view.contains(event.target)) return;
+  if (part('pop').contains(event.target)) closeQuestion(questionNow());
+  else if (_details) show('');
 }
 
 function openDashboard() {
@@ -258,40 +298,39 @@ function openDashboard() {
   closeProjects();
   document.dispatchEvent(new Event('dashboard-opened'));
   _shown = {};
-  _chosen = undefined;
+  _details = '';
+  _asked = '';
   _view = h('main', { class: 'projects-view dashboard-view', id: 'dashboard-view', 'aria-label': 'Dashboard' },
-    h('canvas', { class: 'dash-stage', 'data-part': 'stage', 'aria-hidden': 'true' }),
-    h('h1', { 'data-part': 'headline', 'aria-live': 'polite' }),
-    h('div', { class: 'dash-dock' }, askForm(), h('nav', { class: 'dash-modules', 'data-part': 'modules', 'aria-label': 'Parts of the dashboard' })),
-    h('div', { class: 'dash-panels', 'data-part': 'panels' }),
-    h('div', { class: 'dash-tip', 'data-part': 'tip', hidden: true, 'aria-hidden': 'true' }));
+    h('section', { class: 'dash-talk', 'aria-label': 'Chat with Odysseus' },
+      h('div', { class: 'projects-chat', 'data-part': 'chat' }), h('div', { class: 'dash-model', 'data-part': 'home-model' })),
+    h('aside', { class: 'dash-side', 'aria-label': 'What happens in your projects' },
+      h('div', { class: 'dash-pop', 'data-part': 'pop', role: 'region', 'aria-label': 'A project needs you', 'aria-live': 'polite', hidden: true }),
+      h('div', { class: 'dash-column', 'data-part': 'column' }),
+      h('div', { class: 'dash-details', 'data-part': 'details', hidden: true })));
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('dashboard-open');
   document.addEventListener('click', onDocumentClick, true);
   document.addEventListener('keydown', onKey);
   document.addEventListener('dashboard-act', onAct);
-  _sizes = new ResizeObserver(measure);
-  _sizes.observe(_view);
   markButtons();
   draw();
   loadAll();
-  startBoard();
-  if (window.innerWidth >= 768) _view.querySelector('textarea').focus({ preventScroll: true });
+  openHome(_view);
 }
 
 function closeDashboard() {
   if (!_view) return;
   _timers.forEach(clearInterval);
   _timers = [];
-  _sizes.disconnect();
-  _board?.dispose();
-  _board = null;
+  _writer?.cancel();
+  _writer = null;
   document.removeEventListener('click', onDocumentClick, true);
   document.removeEventListener('keydown', onKey);
   document.removeEventListener('dashboard-act', onAct);
   document.body.classList.remove('dashboard-open');
   _view.remove();
   _view = null;
+  closeProjects();
   markButtons();
 }
 
@@ -299,6 +338,7 @@ function init() {
   document.head.append(h('link', { rel: 'stylesheet', href: '/static/css/dashboard.css' }));
   for (const id of BUTTONS) document.getElementById(id)?.addEventListener('click', openDashboard);
   for (const opened of ['projects-opened', 'usage-opened']) document.addEventListener(opened, closeDashboard);
+  document.addEventListener('open-dashboard', openDashboard);
   // Search results, notifications and links in a chat open a chat too.
   window.addEventListener('odysseus:session-changed', ({ detail }) => detail?.sessionId && toChat());
   document.addEventListener('view-left', () => _isHome && openDashboard());

@@ -697,7 +697,7 @@ class Store:
         """The last message with a question to the user, when the user wrote nothing after it."""
         with self._db() as db:
             row = db.execute(
-                "SELECT * FROM messages WHERE chat_id = :chat AND role = 'tool' AND meta LIKE '%\"ask\": %' AND id > COALESCE("
+                "SELECT * FROM messages WHERE chat_id = :chat AND meta LIKE '%\"ask\": %' AND id > COALESCE("
                 "(SELECT MAX(id) FROM messages WHERE chat_id = :chat AND role = 'user'), 0) ORDER BY id DESC LIMIT 1", {"chat": chat_id}).fetchone()
         return {**dict(row), "meta": json.loads(row["meta"])} if row else None
 

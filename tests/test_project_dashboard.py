@@ -263,3 +263,28 @@ def test_the_page_can_ask_and_answer_but_not_remove_the_chat(desk, client):
     answer = {"chat_id": desk.main(desk.game)["id"], "message_id": 1, "answer": "x"}
     assert client.post("/api/project-threads/dashboard/answers", json=answer).status_code == 409
     assert client.post("/api/project-threads/dashboard/answers", json=answer, headers={"x-user": "other"}).status_code == 404
+
+
+def test_the_dashboard_does_not_wait_for_a_thread_that_uses_the_model(desk, monkeypatch):
+    import src.llm_core
+    import src.project_threads.runner as runner_module
+
+    used = []
+
+    def as_stream(name):
+        def stream(*args, **kwargs):
+            used.append(name)
+            return desk.model(*args, **kwargs)
+        return stream
+
+    monkeypatch.setattr(desk.runner, "_stream", None)
+    monkeypatch.setattr(src.llm_core, "stream_llm", as_stream("in line"))
+    monkeypatch.setattr(runner_module, "free_stream", as_stream("free"))
+    desk.script["dashboard"] = [[{"delta": "Hello"}]]
+    desk.script["Space game"] = [[{"delta": "Hello"}]]
+
+    async def run():
+        await desk.say(desk.desk, "Hi")
+        await desk.say(desk.game, "Hi")
+    asyncio.run(run())
+    assert used == ["free", "in line"]

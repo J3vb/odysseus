@@ -292,6 +292,10 @@ def test_usage_route_names_the_projects(place):
     add_calls(place.runner.store, place.project, (1, 1000, 100, datetime.now().timestamp()))
     report = place.client.get("/api/usage-storage/usage?period=7&zone=Europe/Brussels").json()
     assert report["where"][0]["name"] == "Lamp"
+    desk = place.runner.store.create_project("jeroen", "Dashboard", place.data, "main", is_dashboard=1)
+    add_calls(place.runner.store, desk, (1, 9000, 100, datetime.now().timestamp()))
+    report = place.client.get("/api/usage-storage/usage?period=7&zone=Europe/Brussels").json()
+    assert {item["name"] for item in report["where"]} == {"Lamp", "Dashboard"}
     assert place.client.get("/api/usage-storage/usage?period=9").status_code == 422
 
 

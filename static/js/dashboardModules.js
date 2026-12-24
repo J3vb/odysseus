@@ -1,18 +1,17 @@
-// What the dashboard shows. One entry of MODULES is one zone on the board, one button and one panel.
+// What the dashboard shows next to the chat, besides the projects: the server and the network at home, and messages.
 //
-// To add something: write one entry below. Placing, copper lanes, camera, button and refreshing follow by themselves.
-//   id, title, icon  the zone, and an icon of projects.js
-//   link             optional: the id of the zone that this one hangs under
-//   load             optional: gets the data, every `every` milliseconds
-//   read(data)       data has the answers of all modules by id. Gives null when there is nothing to show, or
-//     { note, items, problems, urgent, panel }
-//     items      parts on the board: { id, name, shape, state, level, lines, open }, see dashboardBoard.js for shapes and states
-//     problems   sentences for the headline
-//     urgent     opens this panel by itself, for something that only the user can do
-//     panel      function that gives the content of the panel
+// To add something: write one entry in MODULES at the bottom.
+//   id, title  its name above its part of the panel "At home"
+//   load       optional: gets the data, every `every` milliseconds
+//   read(data) data has the answers of all modules by id. Gives null when there is nothing to show, or
+//     { note, problems, waits, panel }
+//     note       a few words about how it is
+//     problems   sentences that stand under "Found something"
+//     waits      a sentence for something that only the user can do, it stands under "Needs you"
+//     panel      function that gives the content of its part of the panel
 
 import settingsModule from './settings.js?v=20260912writingstyle3';
-import { h, button, ago, openProjectThread, threadsNow } from './projects.js';
+import { h, button, ago } from './projects.js';
 
 export const REFRESH_MS = 30_000;
 const DISK_FULL = 95;
@@ -71,40 +70,13 @@ function names(items) {
     h('span', { class: 'dash-led' }), h('span', {}, item.name), item.word && h('small', {}, item.word))));
 }
 
-export function threadRow(item) {
-  return h('li', {}, h('button', { type: 'button', class: 'dash-row', onclick: () => openProjectThread(item.projectId, item.id) },
-    h('span', { class: `projects-dot is-${item.dot}` }),
-    h('span', { class: 'dash-row-text' }, h('strong', {}, item.title), h('span', {}, item.why), h('small', {}, `${item.project}, ${ago(item.at)}`))));
-}
-
 export function messageRow(message) {
   const kind = { warn: 'waiting', error: 'error' }[message.level] || 'done';
   const facts = [message.source, message.created_at && ago(Date.parse(message.created_at) / 1000)].filter(Boolean).join(', ');
-  return h('li', { class: 'dash-row' },
+  return h('li', { class: 'dash-message' },
     h('span', { class: `projects-dot is-${kind}` }),
-    h('span', { class: 'dash-row-text' }, h('strong', {}, message.title), message.body && h('span', {}, message.body), facts && h('small', {}, facts)),
+    h('div', {}, h('strong', {}, message.title), message.body && h('p', {}, message.body), facts && h('span', { class: 'dash-muted' }, facts)),
     button('Got it', () => act('messages', () => call('/dashboard/alerts/read', { id: message.id })), { 'aria-label': `Got it: ${message.title}` }));
-}
-
-// ── This laptop: the core of the board ──
-
-function readLaptop({ core }) {
-  if (!core?.available || core.stale) return null;
-  const { cpu, gpu, ram } = core;
-  const gigabytes = part => (part?.total_mb ? `${Math.round(part.used_mb / 1024)} of ${Math.round(part.total_mb / 1024)} GB` : '');
-  const known = part => typeof part?.percent === 'number';
-  return {
-    note: known(gpu) ? `GPU ${Math.round(gpu.percent)}%` : known(cpu) ? `CPU ${Math.round(cpu.percent)}%` : '',
-    levels: [gpu, cpu, ram].map(part => (known(part) ? part.percent / 100 : 0)),
-    panel: () => [
-      h('p', { class: 'dash-muted' }, 'Odysseus and your local models run here. The rings on the board show GPU, CPU and memory, from the inside out.'),
-      readings(
-        known(gpu) && meter('GPU', gpu.percent, gpu.temperature ? `${Math.round(gpu.temperature)} °C` : ''),
-        typeof gpu?.memory_percent === 'number' && meter('GPU memory', gpu.memory_percent, gigabytes(gpu)),
-        known(cpu) && meter('CPU', cpu.percent, cpu.cores ? `${cpu.cores} cores` : ''),
-        known(ram) && meter('Memory', ram.percent, gigabytes(ram))),
-    ],
-  };
 }
 
 // ── The Unraid server ──
@@ -146,13 +118,12 @@ function trust({ certificate, reason }) {
 
 function readServer({ server }) {
   if (!server || server.hidden) return null;
-  const only = (state, word, extra) => ({ note: word, items: [{ id: 'main', name: 'Unraid', shape: 'main', state, lines: [word] }], ...extra });
   const notice = text => () => [h('div', { class: 'dash-notice' }, h('p', {}, text), button('Open Parameters', () => settingsModule.open('integrations')))];
-  if (server.certificate) return only('waits', 'waits for your trust', { problems: ['Your server waits for your trust.'], urgent: true, panel: () => [trust(server)] });
+  if (server.certificate) return { note: 'waits for your trust', waits: 'waits for your trust', panel: () => [trust(server)] };
   if (server.setup) {
-    return only('off', 'not connected yet', { panel: notice('See your Unraid server here. Add its address as UNRAID_URL and an API key as UNRAID_API_KEY under Parameters.') });
+    return { note: 'not connected yet', panel: notice('See your Unraid server here. Add its address as UNRAID_URL and an API key as UNRAID_API_KEY under Parameters.') };
   }
-  if (!server.connected) return only('wrong', 'cannot be reached', { problems: ['Your server cannot be reached.'], panel: notice(server.reason) });
+  if (!server.connected) return { note: 'cannot be reached', problems: ['Your server cannot be reached.'], panel: notice(server.reason) };
 
   const { array, load, parity, system, missing = {} } = server;
   const isOff = array && array.state !== 'STARTED';
@@ -167,18 +138,6 @@ function readServer({ server }) {
   return {
     problems,
     note: problems.length ? many(problems.length, 'problem', 'problems') : array?.total ? `${percent(array.used, array.total)}% full` : 'online',
-    items: [
-      { id: 'main', name: 'Unraid', shape: 'main', state: isOff ? 'wrong' : 'ok', level: (load?.cpu || 0) / 100, lines: [system?.version && `Unraid ${system.version}`, number(load?.cpu) !== null && `CPU ${Math.round(load.cpu)}%`] },
-      ...(number(load?.memory) !== null ? [{ id: 'memory', name: 'Memory', shape: 'memory', state: load.memory >= BUSY ? 'wrong' : 'ok', level: load.memory / 100, lines: [`${Math.round(load.memory)}% in use`] }] : []),
-      ...disks.map(disk => {
-        const { problem, full, isFull, warmth } = diskFacts(disk);
-        return {
-          id: disk.name, name: diskName(disk.name), shape: 'bay', level: disk.kind === 'parity' ? 1 : (full || 0) / 100, plates: disk.kind === 'parity',
-          state: problem || isFull ? 'wrong' : isOff ? 'off' : checking && disk.kind === 'parity' ? 'busy' : 'ok',
-          lines: [problem || (isFull && 'is almost full'), full !== null && `${full}% of ${size(disk.size)}`, full === null && disk.size && size(disk.size), !problem && warmth],
-        };
-      }),
-    ],
     panel: () => [
       readings(
         array?.total > 0 && meter('Storage', percent(array.used, array.total), `${size(array.total - array.used)} free`),
@@ -192,53 +151,30 @@ function readServer({ server }) {
   };
 }
 
-function programs(list, shape) {
+function programs(list) {
   if (!list?.length) return null;
   const rank = item => (isUnhealthy(item) ? 0 : isRunning(item) ? 1 : 2);
   const items = [...list].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map(item => {
     const word = isUnhealthy(item) ? 'unhealthy' : isRunning(item) ? '' : { SHUTOFF: 'off', PAUSED: 'paused' }[item.state] || 'stopped';
-    return { id: item.name, name: item.name, shape, state: ['wrong', 'ok', 'off'][rank(item)], word, hint: item.status, lines: [word || 'running', item.status] };
+    return { name: item.name, state: ['wrong', 'ok', 'off'][rank(item)], word, hint: item.status };
   });
-  return { note: `${list.filter(isRunning).length} of ${list.length} running`, problems: list.filter(isUnhealthy).map(item => `${item.name} is unhealthy.`), items, panel: () => [names(items)] };
+  return { note: `${list.filter(isRunning).length} of ${list.length} running`, problems: list.filter(isUnhealthy).map(item => `${item.name} is unhealthy.`), panel: () => [names(items)] };
 }
 
-// ── Projects and the home network ──
-
-function readProjects({ projects }) {
-  const { all = [], waiting = [], working = [] } = projects || {};
-  if (!all.length) return null;
-  const rows = (title, list) => list.length > 0 && h('section', {}, h('h3', {}, title), h('ul', { class: 'dash-rows' }, list.map(threadRow)));
-  return {
-    note: waiting.length ? many(waiting.length, 'thread waits', 'threads wait') : working.length ? `${working.length} working` : many(all.length, 'project', 'projects'),
-    items: all.map(project => {
-      const [asks, works] = [waiting, working].map(list => list.filter(item => item.projectId === project.id));
-      return {
-        id: project.id, name: project.name, shape: 'wide', state: asks.length ? 'waits' : works.length ? 'busy' : 'ok',
-        lines: [asks.length > 0 && many(asks.length, 'thread waits for you', 'threads wait for you'), works.length > 0 && many(works.length, 'thread works', 'threads work'), !asks.length && !works.length && 'quiet'],
-        open: () => openProjectThread(project.id, asks[0]?.id),
-      };
-    }),
-    panel: () => [
-      rows('Waits for you', waiting), rows('Working now', working),
-      h('section', {}, h('h3', {}, 'All projects'), h('ul', { class: 'dash-names' }, all.map(project => h('li', {}, h('button', { type: 'button', onclick: () => openProjectThread(project.id) }, project.name))))),
-    ],
-  };
-}
+// ── The home network ──
 
 function readNetwork({ network }) {
   if (!network?.devices?.length) return null;
   const items = network.devices.map(device => ({
-    id: device.address, name: device.name || device.address, shape: 'port', state: device.online ? 'ok' : 'off', hint: device.address,
-    word: device.online ? '' : device.online === false ? 'no answer' : device.note || 'unknown', lines: [device.address, device.online ? 'answers' : device.online === false ? 'no answer' : device.note],
+    name: device.name || device.address, state: device.online ? 'ok' : 'off', hint: device.address,
+    word: device.online ? '' : device.online === false ? 'no answer' : device.note || 'unknown',
   }));
-  return { note: `${items.filter(item => item.state === 'ok').length} of ${items.length} online`, items, panel: () => [names(items)] };
+  return { note: `${items.filter(item => item.state === 'ok').length} of ${items.length} online`, panel: () => [names(items)] };
 }
 
 export const MODULES = [
-  { id: 'core', title: 'This laptop', load: () => call('/laptop-meter'), every: 5000, read: readLaptop },
   { id: 'server', title: 'Server', load: () => call('/dashboard/unraid'), read: readServer },
-  { id: 'projects', title: 'Projects', load: threadsNow, read: readProjects },
-  { id: 'containers', title: 'Containers', link: 'server', read: ({ server }) => programs(server?.docker, 'chip') },
+  { id: 'containers', title: 'Containers', read: ({ server }) => programs(server?.docker) },
+  { id: 'machines', title: 'Virtual machines', read: ({ server }) => programs(server?.vms) },
   { id: 'network', title: 'Home network', load: () => call('/dashboard/network'), read: readNetwork },
-  { id: 'machines', title: 'Virtual machines', link: 'server', read: ({ server }) => programs(server?.vms, 'wide') },
 ];

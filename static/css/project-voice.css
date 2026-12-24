@@ -75,3 +75,9 @@
 .voice-settings a:not(.projects-btn) { font-size: inherit; }
 .voice-steps span { display: block; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .voice-bars span { transition: none; } }
+
+/* The microphone that writes down what is said */
+.voice-write[data-state="on"] { background: var(--red); color: var(--panel); animation: voice-writes 1.4s ease-in-out infinite; }
+.voice-write:is([data-state="starting"], [data-state="ending"]) { opacity: 0.5; cursor: progress; }
+@keyframes voice-writes { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--red) 25%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .voice-write[data-state="on"] { animation: none; } }

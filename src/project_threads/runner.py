@@ -23,6 +23,7 @@ from .github_login import GithubLogin
 from .pictures import Pictures
 from .project_messages import KIND as PROJECT, SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL, ProjectMessages, is_from_project
 from .pulls import Busy, PullRequests
+from .models import free_stream
 from .news import FROM as NEWS, ThreadNews
 from .own_settings import KIND as SETTING, SCHEMAS as SETTING_TOOLS, OwnSettings, prompt as settings_prompt
 from .schedules import Schedules
@@ -894,7 +895,7 @@ class Runner:
 
     async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
                    schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, list[dict]]:
-        stream = self._stream
+        stream = self._stream or (free_stream if project["is_dashboard"] else None)
         if stream is None:
             from src.llm_core import stream_llm as stream
         if chat["kind"] == "thread":

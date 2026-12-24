@@ -33,7 +33,7 @@ export function messageParts({ h, api, attempt }) {
     return node;
   }
 
-  const from = ({ from: source, project, answer }) => (source !== 'project' ? ''
+  const from = ({ from: source, project, answer }) => (source !== 'project' ? '' : project.is_dashboard ? 'From the dashboard'
     : `${answer ? 'Answer from' : 'From'} the project ${project.name}`);
 
   // What stands in the chat that sent it.
