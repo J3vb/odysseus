@@ -53,6 +53,8 @@ services:
       - ${APP_DATA_DIR:-./data}/project_threads/run/online:/app/data/project_threads/run/online
       - ${APP_DATA_DIR:-./data}/project_threads/run/home:/app/data/project_threads/run/home
       - ${APP_DATA_DIR:-./data}/project_threads/run/gate:/app/data/project_threads/run/gate
+      # Only the socket to Claude Code. Its login is in a volume that this container does not get.
+      - claude-code-socket:/run/claude-code
       - ./src/agent_loop.py:/app/src/agent_loop.py:ro
       - ./src/llm_core.py:/app/src/llm_core.py:ro
       - ./src/chat_processor.py:/app/src/chat_processor.py:ro
@@ -138,6 +140,20 @@ services:
       - ./routes/gallery/gallery_helpers.py:/app/routes/gallery/gallery_helpers.py:ro
       - ./routes/gallery/gallery_routes.py:/app/routes/gallery/gallery_routes.py:ro
       - ./routes/upload_routes.py:/app/routes/upload_routes.py:ro
+      # Claude with the own subscription.
+      - ./src/claude_code:/app/src/claude_code:ro
+      - ./src/chat_helpers.py:/app/src/chat_helpers.py:ro
+      - ./src/chatgpt_subscription.py:/app/src/chatgpt_subscription.py:ro
+      - ./src/endpoint_resolver.py:/app/src/endpoint_resolver.py:ro
+      - ./src/model_pricing.py:/app/src/model_pricing.py:ro
+      - ./routes/claude_subscription_routes.py:/app/routes/claude_subscription_routes.py:ro
+      - ./routes/model_routes.py:/app/routes/model_routes.py:ro
+      - ./static/js/admin.js:/app/static/js/admin.js:ro
+      - ./static/js/chatRenderer.js:/app/static/js/chatRenderer.js:ro
+      - ./static/js/chatgptSubscriptionUsage.js:/app/static/js/chatgptSubscriptionUsage.js:ro
+      - ./static/js/claudeSubscription.js:/app/static/js/claudeSubscription.js:ro
+      - ./static/js/providerDeviceFlow.js:/app/static/js/providerDeviceFlow.js:ro
+      - ./static/js/providers.js:/app/static/js/providers.js:ro
 
   thread-commands:
     <<: *thread-commands
@@ -200,7 +216,48 @@ services:
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
       - ${APP_DATA_DIR:-./data}/project_threads/run/home:/run/box
 
+  # Claude with the user's own subscription. The unmodified Claude Code of Anthropic signs in and answers here.
+  # It installs itself in its home folder, a volume of its own, together with the login. So an update of Odysseus
+  # leaves the login alone, backups do not have it, and no thread can reach it. See src/claude_code/server.py.
+  claude-code:
+    image: *image
+    entrypoint: ["python", "-I", "/claude/server.py", "/home/claude-code", "/run/claude-code"]
+    command: []
+    # It gives its two volumes to PUID and then goes on as that user.
+    user: "0:0"
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+    working_dir: /
+    read_only: true
+    tmpfs:
+      # Claude Code unpacks parts of itself there and runs them.
+      - /tmp:size=1g,mode=1777,exec
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 6g
+    stop_grace_period: 5s
+    restart: unless-stopped
+    networks:
+      - claude-code
+    volumes:
+      - ./src/claude_code:/claude:ro
+      - claude-code-home:/home/claude-code
+      - claude-code-socket:/run/claude-code
+
+volumes:
+  claude-code-home:
+  claude-code-socket:
+
 networks:
+  claude-code:
   thread-home:
     enable_ipv6: false
   thread-commands:

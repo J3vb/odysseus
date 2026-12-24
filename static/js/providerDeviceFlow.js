@@ -17,6 +17,8 @@ export const PROVIDER_DEVICE_FLOWS = {
       return start?.verification_uri || '';
     },
   },
+  // Signs in with a code of the page of Anthropic, see claudeSubscription.js.
+  'claude-subscription': { label: 'Claude Subscription' },
 };
 
 function _formData() {

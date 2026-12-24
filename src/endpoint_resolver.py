@@ -49,6 +49,8 @@ def endpoint_cost_tracked(url: str, endpoint_kind: Optional[str] = None) -> bool
         path == "/backend-api/codex" or path.startswith("/backend-api/codex/")
     ):
         return False
+    if host == "claude-code.invalid":
+        return False
     kind = str(endpoint_kind or "auto").strip().lower()
     if kind == "local":
         return False
@@ -397,7 +399,7 @@ def build_models_url(base: str) -> Optional[str]:
         return _append_endpoint_path(_anthropic_api_root(base), "/v1/models")
     if provider == "ollama":
         return _append_endpoint_path(_ollama_api_root(base), "/tags")
-    if provider == "chatgpt-subscription":
+    if provider in ("chatgpt-subscription", "claude-subscription"):
         return None
     # Generic OpenAI-compatible fallback: local model servers with no explicit
     # path conventionally expose `/v1/models` (LM Studio, llama.cpp, vLLM).

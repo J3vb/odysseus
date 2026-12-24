@@ -32,8 +32,8 @@ SERVICE = "odysseus"
 # Keeps the search index of memories and documents in a volume of its own.
 SEARCH = "chromadb"
 HELPER = "odysseus-update-helper"
-# These run the commands of threads in Projects. Odysseus works without them.
-BOXES = ("thread-commands", "thread-commands-online", "thread-home-gate", "thread-commands-home")
+# These run the commands of threads in Projects, and Claude Code. Odysseus works without them.
+BOXES = ("thread-commands", "thread-commands-online", "thread-home-gate", "thread-commands-home", "claude-code")
 # Docker mounts these folders one by one and would follow a link that the container put there.
 MOUNTED = (
     "ssh", "huggingface", "local", "project_threads", "project_threads/threads", "project_threads/run",
@@ -690,7 +690,7 @@ class Updater:
                     (self.data / name).mkdir(mode=0o700, exist_ok=True)
             self.compose("up", "-d", "--no-deps", "--pull", "never", *options, *names)
         except (UpdateError, OSError) as error:
-            self.note(f"The commands of threads did not start: {error}")
+            self.note(f"The containers next to Odysseus did not all start: {error}")
 
     def restarts(self):
         try:

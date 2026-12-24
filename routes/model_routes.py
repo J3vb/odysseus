@@ -738,7 +738,7 @@ def _safe_build_headers(api_key: Optional[str], base_url: str) -> dict:
 
 
 def _is_discovery_only_provider(provider: str) -> bool:
-    return provider == "chatgpt-subscription"
+    return provider in ("chatgpt-subscription", "claude-subscription")
 
 
 def _resolve_probe_key(ep) -> Optional[str]:
@@ -1022,6 +1022,12 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
         if api_key:
             return fetch_available_models(api_key, timeout=timeout)
         return []
+    if provider == "claude-subscription":
+        from src.claude_code import client
+        try:
+            return client.model_ids(client.ask_container("models")["models"]) if client.is_ready() else []
+        except (client.ClaudeProblem, KeyError):
+            return []
     if provider == "featherless" or _host_match(base, "featherless.ai"):
         return []
     if _is_google_api_base(base):
@@ -1127,6 +1133,10 @@ def _ping_endpoint(base_url: str, api_key: str = None, timeout: float = 1.5) -> 
     """Reachability probe that does not require installed/listed models."""
     from src.endpoint_resolver import resolve_url
     base = resolve_url(_normalize_base(base_url))
+    if _safe_detect_provider(base) == "claude-subscription":
+        from src.claude_code.client import is_ready
+        ready = is_ready()
+        return {"reachable": ready, "error": None if ready else "Claude is not signed in"}
     headers = _safe_build_headers(api_key, base)
 
     # Ollama exposes /v1/models (OpenAI-compatible) AND native /api/version,
@@ -1451,7 +1461,9 @@ def _picker_models_for_endpoint(ep, base_url: str, kind: str):
 
 def _chatgpt_endpoint_visible(ep: Any, request: Request) -> bool:
     from src.chatgpt_subscription import is_chatgpt_subscription_base
-    if not is_chatgpt_subscription_base(getattr(ep, "base_url", "") or ""):
+    from src.claude_code.client import is_claude_subscription
+    base_url = getattr(ep, "base_url", "") or ""
+    if not is_chatgpt_subscription_base(base_url) and not is_claude_subscription(base_url):
         return True
     try:
         user = effective_user(request)
@@ -1684,7 +1696,9 @@ def setup_model_routes(model_discovery):
 
         for ep in endpoints:
             from src.chatgpt_subscription import is_chatgpt_subscription_base
-            if is_chatgpt_subscription_base(ep.base_url or "") and (ep.owner or None) != (owner or None):
+            from src.claude_code.client import is_claude_subscription
+            is_subscription = is_chatgpt_subscription_base(ep.base_url or "") or is_claude_subscription(ep.base_url)
+            if is_subscription and (ep.owner or None) != (owner or None):
                 continue
             base = _normalize_base(ep.base_url)
             provider = _safe_detect_provider(base)
@@ -2927,7 +2941,8 @@ def setup_model_routes(model_discovery):
             else:
                 ep.is_enabled = not ep.is_enabled
             from src.chatgpt_subscription import is_chatgpt_subscription_base
-            if is_chatgpt_subscription_base(ep.base_url or ""):
+            from src.claude_code.client import is_claude_subscription
+            if is_chatgpt_subscription_base(ep.base_url or "") or is_claude_subscription(ep.base_url):
                 ep.supports_tools = False
             db.commit()
             _invalidate_models_cache()

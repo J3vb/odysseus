@@ -1252,6 +1252,7 @@ export function isSubscriptionEndpoint(url) {
   try {
     const parsed = new URL(url);
     const path = parsed.pathname.replace(/\/+$/, '');
+    if (parsed.hostname === 'claude-code.invalid') return true;
     return parsed.hostname === 'chatgpt.com'
       && (path === '/backend-api/codex' || path.startsWith('/backend-api/codex/'));
   } catch (_e) {

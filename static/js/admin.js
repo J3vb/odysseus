@@ -12,6 +12,7 @@ import {
   isChatgptSubscriptionEndpoint,
   renderUsageCardHtml as renderChatgptUsageCardHtml,
 } from './chatgptSubscriptionUsage.js';
+import { claudeControlsHtml, isClaudeSubscription, signInToClaude, wireClaudeControls } from './claudeSubscription.js';
 import { getSettings, getTools, invalidateSettings, invalidateTools } from './appConfig.js';
 
 let initialized = false;
@@ -1095,7 +1096,8 @@ async function loadEndpoints() {
             <button type="button" class="admin-btn-sm" data-adm-chatgpt-reconnect="${esc(ep.provider_auth_id)}" data-chatgpt-endpoint-id="${esc(ep.id)}">Reconnect</button>
           </div>
           <div id="adm-chatgpt-usage-${esc(ep.id)}" class="adm-chatgpt-usage-host${isUsageExpanded ? '' : ' hidden'}" data-adm-chatgpt-usage-host="${esc(ep.provider_auth_id)}" data-chatgpt-endpoint-id="${esc(ep.id)}"${isUsageExpanded ? '' : ' style="display:none;"'}><div class="adm-chatgpt-usage adm-chatgpt-usage-loading"><div class="adm-chatgpt-usage-status">Loading usage...</div></div></div>` : ''}
-          ${endpointDetailHtml(ep, category)}
+          ${isClaudeSubscription(ep) ? claudeControlsHtml(ep, esc) : ''}
+          ${isClaudeSubscription(ep) ? "" : endpointDetailHtml(ep, category)}
           ${hasModels ? `<div class="mcp-tools-panel hidden" data-adm-ep-models-panel="${ep.id}"></div>` : ''}
         </div>`;
     });
@@ -1145,6 +1147,7 @@ async function loadEndpoints() {
         _loadChatgptUsage(host, host.dataset.admChatgptUsageHost, host.dataset.chatgptEndpointId);
       }
     });
+    queryAll('[data-claude-controls]').forEach(box => wireClaudeControls(box, { esc, reload: loadEndpoints }));
     queryAll('[data-adm-chatgpt-usage-toggle]').forEach(toggleBtn => {
       toggleBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1648,7 +1651,9 @@ function initEndpointForm() {
       } else {
         _chatgptLabelMode = false;
         urlInput.value = '';
-        urlInput.placeholder = 'GitHub Copilot uses GitHub account sign-in';
+        urlInput.placeholder = deviceAuthProvider === 'claude-subscription'
+          ? 'Sign in with your Claude account'
+          : 'GitHub Copilot uses GitHub account sign-in';
         urlInput.readOnly = true;
         urlInput.removeAttribute('maxlength');
       }
@@ -2025,7 +2030,7 @@ function initEndpointForm() {
         const label = (urlInput.value || '').trim();
         if (label) formData.append('label', label);
       }
-      const result = await runProviderDeviceFlow(providerKey, {
+      const result = providerKey === 'claude-subscription' ? await signInToClaude(status) : await runProviderDeviceFlow(providerKey, {
         openWindow: () => {},
         formData,
         onStart: ({ start, authUrl }) => {
