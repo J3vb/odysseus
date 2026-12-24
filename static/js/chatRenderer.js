@@ -2422,7 +2422,23 @@ export function createMsgFooter(msgElement, { animate = false } = {}) {
   }
 
   // Memory-used indicator pill
-  const mems = msgElement._memoriesUsed;
+  const brainPages = (msgElement._memoriesUsed || []).filter(m => m.type === 'brain');
+  if (brainPages.length) {
+    const pill = document.createElement('button');
+    pill.className = 'memory-used-pill';
+    pill.type = 'button';
+    pill.title = brainPages.map(m => m.text).join('\n');
+    const label = document.createElement('span');
+    label.className = 'memory-used-pill-text';
+    label.textContent = `Second brain: ${brainPages[0].text}${brainPages.length > 1 ? ` +${brainPages.length - 1}` : ''}`;
+    pill.appendChild(label);
+    pill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.dispatchEvent(new CustomEvent('open-brain-page', { detail: brainPages[0].text }));
+    });
+    actions.appendChild(pill);
+  }
+  const mems = (msgElement._memoriesUsed || []).filter(m => m.type !== 'brain');
   if (mems && mems.length > 0) {
     const pill = document.createElement('button');
     pill.className = 'memory-used-pill';

@@ -68,6 +68,7 @@ from routes.chat_helpers import (
     build_chat_context,
     save_assistant_response,
     run_post_response_tasks,
+    _is_session_stream_active,
     accumulate_token_usage,
     clean_thinking_for_save,
     clean_repeated_assistant_content,
@@ -4978,6 +4979,19 @@ def setup_chat_routes(
             try:
                 async for chunk in stream_with_save():
                     yield chunk
+                # Here and not in run_post_response_tasks: an agent answer without tools does not get there.
+                if (
+                    not incognito
+                    and not compare_mode
+                    and getattr(sess, "memory_extraction_enabled", True) is not False
+                    and _post_response_extraction_allowed(
+                        tools_blocked=False,
+                        tool_approval_continuation=tool_approval_continuation,
+                        client_runtime_context=client_runtime_context,
+                    )
+                ):
+                    from src.second_brain.chat import after_answer
+                    after_answer(sess, session, _user, message, _is_session_stream_active)
             finally:
                 _active_streams.pop(session, None)
 

@@ -13,7 +13,7 @@ _QUIET_SECONDS = 15
 # Somebody who just typed in the thread is looking at it and sees the answer there.
 _WATCHING_SECONDS = 120
 _NOT_NOW = {"start_thread", "message_thread", "stop_thread", "message_project", "make_pictures", "web_search", "read_page",
-            "change_setting", "schedule_task", "cancel_schedule"}
+            "change_setting", "schedule_task", "cancel_schedule", "save_brain"}
 
 NEWS = ("[From Odysseus, not from the user. One or more threads stopped since your last answer. Their reports are above. Tell the user in one "
         "or two short sentences for each of them what came out of it, by its title, and what the user has to do now, if anything. When "

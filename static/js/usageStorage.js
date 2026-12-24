@@ -397,7 +397,7 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && _view && _tab === 'laptop') loadPrograms();
   });
-  for (const opened of ['projects-opened', 'dashboard-opened']) document.addEventListener(opened, closeUsage);
+  for (const opened of ['projects-opened', 'dashboard-opened', 'second-brain-opened']) document.addEventListener(opened, closeUsage);
 }
 
 init();
