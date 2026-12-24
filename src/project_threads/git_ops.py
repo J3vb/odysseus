@@ -381,6 +381,11 @@ class Git:
                      "--", url, f"+refs/heads/{branch}:{ref}")
         return self.out(folder, "rev-parse", ref)
 
+    def fetch_commits(self, folder: str, url: str, commits: list[str]) -> None:
+        """Get single commits of a public repository, without what came before them."""
+        self._online(folder, url, {}, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--depth", "1",
+                     "--", url, *commits)
+
     def push_commit(self, clone: str, url: str, config: dict[str, str], commit: str, branch: str) -> None:
         """Send one commit to a branch on GitHub. Never overwrites what is there."""
         self._online(clone, url, config, "push", "-q", "--no-recurse-submodules", "--", url, f"{commit}:refs/heads/{branch}")

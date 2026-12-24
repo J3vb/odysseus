@@ -13,7 +13,8 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, code_rules, context, gallery, git_view, library, memory, models, recap, text_tools, threads_view
+from . import (basis, code_folders, code_rules, context, edit_help, gallery, git_view, library, memory, models, recap, text_tools,
+               threads_view)
 from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
@@ -123,7 +124,7 @@ def _short(value: str) -> str:
 async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
     """Read the event text of llm_core. An error event raises RunFailed."""
     async for chunk in stream:
-        is_error = "event: error" in chunk
+        is_error = chunk.startswith("event: error")
         for line in chunk.splitlines():
             if not line.startswith("data:"):
                 continue
@@ -144,12 +145,12 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
 
 
 def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict], tools: list[dict], session_id: str,
-              thinking: str, **more) -> AsyncIterator[dict]:
+              thinking: str, own_thoughts: bool = False, **more) -> AsyncIterator[dict]:
     """The events of one answer, the same for every kind of model."""
     if not target.is_local:
         more.pop("on_prompt_progress", None)
     code = text_tools.code_of(session_id)
-    messages = text_tools.to_text(messages, tools, code) if target.text_tools else models.for_target(target, messages)
+    messages = text_tools.to_text(messages, tools, code) if target.text_tools else models.for_target(target, messages, own_thoughts)
     # Only llm_core with a local model knows how to switch the thinking. A cloud model does what it does by itself.
     events = _events(stream(target.url, target.model, messages, headers=target.headers, tools=[] if target.text_tools else tools,
                             session_id=session_id, thinking_mode=thinking if target.is_local else None, **more))
@@ -720,10 +721,21 @@ class Runner:
         self._prompts[chat_id] = (shown, current)
         return shown
 
-    async def _sizes(self, target: models.ModelTarget) -> tuple[int, int, int]:
+    def basis_of(self, chat: dict) -> basis.Basis:
+        return basis.NOW if chat["kind"] == "thread" else basis.OLD
+
+    # The exam on own tasks leaves out what belongs to the user or needs the internet, see exam_runner.py.
+
+    def offered(self, tools: list[dict]) -> list[dict]:
+        return tools
+
+    def prompt(self, project: dict, kind: str, can_run: bool, extra: Iterable[str]) -> str:
+        return context.system_prompt(project, kind, can_run, extra)
+
+    async def _sizes(self, target: models.ModelTarget, own: basis.Basis) -> tuple[int, int, int]:
         """The context window, the room for an answer and the room for everything else."""
         window = await self._window(target)
-        answer_tokens = min(8192 if target.is_local else CLOUD_ANSWER_TOKENS, window // 4)
+        answer_tokens = min(own.local_answer_tokens if target.is_local else CLOUD_ANSWER_TOKENS, window // 4)
         return window, answer_tokens, window - answer_tokens - 2500
 
     async def _wait_for_model(self, chat: dict, tries: int) -> None:
@@ -732,6 +744,7 @@ class Runner:
 
     async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
         kind, chat_id, on_dashboard = chat["kind"], chat["id"], bool(project["is_dashboard"])
+        own_basis, empty_answers = self.basis_of(chat), 0
         target = await asyncio.to_thread(self._target, project, chat)
         if on_dashboard and target.is_local:
             self.dashboard.first[chat_id] = target.url
@@ -742,14 +755,14 @@ class Runner:
             files = code_folders.ManyFolders({name: FileTools(folder["repo_path"], self.git, writable=False)
                                               for name, folder in code_folders.named(folders).items()})
         else:
-            files = FileTools(root, self.git, writable=kind == "thread")
+            files = FileTools(root, self.git, writable=kind == "thread", explain=edit_help.explain if own_basis.helps_editing else None)
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         can_run = not on_dashboard and await self.commands.available(project)
         schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + BRAIN_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
             [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
-        window, answer_tokens, budget = await self._sizes(target)
+        window, answer_tokens, budget = await self._sizes(target, own_basis)
         rules = await asyncio.to_thread(
             code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
         earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
@@ -799,8 +812,9 @@ class Runner:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
                     tools = [*tools, *offer.schemas]
                     extra.append(offer.prompt())
+                tools = self.offered(tools)
                 prompt = context.dashboard_prompt(DASHBOARD_PROMPT, project, filter(None, extra)) if on_dashboard else \
-                    context.system_prompt(project, kind, can_run, filter(None, extra))
+                    self.prompt(project, kind, can_run, filter(None, extra))
                 system = {"role": "system", "content": self._steady_prompt(chat_id, prompt)}
                 stored = self.store.list_messages(chat_id)
                 seen_by_model, summary = stored, []
@@ -814,7 +828,8 @@ class Runner:
                     moved, own = context.split_moved(seen_by_model)
                     older = context.to_model_messages(moved, pictures.get)
                     history = context.fit([*older, *summary, *context.to_model_messages(own, pictures.get)],
-                                          room - len(pictures) * context.PICTURE_TOKENS, len(older))
+                                          room - len(pictures) * context.PICTURE_TOKENS, len(older),
+                                          thoughts=target.is_local and own_basis.keeps_thoughts)
                     if note:
                         history = context.with_note(history, note)
                     asked_by = self.last_from_user(chat_id)["meta"].get("from")
@@ -843,12 +858,16 @@ class Runner:
                     tries += 1
                     step -= 1
                     # A server that was away could not say how much fits in the model.
-                    window, answer_tokens, budget = await self._sizes(target)
+                    window, answer_tokens, budget = await self._sizes(target, own_basis)
                     continue
                 notes, away_since, tries = [], 0.0, 0
                 if not calls:
                     if not text.strip():
-                        raise RunFailed("The model gave an empty answer. Send a message to try again.")
+                        if empty_answers >= own_basis.empty_answers:
+                            raise RunFailed("The model gave an empty answer. Send a message to try again.")
+                        empty_answers += 1
+                        notes = [basis.EMPTY_NOTE]
+                        continue
                     self.store.add_message(chat_id, "assistant", text)
                     if kind == "main":
                         self.messages.give(chat_id, text)
@@ -857,6 +876,7 @@ class Runner:
                         answered = True
                         continue
                     return text
+                empty_answers = 0
                 self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
             asked = False
             for call in calls:
@@ -949,16 +969,17 @@ class Runner:
         if again:
             messages = context.with_note(messages, _LOOP_NOTE)
         started, text, thoughts, calls, usage = time.monotonic(), "", "", [], {}
-        error = ""
+        error, own_basis = "", self.basis_of(chat)
+        thinking = chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"]
 
         def reading(read: int, total: int) -> None:
             if total > 0:
                 live["activity"] = f"reading the chat, {min(100, read * 100 // total)}%"
 
         try:
-            async for event in ask_model(stream, target, messages, schemas, f"project-{chat['id']}",
-                                         chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"],
-                                         temperature=0.2, max_tokens=answer_tokens, on_prompt_progress=reading):
+            async for event in ask_model(stream, target, messages, schemas, f"project-{chat['id']}", thinking,
+                                         own_thoughts=own_basis.keeps_thoughts, max_tokens=answer_tokens, on_prompt_progress=reading,
+                                         **own_basis.sampling(target, thinking)):
                 if isinstance(event.get("delta"), str):
                     if event.get("thinking"):
                         live["activity"] = "thinking"
@@ -988,7 +1009,8 @@ class Runner:
             if usage:
                 self.store.add_usage(project["id"], chat["id"], target.model, target.is_local, step,
                                      usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
-        return text, thoughts if calls and models.wants_thoughts(target) else "", [{
+        keep = models.wants_thoughts(target) or target.is_local and own_basis.keeps_thoughts
+        return text, thoughts if calls and keep else "", [{
             "id": call.get("id") or f"call_{step}_{index}", "type": "function",
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
             **({"extra_content": call["extra_content"]} if call.get("extra_content") else {}),
@@ -1013,6 +1035,9 @@ class Runner:
                 about.update(shown)
             elif name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
+                if name in ("write_file", "edit_file") and project["commands_on"] and self.basis_of(chat).helps_editing:
+                    result += await edit_help.problem_in(self.commands.boxes, f"{project['id']}/{chat['id']}",
+                                                         files.name_of(arguments["path"]))
             elif name in added.names:
                 result = await asyncio.to_thread(added.call, name, arguments)
             elif name in web.names:

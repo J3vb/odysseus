@@ -1,0 +1,136 @@
+{
+  "repository": "https://github.com/J3vb/odysseus",
+  "tasks": [
+    {
+      "id": "10",
+      "title": "Fix the field for the GitHub repository",
+      "base": "40077ce1e6bf922e12c535f476881ee676353081",
+      "head": "9f71ff4119a36cd112cb822229e38df1af3965f7",
+      "tests": [
+        "tests/test_project_pulls.py"
+      ],
+      "task": "In the settings of a project, the field to choose a GitHub repository never appears. The screen stops with an error in the browser: the helper h() in static/js/projects.js sets every property it finds on a node, but `list` and `form` of an input are read-only. Set those as an attribute, like `role`. Keep the names of these attributes in a constant ATTRIBUTES right above h()."
+    },
+    {
+      "id": "50",
+      "title": "Let the main chat plan tasks itself",
+      "base": "f17dcab91cc072b76e5e4210e43e2af3a2ddbe57",
+      "head": "aead3f1799df032a7121ab387cf831c34a25a12e",
+      "tests": [
+        "tests/test_project_own_settings.py"
+      ],
+      "task": "The main chat refuses to make a scheduled task, because it said earlier in the chat that this is not possible. Sometimes it starts a thread for it, and a thread cannot do that. Change src/project_threads/own_settings.py: tell both kinds of chat in their instructions that these tools are here now, whatever was said earlier. Tell only the main chat to make a scheduled task itself, and not through a thread or a file. When a thread tries it without the user asking for it there, the error has to say that the main chat makes scheduled tasks and changes the project."
+    },
+    {
+      "id": "11",
+      "title": "Make the backup work while files change",
+      "base": "8412ef6790b003c9216ecc6adba172fe7fc75540",
+      "head": "31c33a7e16b33305be66f0c69c889a6512ed69ac",
+      "tests": [
+        "tests/test_odysseus_update.py"
+      ],
+      "task": "The updater in scripts/odysseus_update.py makes a backup of the data folder with tar before it installs a new version. That fails when another program replaces laptop-meter.json at that moment, because then the folder itself changes while tar reads it. Let the backup name the files and folders in the data folder one by one, without the ones that are left out now, so that tar never reads the folder itself. Make it a shell script in a constant BACK_UP, next to RESTORE, and run both in the same way with with_data()."
+    },
+    {
+      "id": "43",
+      "title": "Do not stop while the model still reads",
+      "base": "3580baf76e6583c07793ab3309a372f1b33c5f8a",
+      "head": "241289e7b602d5e3c6bfe9fb7c3f035da04a7c78",
+      "tests": [
+        "tests/test_llm_core_streaming.py",
+        "tests/test_project_threads.py"
+      ],
+      "task": "A long chat with a local model stops with \"Read timeout\" while the model is still reading the chat. llama.cpp reports how far it is when the request has `return_progress`: true. Then its chunks have a `prompt_progress` with `total` and `processed`. Ask for that in src/llm_core.py, only for local servers, and count the time for the first token from the last moment that the model got further. When the progress stands still, it is a timeout as before. Give the progress to an optional function on_prompt_progress(processed, total). A chat in src/project_threads/runner.py uses that to show \"reading the chat, 40%\" as its activity."
+    },
+    {
+      "id": "59",
+      "title": "Choose what happens to the data when going back",
+      "base": "ea78cb7156713ceb13f78c9ca6cfcbc286e6fe0a",
+      "head": "361e03545d0130be02be0204c99292bc2cc4e0ea",
+      "tests": [
+        "tests/test_odysseus_update_js.py"
+      ],
+      "task": "Settings, System, Updates has a button \"Go back\" to the previous version. The updater can also put the data back as it was just before the update, with the action rollback_data, but the page does not offer it. Let the dialog in static/js/odysseusUpdate.js ask what to do with the data: keep it (the first choice) or put it back too. Say that everything from after that moment is gone then. Without a backup of the data (can_go_back_data is false) there is nothing to choose and the dialog stays as it is now. The progress and the message afterwards have to fit the choice."
+    },
+    {
+      "id": "30",
+      "title": "Give useful results for web searches",
+      "base": "103e0b5a9306bf5cfc9d0992b2334af31dc59cab",
+      "head": "0d7d771097a73c08cfacffd6373a35cf8bf30f47",
+      "tests": [
+        "tests/test_project_web.py"
+      ],
+      "task": "Web searches in Projects often give pages that have nothing to do with the question, and the model believes them. Change src/project_threads/web.py. Leave out results that share no word with the search, and say that nothing useful was found when none is left. Let searches of all chats together start at least three seconds apart. Also let read_page open the start of a site without a search before, such as https://docs.example.org/ or a fixed path like /sitemap.xml, /llms.txt or /api. Only the name of the site may be free there, so that a model can never put text of its own in an address."
+    },
+    {
+      "id": "48",
+      "title": "Let the main chat say when a thread is done",
+      "base": "2ad815112d23c775d5c923fa4135c5ac4ebb39ea",
+      "head": "c72aff0c80782b43e4018e888f895dec3d742629",
+      "tests": [
+        "tests/test_project_news.py"
+      ],
+      "task": "When a thread stops, its report waits in the main chat of the project until the user writes something. Let the main chat tell it by itself. Wait until it is quiet for a short while after the last report, so threads that stop together share one message. Do not tell what the main chat already answered with the report in front of it, or what the user sees in the thread because the user is typing there. A question that waits for the user goes first. In this turn the main chat may look things up, but not start or change anything, and it answers without thinking first. Put it in a new file src/project_threads/news.py with a class ThreadNews, available as runner.news, and call its look() from the clock of the scheduled tasks."
+    },
+    {
+      "id": "29",
+      "title": "Find projects and threads in Search",
+      "base": "fc06ae8f918cd505f331a16d9e5f0857f785185e",
+      "head": "4f718b4325922e932a23951b723205766823a3a3",
+      "tests": [
+        "tests/test_project_threads.py"
+      ],
+      "task": "The search window of Odysseus finds normal chats, but no projects. Let it find the projects of the user, their threads, and the messages in them. Add search() to src/project_threads/store.py and GET /api/project-threads/search to routes/project_thread_routes.py. The results have a kind: project, thread, main for a message in the main chat of a project, or user for a message in a thread. Leave out the output of tools and what came from GitHub. Show a short part of a long message, around the text that was found. Show the results above the normal chats in static/js/search-chat.js, and open the project or thread with a click."
+    },
+    {
+      "id": "12",
+      "title": "Keep the GitHub login working",
+      "base": "4fbbcc6ea3c800df09ffff8a7c10c117eee785e1",
+      "head": "4dd4a7190d2b880f2f538b810045a924ffbad7f7",
+      "tests": [
+        "tests/test_project_pulls.py"
+      ],
+      "task": "Several things around GitHub in Projects go wrong. (1) The login stops working after a night: gh gives a login that ends. Ask for one that does not end, with `expiring_credentials: disabled` in the config of gh while signing in. (2) The settings say that the user is signed in while GitHub refuses the login. Check it with GitHub first, and say \"Sign in again\". When GitHub cannot be reached, keep showing the login. (3) A new project on a code folder that belongs to a GitHub repository has to connect itself, and a project that is not connected offers the repositories that the folder knows. Addresses can also look like git@github.com:me/code.git. (4) To know which tests were red before, look at more than one merged pull request, newest first, because the last one can have no tests. (5) A thread without a pull request shows stray zeros on its page. The code is in src/project_threads (github.py, github_login.py, pulls.py, git_ops.py), routes/project_thread_routes.py and static/js/projects.js."
+    },
+    {
+      "id": "56",
+      "title": "Accept the certificate of the own Unraid server",
+      "base": "c983e5ced665bad1bc59224b3a2f83f9e7bef798",
+      "head": "f0ab71e9c1f8e4bbdaf6bee9d9a3bef6ddd448d6",
+      "tests": [
+        "tests/test_dashboard_routes_smoke.py"
+      ],
+      "task": "The dashboard cannot reach the Unraid server: it made its own certificate, and that is refused. In routes/dashboard_routes.py, let GET /api/dashboard/unraid give the fingerprint of that certificate and whether it changed, so that the page can ask the user once. After a yes through POST /api/dashboard/unraid/certificate, keep the certificate in the parameter UNRAID_CERTIFICATE and accept only that one. Never send the API key before the yes, or when the server shows another certificate later: then ask again. A fingerprint that is not the one of the server now gives 409. A model may not say yes through its tools: 403. Ask the question on static/dashboard.html."
+    },
+    {
+      "id": "33",
+      "title": "Send a message to a chat that is working",
+      "base": "756ad09e604cbc0bb458da7295771618f06e5c33",
+      "head": "629be8af536264ada555693cd6c6eafff364b90d",
+      "tests": [
+        "tests/test_project_threads.py"
+      ],
+      "task": "The user cannot write to a chat in a project while it is working. Let a message wait until the next step of the chat, and take it in there without starting over: runner.tell(). Keep at most ten waiting messages per chat, in a field inbox of the chat. A message that comes when the last step is already done starts the chat again. After a stop or a restart the waiting messages stay in the conversation. Give the main chat two new tools for the threads that exist: message_thread and stop_thread. A thread that waits for the user cannot be answered by the main chat. The code is in src/project_threads (runner.py, store.py, tools.py, context.py), routes/project_thread_routes.py and static/js/projects.js."
+    },
+    {
+      "id": "16",
+      "title": "Choose the branch when connecting a repository",
+      "base": "9dab17dcfe0f476b650f5bc8098d548e20c64cb8",
+      "head": "c6f925e4b539ed0cd5a08f5613d30eb175528713",
+      "tests": [
+        "tests/test_project_pulls.py"
+      ],
+      "task": "A project that was made without a code folder has an empty folder on branch main. When the user connects a GitHub repository to it, it is refused when main belongs to the makers, and nothing can change that. Let the user choose the branch when connecting. A project without code then gets the folder and the branch of that repository. Refuse a branch of the makers before anything is cloned. When the repository already has a folder on this computer, use that one and offer its branch first. A folder that holds other code is not connected. Two projects can share a code folder: solving own work in it helps the waiting threads of both. The code is in routes/project_thread_routes.py, src/project_threads (git_ops.py, pulls.py, store.py) and static/js/projects.js."
+    },
+    {
+      "id": "5",
+      "title": "Show the projects in the sidebar",
+      "base": "94027cbd5af56f9786080e349a3b1bdad422dd87",
+      "head": "aae6c8b94ac5d2cbb8377ce7966ef1d02403bf84",
+      "tests": [
+        "tests/test_project_threads.py"
+      ],
+      "task": "Show the projects in the sidebar below Projects, like the chats below Chats: the five that were used last, and the rest behind \"Show all\". Every row shows how many threads are working and how many are ready to merge. For that, list_projects() in src/project_threads/store.py has to put the project that was used last on top and count per project: active (chats that are busy), working (threads that are busy) and ready (threads that are done and have changes that are not merged). The rest is in static/js/projects.js, static/index.html and static/css/18-projects.css."
+    }
+  ]
+}

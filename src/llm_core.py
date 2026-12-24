@@ -103,6 +103,16 @@ def _local_model_gate_key(target_url: str) -> str:
     return f"{parsed.scheme.lower()}://{host}:{port}"
 
 
+def is_local_model_wanted(url: str) -> bool:
+    """If a request waits until this local server is done with another one."""
+    return _LOCAL_MODEL_WAITING_FOREGROUND.get(_local_model_gate_key(url), 0) > 0
+
+
+def is_local_model_in_use(url: str) -> bool:
+    lock = _LOCAL_MODEL_LOCKS.get(_local_model_gate_key(url))
+    return lock is not None and lock.locked()
+
+
 def _gate_workload(workload: Optional[str]) -> str:
     return "background" if str(workload or "").lower() == "background" else "foreground"
 
@@ -3003,7 +3013,8 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                      tools: Optional[List[Dict]] = None, session_id: Optional[str] = None,
                      tool_choice_none: bool = False, workload: str = "foreground",
                      thinking_mode: Optional[str] = None, reasoning_effort: Optional[str] = None,
-                     on_prompt_progress: Optional[Callable[[int, int], None]] = None):
+                     on_prompt_progress: Optional[Callable[[int, int], None]] = None,
+                     local_fields: Optional[Dict] = None):
     target_url = _stream_target_url(url)
     async with _local_model_slot(target_url, model, workload):
         async for chunk in _stream_llm_inner(
@@ -3021,6 +3032,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
             thinking_mode=thinking_mode,
             reasoning_effort=reasoning_effort,
             on_prompt_progress=on_prompt_progress,
+            local_fields=local_fields,
         ):
             yield chunk
 
@@ -3032,6 +3044,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                             tool_choice_none: bool = False, thinking_mode: Optional[str] = None,
                             reasoning_effort: Optional[str] = None,
                             on_prompt_progress: Optional[Callable[[int, int], None]] = None,
+                            local_fields: Optional[Dict] = None,
                             _retry_silent_local: bool = True):
     """Stream LLM responses with improved error handling.
 
@@ -3117,6 +3130,8 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
             and not _is_odysseus_qwen_tool_router_model(model)
         ):
             payload["think"] = False
+        # Fields that only a server such as llama.cpp knows, like top_k. The caller decides that this is one.
+        payload.update(copy.deepcopy(local_fields or {}))
         _apply_local_cache_affinity(payload, url, session_id)
         _apply_local_prompt_progress(payload, url)
         _apply_local_generation_stability(payload, target_url, model)
@@ -3975,6 +3990,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                 tool_choice_none=tool_choice_none,
                 thinking_mode=thinking_mode,
                 on_prompt_progress=on_prompt_progress,
+                local_fields=local_fields,
                 _retry_silent_local=False,
             ):
                 yield retry_chunk

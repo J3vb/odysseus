@@ -19,6 +19,7 @@ from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
 from src.project_threads import code_folders, commands, home, library, memory, models, normal_chat, schedules
+from src.project_threads.exam_runner import Exam
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
 from src.project_threads.laptop import LaptopNews
@@ -259,6 +260,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         return service().store if used else None
 
     laptop_news = LaptopNews(used_store, Path(folder or DATA_DIR))
+    exam = Exam(lambda: service() if used_store() else None, os.path.join(folder or PROJECT_THREADS_DIR, "exam"))
+    laptop_news.also_busy = lambda: exam.is_running
 
     def user(request: Request) -> str:
         owner = require_user(request)
@@ -1152,7 +1155,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if chat["kind"] == "thread":
             laptop_news.looked_at(chat_id)
         live = service().live.get(chat_id)
-        return {"messages": service().store.list_messages(chat_id, after), "chat": show_chat(chat),
+        messages = service().store.list_messages(chat_id, after)
+        for message in messages:
+            message["meta"].pop("reasoning", None)  # only for the model, and it can be long
+        return {"messages": messages, "chat": show_chat(chat),
                 "text": live["text"] if live else ""}
 
     @router.post("/chats/{chat_id}/messages")
@@ -1206,6 +1212,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(409, redact(str(exc))) from exc
 
     async def stop_running_work() -> None:
+        await exam.stop(8)
         if "runner" in created:
             await created["runner"].shutdown()
 
@@ -1215,6 +1222,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.stop_running_work = stop_running_work
     both.runner = service
     both.laptop_news = laptop_news
+    both.watch_exam = exam.watch
     both.used_store = used_store
     both.when_made = wishes.append
     both.watch_schedules = lambda: schedules.watch(lambda: service() if used_store() else None)

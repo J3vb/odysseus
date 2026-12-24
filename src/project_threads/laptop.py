@@ -92,6 +92,7 @@ class LaptopNews:
         self._seen: Optional[dict] = saved.get("seen") if isinstance(saved.get("seen"), dict) else None
         self._news: list = saved.get("news") if isinstance(saved.get("news"), list) else []
         self._working = 0
+        self.also_busy: Callable[[], bool] = lambda: False
 
     def settings(self) -> dict:
         saved = _read(self._settings_path)
@@ -149,7 +150,7 @@ class LaptopNews:
                                       project_id=chat["project_id"], chat_id=chat["id"])
             self._seen = seen
             self._looked_at = {key: at for key, at in list(self._looked_at.items()) if self._on_screen(key)}
-            working = sum(chat["status"] in ACTIVE_STATUSES for chat in threads)
+            working = sum(chat["status"] in ACTIVE_STATUSES for chat in threads) + self.also_busy()
             if working != self._working:
                 self._working, self._written_at = working, None
             if self._written_at is None or self._clock() - self._written_at >= BEAT_SECONDS:

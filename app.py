@@ -1466,6 +1466,7 @@ async def _startup_event():
     _startup_tasks.append(asyncio.create_task(local_usage.watch()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.laptop_news.watch()))
     _startup_tasks.append(asyncio.create_task(project_thread_router.watch_schedules()))
+    _startup_tasks.append(asyncio.create_task(project_thread_router.watch_exam()))
     _startup_tasks.append(asyncio.create_task(problem_watch.watch()))
 
     # Reconcile the processes a previous run left behind: tear down orphaned
