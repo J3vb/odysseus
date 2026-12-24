@@ -6,7 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from src.agent_runtime.path_policy import _is_sensitive_path
 from src.path_confinement import confine
@@ -249,9 +249,10 @@ def _is_blocked_name(relative: str) -> bool:
 class FileTools:
     """File tools locked to one folder."""
 
-    def __init__(self, root: str, git: Git, writable: bool) -> None:
+    def __init__(self, root: str, git: Git, writable: bool, explain: Optional[Callable[[str, str, int], str]] = None) -> None:
         self.root = os.path.realpath(root)
         self._git = git
+        self._explain = explain
         self._handlers: dict[str, Callable[..., str]] = {
             "list_files": self.list_files, "read_file": self.read_file, "search_files": self.search_files}
         if writable:
@@ -298,6 +299,10 @@ class FileTools:
         extra = len(entries) - _MAX_ENTRIES
         lines = entries[:_MAX_ENTRIES] + ([f"[{extra} more]"] if extra > 0 else [])
         return "\n".join(lines) or "[empty]"
+
+    def name_of(self, path: str) -> str:
+        """The path of a file in the project, however the model wrote it."""
+        return self._resolve(path)[1]
 
     def _read(self, full: str, relative: str) -> str:
         if not os.path.isfile(full):
@@ -392,7 +397,8 @@ class FileTools:
             old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\n", "\r\n")
         found = content.count(old_text)
         if found != 1:
-            raise ToolError(f"old_text occurs {found} times in {relative}, it must be exactly once")
+            help_text = self._explain(content, old_text, found) if self._explain else ""
+            raise ToolError(f"old_text occurs {found} times in {relative}, it must be exactly once{help_text and '. ' + help_text}")
         self._write(full, content.replace(old_text, new_text))
         return f"Changed {relative}.{self._note(relative)}"
 

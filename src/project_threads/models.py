@@ -116,14 +116,16 @@ def wants_thoughts(target: ModelTarget) -> bool:
     return not target.is_local and "deepseek" in target.model.lower()
 
 
-def for_target(target: ModelTarget, messages: list[dict]) -> list[dict]:
-    """Some cloud models want back what they sent along with a tool call. Others can refuse to get that."""
+def for_target(target: ModelTarget, messages: list[dict], own_thoughts: bool = False) -> list[dict]:
+    """Some cloud models want back what they sent along with a tool call. Others can refuse to get that.
+
+    With own_thoughts a local model gets its thoughts back too, see basis.py."""
     result = []
     for message in messages:
         if message.get("tool_calls"):
             message = dict(message)
             thoughts = message.pop("reasoning_content", "")
-            if wants_thoughts(target):
+            if wants_thoughts(target) or own_thoughts and target.is_local and thoughts:
                 message["reasoning_content"] = thoughts
             if "gemini" not in target.model.lower():
                 message["tool_calls"] = [{key: value for key, value in call.items() if key != "extra_content"} for call in message["tool_calls"]]

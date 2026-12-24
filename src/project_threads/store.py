@@ -307,11 +307,11 @@ def _redact_tree(value: Any, known: tuple[str, ...]) -> Any:
 
 
 class Store:
-    def __init__(self, folder: str) -> None:
+    def __init__(self, folder: str, prefix: str = "") -> None:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         self.folder = folder
-        self._db_path = os.path.join(folder, "projects.db")
-        self._log_path = os.path.join(folder, "log.db")
+        self._db_path = os.path.join(folder, f"{prefix}projects.db")
+        self._log_path = os.path.join(folder, f"{prefix}log.db")
         self._lock = threading.RLock()
         self._log_writes = 0
         self.known_secrets: tuple[str, ...] = ()
@@ -385,6 +385,14 @@ class Store:
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? AND p.is_dashboard = 0 GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def all_projects(self) -> list[dict]:
+        """The projects of every user, the last used one first."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT p.* FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.is_dashboard = 0 AND p.archived_at = 0 "
+                "GROUP BY p.id ORDER BY MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC").fetchall()
         return [dict(row) for row in rows]
 
     def get_project(self, project_id: str, owner: Optional[str] = None) -> Optional[dict]:

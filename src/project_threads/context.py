@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 from typing import Callable, Iterable, Optional
 
-from src.model_context import estimate_tokens
+from src.model_context import estimate_text_tokens, estimate_tokens
 
 from . import web
 
 _KEEP_RECENT = 6
+_OLD_TOGETHER = 12
+_DROPPED_TOGETHER = 6
 _SHORT = 300
 PICTURE_TOKENS = 2_100
 MAX_PICTURES = 4
@@ -235,16 +237,36 @@ def _shorten(message: dict) -> dict:
     return message
 
 
-def fit(messages: list[dict], budget: int, older: int = 0) -> list[dict]:
+def _without_thoughts(message: dict) -> dict:
+    return {key: value for key, value in message.items() if key != "reasoning_content"}
+
+
+def _size_with_thoughts(messages: list[dict]) -> int:
+    return estimate_tokens(messages) + sum(estimate_text_tokens(message.get("reasoning_content") or "") for message in messages)
+
+
+def fit(messages: list[dict], budget: int, older: int = 0, thoughts: bool = False) -> list[dict]:
     """Shorten old tool output first, then drop the oldest steps after the first message, which holds the task.
 
-    The first `older` messages come from before the task. They go before everything else."""
-    if estimate_tokens(messages) <= budget:
+    The first `older` messages come from before the task. They go before everything else.
+
+    With `thoughts` the model gets its own thoughts back, and the old ones go before anything else. A local model reads the
+    chat again from the first place that changed, so then several messages become old at once instead of one at a time."""
+    size = _size_with_thoughts if thoughts else estimate_tokens
+    if size(messages) <= budget:
         return messages
-    messages = [_shorten(message) if index < len(messages) - _KEEP_RECENT else message
-                for index, message in enumerate(messages)]
-    if estimate_tokens(messages) <= budget:
+    old = max(0, len(messages) - _KEEP_RECENT)
+    if thoughts:
+        old -= old % _OLD_TOGETHER
+        messages = [_without_thoughts(message) if index < old else message for index, message in enumerate(messages)]
+        if size(messages) <= budget:
+            return messages
+    messages = [_shorten(message) if index < old else message for index, message in enumerate(messages)]
+    if size(messages) <= budget:
         return messages
+    if thoughts:
+        messages = [_shorten(_without_thoughts(message)) if index < len(messages) - _KEEP_RECENT else _without_thoughts(message)
+                    for index, message in enumerate(messages)]
     groups: list[list[dict]] = []
     for message in messages:
         if message["role"] == "tool" and groups:
@@ -255,11 +277,14 @@ def fit(messages: list[dict], budget: int, older: int = 0) -> list[dict]:
     before, first, rest = groups[:older], groups[older], groups[older + 1:]
     notice = {"role": "user", "content": "[Older steps were removed to save space.]"}
     dropped = False
-    while before and estimate_tokens([notice, *sum(before, []), *first, *sum(rest, [])]) > budget:
+    while before and size([notice, *sum(before, []), *first, *sum(rest, [])]) > budget:
         before.pop(0)
         dropped = True
-    if before or (dropped and estimate_tokens([notice, *first, *sum(rest, [])]) <= budget):
+    if before or (dropped and size([notice, *first, *sum(rest, [])]) <= budget):
         return [notice, *sum(before, []), *first, *sum(rest, [])]
-    while len(rest) > 1 and estimate_tokens([*first, notice, *sum(rest, [])]) > budget:
+    count = 0
+    while len(rest) > 1 and (size([*first, notice, *sum(rest, [])]) > budget
+                             or thoughts and count % _DROPPED_TOGETHER and len(rest) > _KEEP_RECENT):
         rest.pop(0)
+        count += 1
     return [*first, notice, *sum(rest, [])]
