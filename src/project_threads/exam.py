@@ -129,8 +129,9 @@ def verdict(state: dict) -> str:
     is_done = not any(plan(state))
     if luck <= (0.05 if is_done else 0.01):  # who looks often sees a lucky difference sooner or later
         better = "new" if new > old else "old"
+        often = f"{round(luck * 100)}" if luck >= 0.01 else "less than 1"
         return (f"{numbers} The {better} basis is better. If both were equally good, a difference like this would come up in "
-                f"{max(1, round(luck * 100))} of 100 exams.")
+                f"{often} of 100 exams.")
     if not is_done:
         return f"{numbers} Too early to say which one is better."
     return f"{numbers} That can be luck, so there is no clear difference. More rounds measure more precisely."

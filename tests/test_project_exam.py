@@ -438,6 +438,7 @@ def made_up(results, rounds=1, status="finished"):
 
 def test_report_only_says_better_when_luck_is_unlikely():
     assert "The new basis is better" in exam.verdict(made_up([(0, 1)] * 6)) and "in 3 of 100 exams" in exam.verdict(made_up([(0, 1)] * 6))
+    assert "in less than 1 of 100 exams" in exam.verdict(made_up([(0, 1)] * 13))
     assert "The old basis is better" in exam.verdict(made_up([(2, 0)] * 6, rounds=2))
     assert "no clear difference" in exam.verdict(made_up([(0, 1)] * 5 + [(1, 0)]))
     busy = made_up([(0, 1)] * 6)
