@@ -123,6 +123,7 @@ def test_search_and_project_filter(place, tmp_path):
     made = place.add_picture(project, thread, "b.png", picture("blue"), "image")
     place.add_message(thread, "tool", "Made b.png", {"call_id": "c1", "pictures": [made]})
     place.add_sent_picture(other["id"], place.main_chat(other["id"])["id"], "c.png", picture("green"))
+    assert library(place, search="kersenboom")["items"][0]["project_text"] == "Dit is de oude kersenboom"
     assert names(place, search="kersenboom") == ["a.png"]
     assert names(place, search="sunset") == ["b.png"]
     assert names(place, search="schutting") == ["b.png"]

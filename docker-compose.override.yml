@@ -140,6 +140,8 @@ services:
       - ./routes/gallery/gallery_helpers.py:/app/routes/gallery/gallery_helpers.py:ro
       - ./routes/gallery/gallery_routes.py:/app/routes/gallery/gallery_routes.py:ro
       - ./routes/upload_routes.py:/app/routes/upload_routes.py:ro
+      - ./static/js/gallery.js:/app/static/js/gallery.js:ro
+      - ./static/css/09-gallery.css:/app/static/css/09-gallery.css:ro
       # Claude with the own subscription.
       - ./src/claude_code:/app/src/claude_code:ro
       - ./src/chat_helpers.py:/app/src/chat_helpers.py:ro

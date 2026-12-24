@@ -113,6 +113,7 @@ def _image_to_dict(img: GalleryImage, session_name: str = None) -> Dict[str, Any
         "project_name": img.project_name or "",
         "project_chat_id": img.project_chat_id or "",
         "project_thread": img.project_thread or "",
+        "project_text": img.project_text or "",
         "is_active": img.is_active,
         "favorite": img.favorite or False,
         "taken_at": img.taken_at.isoformat() if img.taken_at else None,
