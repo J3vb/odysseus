@@ -34,10 +34,10 @@ PDH_FMT_DOUBLE = 0x200
 PDH_MORE_DATA = 0x800007D2
 TOO_SMALL = 0xC0000004
 LIMITED = 0x1000
+READ = 0x0410
 COMMAND_LINE = 60
 
-LINUX = {"vmmemwsl", "vmmem", "wsl", "wslservice", "wslhost", "wslrelay", "docker desktop", "docker", "com.docker.backend",
-         "com.docker.build", "com.docker.service", "docker-sandbox"}  # fmt: skip
+LINUX = ("vmmem", "wsl", "docker", "com.docker.")
 # Everything on the desktop starts from these, so they say nothing about who started a program.
 STARTERS = {"explorer", "services", "svchost", "wininit", "winlogon", "userinit", "sihost", "system", "taskhostw", "runtimebroker"}
 # Programs that call themselves something else than people do.
@@ -48,7 +48,13 @@ NAMES = {
 }  # fmt: skip
 # Our own scripts, which run in the Python of the laptop.
 OURS = {"companion_voice_engine.py": "voice", "companion_pictures_engine.py": "pictures", "laptop_meter.py": "companion"}
-PROJECT = re.compile(r"([^\\/\"]+)\.uproject\b", re.IGNORECASE)
+# These only pass a program on, so they do not belong in the story of who started it.
+WRAPPERS = {"timeout", "env", "nohup"}
+UNREAL_PROJECT = ".uproject"
+LONGEST_TITLE = 40
+# Claude Code gives this to everything it starts.
+CLAUDE_MARK = "CLAUDECODE="
+MOST_ENVIRONMENT = 1 << 18
 
 
 class CounterValue(ctypes.Structure):
@@ -103,12 +109,12 @@ def read_processes():
 
 
 @contextlib.contextmanager
-def opened(pid):
+def opened(pid, rights=LIMITED):
     kernel32 = ctypes.WinDLL("kernel32")
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    handle = kernel32.OpenProcess(LIMITED, False, pid)
+    handle = kernel32.OpenProcess(rights, False, pid)
     try:
         yield handle
     finally:
@@ -132,6 +138,37 @@ def command_of(handle):
         return ""
     text = Text.from_buffer(room)
     return ctypes.wstring_at(text.text, text.length // 2) if text.text else ""
+
+
+def comes_from_claude(pid):
+    """Whether Claude Code started this, also when the programs in between are gone.
+
+    Git Bash loses the line of parents, but the settings a program was started with stay in its memory.
+    They can hold keys, so only this one answer leaves here.
+    """
+    with opened(pid, READ) as handle:
+        if not handle:
+            return False
+        ask = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+        ask.restype = ctypes.c_uint32
+        ask.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        copy = ctypes.WinDLL("kernel32").ReadProcessMemory
+        copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+
+        def read(address, size):
+            room = ctypes.create_string_buffer(size)
+            return room.raw if copy(handle, address, room, size, None) else bytes(size)
+
+        basic = ctypes.create_string_buffer(48)
+        if ask(handle, 0, basic, 48, None):
+            return False
+        (block,) = struct.unpack_from("<Q", basic.raw, 8)
+        (settings,) = struct.unpack("<Q", read(block + 0x20, 8)) if block else (0,)
+        if not settings:
+            return False
+        (place,), (size,) = struct.unpack("<Q", read(settings + 0x80, 8)), struct.unpack("<Q", read(settings + 0x3F0, 8))
+        text = read(place, min(size, MOST_ENVIRONMENT)).decode("utf-16-le", errors="replace") if place and size else ""
+        return any(line.startswith(CLAUDE_MARK) for line in text.split("\0"))
 
 
 def description_of(path):
@@ -232,18 +269,33 @@ def stem(name):
     return name[:-4] if name.lower().endswith(".exe") else name
 
 
+def spaced(name):
+    """PhoneExperienceHost is easier to read as Phone Experience Host."""
+    return name if " " in name else re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+
+
+def unreal_project(command):
+    """The name of the Unreal project that a program was started with."""
+    end = command.lower().find(UNREAL_PROJECT)
+    if end < 0:
+        return ""
+    start = max(command.rfind(mark, 0, end) for mark in "\\/\"=")
+    return command[start + 1 : end].strip()[:80]
+
+
 def inside(path, folder):
     return path.lower().replace("/", "\\").startswith(folder.lower().replace("/", "\\").rstrip("\\") + "\\")
 
 
 class Programs:
-    def __init__(self, data, local=None, windows=None, own=None, ask=look_up):
+    def __init__(self, data, local=None, windows=None, own=None, ask=look_up, from_claude=comes_from_claude):
         self._data = Path(data)
         self._local = str(local or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Odysseus")
         self._hermes = str(Path(self._local).with_name("hermes"))
         self._windows = str(windows or os.environ.get("SYSTEMROOT", r"C:\Windows"))
         self._own = own or os.getpid()
         self._ask = ask
+        self._from_claude = from_claude
         # Also the parents that are gone, as long as something they started still runs.
         self._known = {}
         self._before = {}
@@ -255,8 +307,7 @@ class Programs:
             key = (process["pid"], process["created"])
             alive[key] = process
             if key not in self._known:
-                self._known[key] = {"name": stem(process["name"]).lower(), "created": process["created"], **self._ask(process["pid"])}
-                self._known[key]["title"] = self._title(process, self._known[key])
+                self._known[key] = self._about(process)
         latest = {}
         for key in self._known:
             if key[1] > latest.get(key[0], (0, -1))[1]:
@@ -265,7 +316,11 @@ class Programs:
             if "parent" not in self._known[key]:
                 parent = latest.get(process["parent"])
                 # Windows gives the number of a parent that is gone to another process later on.
-                self._known[key]["parent"] = parent if parent and parent != key and parent[1] <= key[1] else None
+                parent = parent if parent and parent != key and parent[1] <= key[1] else None
+                about = self._known[key]
+                about["parent"] = parent
+                if not parent and about["path"] and not about["claude"]:
+                    about["orphan_of_claude"] = self._from_claude(key[0])
         needed = set()
         for key in alive:
             while key and key in self._known and key not in needed:
@@ -274,11 +329,27 @@ class Programs:
         self._known = {key: value for key, value in self._known.items() if key in needed}
         return alive
 
-    def _title(self, process, about):
-        name = stem(process["name"])
-        if inside(about["path"], self._hermes):
+    def _about(self, process):
+        """What has to be known about a process. Its command line is looked at once and not kept."""
+        name, found = stem(process["name"]), self._ask(process["pid"])
+        low, command = name.lower(), found["command"].lower()
+        ours = next((row for script, row in OURS.items() if script in command), "") if low.startswith("python") else ""
+        return {
+            "name": low,
+            "path": found["path"],
+            "title": self._title(name, found),
+            "ours": ours,
+            "claude": low == "claude" or (low == "node" and "claude-code" in command),
+            "project": unreal_project(found["command"]),
+        }
+
+    def _title(self, name, found):
+        if inside(found["path"], self._hermes):
             return "Hermes"
-        return NAMES.get(name.lower()) or about["description"][:80] or name or "Unknown program"
+        known, described = NAMES.get(name.lower()), stem(found["description"])
+        if known or not described or len(described) > LONGEST_TITLE:
+            return known or spaced(name)[:LONGEST_TITLE] or "Unknown program"
+        return spaced(described)
 
     def _line(self, key):
         """The process with what started it, from the first program to itself."""
@@ -295,31 +366,21 @@ class Programs:
     def _place(self, key, line):
         """Return the group and row of a process."""
         about = self._known[key]
-        name, path, command = about["name"], about["path"], about["command"].lower()
-        if name.startswith("python"):
-            for script, row in OURS.items():
-                if script in command:
-                    return "odysseus", row
+        name, path = about["name"], about["path"]
+        if about["ours"]:
+            return "odysseus", about["ours"]
         if path and inside(path, self._local):
             return "odysseus", "models" if name == "llama-server" else "companion"
-        if name in LINUX:
+        if name.startswith(LINUX):
             return "odysseus", "linux"
         if key[0] == self._own:
             return "odysseus", "companion"
-        if any(self._is_claude(part) for part in line):
-            return "claude", "Claude" if self._is_claude(about) else self._row(about)
+        row = f"{about['title']}\n{about['project']}"
+        if any(part["claude"] or part.get("orphan_of_claude") for part in line):
+            return "claude", "Claude" if about["claude"] else row
         if not path or inside(path, self._windows):
             return "windows", ""
-        return "other", self._row(about)
-
-    @staticmethod
-    def _is_claude(about):
-        return about["name"] == "claude" or (about["name"] == "node" and "claude-code" in about["command"].lower())
-
-    @staticmethod
-    def _row(about):
-        project = PROJECT.search(about["command"])
-        return f"{about['title']}\n{project[1].strip()}" if project else about["title"]
+        return "other", row
 
     def look(self, processes, now, cores, gpu_memory, gpu_load, windows):
         """Add the processes up to programs, and the programs to Odysseus, Claude, the others and Windows."""
@@ -359,7 +420,9 @@ class Programs:
                 result["small"].append(program)
             else:
                 key = row["biggest"][1]
-                line = [about["title"] for about in self._line(key)]
+                whole = self._line(key)
+                line = ["Claude"] if whole[0].get("orphan_of_claude") else []
+                line += [about["title"] for about in whole if about["name"] not in WRAPPERS]
                 chain = [step for index, step in enumerate(line) if index == 0 or step != line[index - 1]]
                 program |= {
                     "project": project,

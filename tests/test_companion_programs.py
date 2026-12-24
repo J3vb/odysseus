@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -62,8 +63,9 @@ class Laptop:
     """A small made-up laptop."""
 
     def __init__(self, tmp_path):
-        self.about, self.processes = {}, []
-        self.programs = companion.Programs(tmp_path, local=LOCAL, windows=r"C:\Windows", own=70, ask=self.about.get)
+        self.about, self.processes, self.marked = {}, [], set()
+        self.programs = companion.Programs(tmp_path, local=LOCAL, windows=r"C:\Windows", own=70, ask=self.about.get,
+                                           from_claude=lambda pid: pid in self.marked)
 
     def add(self, pid, name, parent, memory=0, path="", command="", description="", created=None, busy=0):
         self.about[pid] = {"path": path, "command": command, "description": description}
@@ -122,6 +124,26 @@ def test_a_parent_that_is_gone_is_still_known(laptop):
     laptop.processes = [process for process in laptop.processes if process["pid"] != 23]
     assert laptop.look(6.0)["claude"]["programs"] == []
     assert not any(key[0] in (20, 21, 22, 23) for key in laptop.programs._known)
+
+
+def test_git_bash_loses_the_parents_but_not_claude(tmp_path):
+    laptop = Laptop(tmp_path)
+    laptop.marked = {81}
+    laptop.add(81, "timeout.exe", 79, 1, r"C:\Git\timeout.exe")
+    laptop.add(82, "UnrealInsights.exe", 81, 2 * GB, r"C:\Epic\UnrealInsights.exe", description="Hub for UE5 " + "x" * 80)
+    laptop.add(83, "docker-agent.exe", 1, GB, r"C:\Docker\docker-agent.exe")
+    groups = laptop.look()
+    assert groups["claude"]["programs"][0]["chain"] == ["Claude", "Unreal Insights"]
+    assert groups["odysseus"]["programs"][0]["name"] == "linux"
+
+
+def test_a_long_command_line_takes_no_time(laptop):
+    laptop.about[40]["command"] = "a" * 30_000
+    before = time.perf_counter()
+    laptop.look()
+    assert time.perf_counter() - before < 0.5
+    assert "a" * 100 not in str(laptop.programs._known)
+    assert companion.unreal_project('x.exe -project=C:/Games/My Game.UProject -log') == "My Game"
 
 
 def test_a_reused_number_is_not_the_parent(tmp_path):
