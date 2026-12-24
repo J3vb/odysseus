@@ -313,12 +313,12 @@ async def test_an_archived_project_does_nothing_until_it_is_back(home):
     with pytest.raises(Busy, match="archived"):
         runner.start_thread(project, "New", "Work")
     now[0] += 3 * 86400
-    runner.schedules.look()
+    await runner.schedules.look()
     assert store.waiting_chats() == [] and store.list_threads_with_turn() == [] and not runner._tasks
     assert store.get_schedule(daily["id"])["last_at"] == 0
 
     await runner.archive_project(project, False)
-    runner.schedules.look()
+    await runner.schedules.look()
     schedule = store.get_schedule(daily["id"])
     assert schedule["is_on"] and schedule["next_at"] > now[0] and not runner._tasks
     assert [chat["id"] for chat in store.waiting_chats()] == [asking["id"]]

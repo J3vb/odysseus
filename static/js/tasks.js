@@ -969,7 +969,9 @@ function _renderList() {
 
     // Slim meta line (always visible): schedule · next · run count.
     const metaParts = [_scheduleLabel(task)];
-    if (task.next_run && task.status === 'active') metaParts.push('Next: ' + _relativeTime(task.next_run));
+    if (task.next_run && task.status === 'active') {
+      metaParts.push(task.waiting_for_model ? 'Waiting for the model server, then starts by itself' : 'Next: ' + _relativeTime(task.next_run));
+    }
     if (task.run_count > 0) metaParts.push(task.run_count + ' run' + (task.run_count !== 1 ? 's' : ''));
     const meta = document.createElement('div');
     meta.className = 'memory-item-meta';

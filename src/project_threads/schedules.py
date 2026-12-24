@@ -9,7 +9,10 @@ from datetime import time as clock
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from src.model_reach import model_answers
+
 from .git_ops import GitError
+from .models import ModelUnavailable
 from .pulls import Busy
 from .store import ASKING, OPEN_STATUSES, WAITING, is_resolved
 from .tools import ToolError
@@ -20,7 +23,9 @@ LOOK_SECONDS = 20
 MAX_SCHEDULES = 30
 _WEEKDAYS = {"daily": range(7), "weekdays": range(5), **{str(day): (day,) for day in range(7)}}
 THREAD = "chat:"  # with the id of a thread behind it: go on with that thread
+NEW_THREAD = {"kind": "thread", "endpoint_id": "", "model": ""}  # uses the model of the project
 REPEATS = (*_WEEKDAYS, "once")
+WAITS = "waits for the model server, then starts by itself"
 
 
 def next_run(repeat: str, at: str, day: str, zone: str, after: float) -> Optional[float]:
@@ -93,17 +98,50 @@ class Schedules:
             self._store.update_schedule(schedule["id"], next_at=upcoming or 0, is_on=int(upcoming is not None), note=(
                 "" if upcoming else "Did not start: the project was archived at that moment"))
 
-    def look(self) -> None:
-        """Start what is due. A time that passed while Odysseus was off counts once."""
+    async def look(self) -> None:
+        """Start what is due. Times that passed while the laptop was off or its model server was away count once."""
+        servers: dict[str, bool] = {}
         for schedule in self._store.due_schedules(self._now()):
-            upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now())
+            away = await self._is_model_away(schedule, servers)
+            if self._store.get_schedule(schedule["id"]) != schedule:
+                continue  # changed or removed in the meantime, the next look sees that
+            if away:
+                if schedule["note"] != WAITS:
+                    self._store.update_schedule(schedule["id"], note=WAITS)
+                continue
             # Written down first, so a task that goes wrong is not tried again every few seconds.
-            self._store.update_schedule(schedule["id"], next_at=upcoming or 0, is_on=int(upcoming is not None))
+            self._move_on(schedule)
             try:
                 self.run(schedule)
             except (ToolError, Busy, GitError) as exc:
                 self._store.update_schedule(schedule["id"], note=f"Did not start: {exc}")
                 self._store.log(schedule["project_id"], "", "schedule", ok=False, text=title_of(schedule["task"]), error=str(exc))
+
+    def _move_on(self, schedule: dict) -> None:
+        upcoming = next_run(*(schedule[key] for key in ("repeat", "at", "day", "zone")), self._now())
+        self._store.update_schedule(schedule["id"], next_at=upcoming or 0, is_on=int(upcoming is not None))
+
+    async def _is_model_away(self, schedule: dict, servers: dict[str, bool]) -> bool:
+        """Every server is asked once per look. What is wrong besides that, the start itself tells."""
+        project, target = self._store.get_project(schedule["project_id"]), schedule["target"]
+        chat = self._store.main_chat(project["id"]) if target == "main" else \
+            self._store.get_chat(target[len(THREAD):]) if target.startswith(THREAD) else NEW_THREAD
+        if chat is None:
+            return False
+        try:
+            url = await asyncio.to_thread(self._runner.model_url, project, chat)
+        except ModelUnavailable:
+            return False
+        if url not in servers:
+            servers[url] = await model_answers(url)
+        return not servers[url]
+
+    def run_now(self, schedule: dict) -> str:
+        """The user starts it. When it was still waiting, this was the missed time."""
+        chat_id = self.run(schedule)
+        if schedule["is_on"] and schedule["next_at"] <= self._now():
+            self._move_on(schedule)
+        return chat_id
 
     def run(self, schedule: dict) -> str:
         store, runner = self._store, self._runner
@@ -138,7 +176,7 @@ async def watch(runner: Callable[[], Optional[object]]) -> None:
             current = runner()
             if current is not None:
                 current.go_on()
-                current.schedules.look()
+                await current.schedules.look()
                 current.pictures.look()
                 current.messages.look()
                 current.news.look()

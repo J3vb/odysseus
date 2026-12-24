@@ -375,7 +375,8 @@ def setup_task_routes(task_scheduler) -> APIRouter:
             if status:
                 q = q.filter(ScheduledTask.status == status)
             tasks = q.order_by(ScheduledTask.created_at.desc()).all()
-            return {"tasks": [_task_to_dict(t, include_last_run_result=include_last_run) for t in tasks]}
+            return {"tasks": [{**_task_to_dict(t, include_last_run_result=include_last_run),
+                               "waiting_for_model": task_scheduler.waits_for_model(t)} for t in tasks]}
         finally:
             db.close()
 

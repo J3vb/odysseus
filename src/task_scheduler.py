@@ -20,6 +20,14 @@ from src.task_action_policy import (
 
 logger = logging.getLogger(__name__)
 
+_MODEL_RETRY = timedelta(seconds=60)
+# A server that answers but cannot load its model gets this many tries, then the task stops with an error.
+_MODEL_START_TRIES = 30
+
+
+class _ModelAway(BaseException):
+    """The model server went away before the task did anything, so it can start again later without doing work twice."""
+
 
 def _is_sft_fixture_owner(owner: str | None) -> bool:
     """Synthetic SFT accounts may manage tasks but must never auto-fire them."""
@@ -121,6 +129,16 @@ async def _cached(key: Tuple, ttl: float, fetch: Callable[[], Awaitable[Any]]) -
         # access runs on the scheduler's event-loop thread.
         if _shared_cache_pending.get(key) is pending:
             _shared_cache_pending.pop(key, None)
+
+
+def _is_away_event(event: str) -> bool:
+    from src.model_reach import AWAY_STATUSES
+
+    try:
+        data = next(line[6:] for line in event.splitlines() if line.startswith("data: "))
+        return json.loads(data).get("status") in AWAY_STATUSES
+    except (StopIteration, ValueError, AttributeError):
+        return False
 
 
 def compute_next_run(schedule: str, scheduled_time: str,
@@ -398,6 +416,7 @@ class TaskScheduler:
         self._executing_lock = threading.RLock()
         self._pending_notifications = []  # completed task notifications
         self._task_defer_counts = {}
+        self._waiting_for_model = set()  # task IDs whose time passed while no model server could be reached
         # Strict serial execution — exactly one task runs at a time. Anything
         # else (manual trigger, scheduled dispatch, task chain) waits behind
         # the semaphore as "queued" and starts when the current run finishes.
@@ -845,7 +864,80 @@ class TaskScheduler:
                 if foreground_active and due:
                     db.commit()
             for task_id in to_dispatch:
-                asyncio.create_task(self._execute_task(task_id))
+                asyncio.create_task(self._execute_when_model_answers(task_id))
+        finally:
+            db.close()
+
+    async def _execute_when_model_answers(self, task_id: str):
+        """Start a due task, or keep it due while the laptop or the model server is away.
+
+        next_run moves one minute at a time, also over a restart, so times that were missed together count once."""
+        try:
+            away = self._task_needs_model_slot(task_id) and await self._is_model_away(task_id)
+        except Exception:
+            logger.warning("Could not check the model server of task %s", task_id, exc_info=True)
+            away = False
+        if not away:
+            self._waiting_for_model.discard(task_id)
+            await self._execute_task(task_id)
+            return
+        if task_id not in self._waiting_for_model:
+            logger.info("Task %s waits until its model server can be reached", task_id)
+        self._waiting_for_model.add(task_id)
+        await asyncio.to_thread(self._defer_immediately_due_task, task_id, delay=_MODEL_RETRY)
+        async with self._executing_guard():
+            self._executing.discard(task_id)
+
+    @staticmethod
+    def _registered_chat_url(db, url: str, owner: str | None) -> str:
+        from src.endpoint_resolver import build_chat_url, resolve_endpoint_runtime, resolve_owner_registered_endpoint
+
+        try:
+            endpoint = resolve_owner_registered_endpoint(db, url, owner or None)
+            return build_chat_url(resolve_endpoint_runtime(endpoint, owner=owner or None)[0])
+        except Exception:
+            return _normalize_chat_endpoint(url)
+
+    def waits_for_model(self, task) -> bool:
+        return (task.id in self._waiting_for_model and task.next_run is not None
+                and task.next_run <= _utcnow() + _MODEL_RETRY)
+
+    async def _is_model_away(self, task_id: str) -> bool:
+        """True when none of the servers that this task can use answers. Without a server the run itself tells that."""
+        from src.model_reach import model_answers
+
+        urls = await asyncio.to_thread(self._model_urls, task_id)
+        for url in urls:
+            if await model_answers(url):
+                return False
+        return bool(urls)
+
+    def _model_urls(self, task_id: str) -> list[str]:
+        from core.database import CrewMember, ScheduledTask, SessionLocal
+        from src.endpoint_resolver import resolve_endpoint
+        from src.task_endpoint import resolve_task_candidates
+
+        db = SessionLocal()
+        try:
+            task = db.query(ScheduledTask).filter(ScheduledTask.id == task_id).first()
+            if not task:
+                return []
+            url, model, kind = task.endpoint_url, task.model, task.task_type or "llm"
+            if kind == "research":
+                if not url or not model:
+                    found = resolve_endpoint("research", url or None, model or None, None, owner=task.owner or None)
+                    url, model = found[0] or url, found[1] or model
+            elif kind == "llm" and task.crew_member_id and (not url or not model):
+                crew = db.query(CrewMember).filter(CrewMember.id == task.crew_member_id).first()
+                url, model = url or (crew and crew.endpoint_url), model or (crew and crew.model)
+            if kind != "action" and (not url or not model):
+                url, model = self._resolve_defaults(db, task.owner)
+            url = self._registered_chat_url(db, url, task.owner) if url else None
+            if kind == "research":
+                return [url] if url else []
+            # The same order as the run: its own server first, then the shared fallbacks.
+            others = [found[0] for found in resolve_task_candidates(fallback_url=url, fallback_model=model, owner=task.owner or None)]
+            return list(dict.fromkeys([url, *others[1:]] if url else others))
         finally:
             db.close()
 
@@ -1056,6 +1148,14 @@ class TaskScheduler:
                     run.model = self._last_run_model
                 if run.status == "success":
                     await self._deliver_task_result(task, result, db, model=getattr(self, "_last_run_model", None))
+            except _ModelAway:
+                self._task_defer_counts[task_id] = self._task_defer_counts.get(task_id, 0) + 1
+                self._waiting_for_model.add(task_id)
+                logger.info("Task '%s' waits until its model server can be reached", task.name)
+                db.delete(run)
+                task.next_run = _utcnow() + _MODEL_RETRY
+                db.commit()
+                return
             except TaskDeferred as defer:
                 count = self._task_defer_counts.get(task_id, 0) + 1
                 self._task_defer_counts[task_id] = count
@@ -2021,6 +2121,8 @@ class TaskScheduler:
         final_text_replaced = False
         tool_results = []
         approval_pause = None
+        used_tools = False
+        model_away = False
 
         # Honor per-task max_steps (defense against runaway agent loops).
         # Falls back to 20 if not set — the historical default.
@@ -2062,9 +2164,12 @@ class TaskScheduler:
                 request_authority=request_authority,
         )) as agent_stream:
             async for event_str in agent_stream:
+                if event_str.startswith("event: error"):
+                    model_away = _is_away_event(event_str)
                 if event_str.startswith("data: ") and not event_str.startswith("data: [DONE]"):
                     try:
                         data = json.loads(event_str[6:])
+                        used_tools = used_tools or data.get("type") in ("tool_start", "tool_output")
                         # Capture text from all event types, not just delta
                         if "delta" in data:
                             if data.get("thinking"):
@@ -2123,6 +2228,12 @@ class TaskScheduler:
                 "untrusted context. That action was not executed. Run this task "
                 "interactively to inspect and approve the action."
             )
+
+        if model_away and not used_tools and not full_text.strip():
+            if self._task_defer_counts.get(task.id, 0) < _MODEL_START_TRIES:
+                raise _ModelAway
+            self._task_defer_counts.pop(task.id, None)
+            raise RuntimeError("The model server could not be reached")
 
         # Grace summarization — if the model exhausted rounds on tool calls
         # without producing a final text response, do one last LLM call

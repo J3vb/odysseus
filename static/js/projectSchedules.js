@@ -70,6 +70,7 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
 
   function row(item, changed, edit) {
     const title = item.task.trim().split('\n')[0];
+    const waits = item.is_on && item.next_at * 1000 <= Date.now(); // for the model server
     const act = (path, method, body) => attempt(async () => {
       try {
         return await api(`/schedules/${item.id}${path}`, method, body);
@@ -83,7 +84,7 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
     };
     return h('div', { class: 'projects-memory-row' },
       h('div', {}, h('span', { class: 'projects-plan-title', title: item.task }, title),
-        h('small', { class: item.note ? 'is-error' : '' }, `${whenText(item)}, ${stateText(item)}`)),
+        h('small', { class: item.note && !waits ? 'is-error' : '' }, `${whenText(item)}, ${stateText(item)}`)),
       toggle(`Start "${title}" by itself`, Boolean(item.is_on), event => act('', 'PATCH', { on: event.target.checked })),
       h('button', {
         type: 'button', class: 'projects-more', title: 'Actions', 'aria-label': `Actions for ${title}`, 'aria-haspopup': 'menu',
@@ -116,7 +117,7 @@ export function scheduleParts({ h, icon, button, api, attempt, popMenu, confirmL
       h('div', { class: 'projects-files-head' }, h('h3', {}, `Scheduled, ${items.length}`), !editing && button('New task', () => edit({}))),
       items.map(item => row(item, changed, edit)),
       h('p', { class: 'projects-muted' }, `${items.length ? '' : 'A task starts by itself at the time that you choose, for example a check of the tests every morning. '}`
-        + 'Runs while the laptop is on. A missed time runs once, as soon as Odysseus is back.'));
+        + 'Runs while the laptop is on. A missed time runs once, as soon as Odysseus and the model are back.'));
     if (open) open.nextElementSibling.replaceWith(list);
     else body.replaceChildren(...[editing && editor(projectId, changed, () => body.isConnected && redraw()), list].filter(Boolean));
   }
