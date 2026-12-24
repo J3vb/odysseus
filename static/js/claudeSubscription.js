@@ -161,8 +161,71 @@ export function claudeControlsHtml(ep, esc) {
       <button type="button" class="admin-btn-sm" data-claude-again>Sign in again</button>
       <button type="button" class="admin-btn-sm" data-claude-out>Sign out</button>
     </div>
+    <div class="adm-chatgpt-controls" data-claude-version hidden>
+      <span class="adm-chatgpt-usage-status" role="status" style="flex:1;min-width:0;"></span>
+      <button type="button" class="admin-btn-sm"></button>
+    </div>
     <div class="adm-chatgpt-usage-host" data-claude-place hidden></div>
   </div>`;
+}
+
+/** The line about the version of Claude Code: what it says, and what the button is for. */
+export function versionLine({ version, newest, busy, progress, problem }) {
+  const name = version ? `Claude Code ${version}` : 'Claude Code';
+  if (busy) {
+    const text = Number.isFinite(progress) ? `Downloading a new version, ${progress}%` : 'Looking for a new version...';
+    return { text: `${name} · ${text}`, action: '' };
+  }
+  if (problem) return { text: `${name} · ${problem}`, action: 'Try again' };
+  if (newest && newest !== version) return { text: `${name} · Version ${newest} is available`, action: 'Update' };
+  return { text: newest ? `${name} · This is the newest version` : name, action: 'Check for update' };
+}
+
+async function _wireVersion(box, reload) {
+  const line = box.querySelector('[data-claude-version]');
+  const text = line.querySelector('span');
+  const button = line.querySelector('button');
+
+  async function show() {
+    const found = await _call('/version');
+    const { text: said, action } = versionLine(found);
+    text.textContent = said;
+    button.textContent = action || 'Updating...';
+    button.disabled = !action;
+    line.hidden = false;
+    return found;
+  }
+
+  async function follow(before) {
+    let found = await show();
+    while (found.busy) {
+      await new Promise(resolve => setTimeout(resolve, _ASK_AGAIN_MS));
+      if (!box.isConnected) return;
+      found = await show();
+    }
+    if (found.version === before) return;
+    // Signed out, there are no models to ask for. That comes with the next sign-in.
+    const isRefreshed = await _post('/models').then(() => true, () => false);
+    if (isRefreshed) await reload();
+  }
+
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const { version } = await _call('/version');
+      await _post('/update');
+      await follow(version);
+    } catch (error) {
+      text.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  try {
+    const { busy, version } = await show();
+    if (busy) await follow(version);
+  } catch (_) {
+    // Claude Code is not running. The other buttons say so.
+  }
 }
 
 export function wireClaudeControls(box, { esc, reload }) {
@@ -171,6 +234,7 @@ export function wireClaudeControls(box, { esc, reload }) {
   const out = box.querySelector('[data-claude-out]');
   const place = box.querySelector('[data-claude-place]');
   box.addEventListener('click', event => event.stopPropagation());
+  _wireVersion(box, reload);
 
   function say(text, isError = false) {
     place.hidden = false;

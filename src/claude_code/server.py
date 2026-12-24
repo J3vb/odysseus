@@ -32,7 +32,7 @@ CHECK_SECONDS = 60
 SILENT_SECONDS = 10 * 60
 RENEW_SECONDS = 15
 EXIT_SECONDS = 2
-UPDATE_SECONDS = 24 * 3600
+UPDATE_SECONDS = 3600
 RETRY_SECONDS = 5 * 60
 MAX_REQUEST_BYTES = 64 * 1024**2
 AT_ONCE = 6
@@ -78,7 +78,10 @@ class Claude:
         self._program = program
         self.problem = ""
         self.installing = False
+        self.newest = ""
+        self._version = ""
         self._expected_bytes = 0
+        self._updating = threading.Lock()
         self._changing = threading.Lock()
         self._login: subprocess.Popen | None = None
         self._slots = threading.BoundedSemaphore(AT_ONCE)
@@ -111,7 +114,7 @@ class Claude:
                 os.rename(app, old)
             os.rename(new, app)
             shutil.rmtree(old, ignore_errors=True)
-            self.problem = ""
+            self.problem = self._version = ""
         except (OSError, subprocess.SubprocessError) as exc:
             shutil.rmtree(new, ignore_errors=True)
             detail = (getattr(exc, "output", None) or b"").decode(errors="replace").strip().splitlines()[-1:]
@@ -147,26 +150,50 @@ class Claude:
 
     def keep_installed(self) -> None:
         while True:
-            if self._wants_update():
-                self.install()
+            self.look_for_update()
             time.sleep(UPDATE_SECONDS if self.installed() and not self.problem else RETRY_SECONDS)
 
-    def _wants_update(self) -> bool:
-        if not self.installed():
-            return True
+    def look_for_update(self) -> None:
+        """Install the newest version, unless that one is there or somebody else is already busy with it."""
+        if not self._updating.acquire(blocking=False):
+            return
+        try:
+            if not self.installed() or self._has_newer():
+                self.install()
+        finally:
+            self._updating.release()
+
+    def _has_newer(self) -> bool:
         try:
             said = self._run(["npm", "view", f"{PACKAGE}@latest", "version", "--json", "--silent", "--cache",
                               os.path.join(self.home, "npm")], CHECK_SECONDS)
             newest = json.loads(said)
         except (OSError, ValueError, subprocess.SubprocessError):
+            self.problem = "The newest version could not be looked up."
             return False
-        return isinstance(newest, str) and newest != self.version()
+        if not isinstance(newest, str):
+            return False
+        self.newest, self.problem = newest, ""
+        return newest != self.version()
 
     def version(self) -> str:
-        try:
-            return self._run([self.program, "--version"], CHECK_SECONDS).decode().split()[0]
-        except (OSError, subprocess.SubprocessError, IndexError):
-            return ""
+        if not self._version and self.installed():
+            try:
+                self._version = self._run([self.program, "--version"], CHECK_SECONDS).decode().split()[0]
+            except (OSError, subprocess.SubprocessError, IndexError):
+                pass
+        return self._version
+
+    def versions(self) -> dict:
+        """This starts nothing, except the first time."""
+        busy = self._updating.locked()
+        return {"version": self.version(), "newest": self.newest, "busy": busy, "problem": "" if busy else self.problem,
+                "progress": self.progress() if self.installing else None}
+
+    def update(self) -> dict:
+        """Look now instead of at the next hour. The login is in another folder, so it stays."""
+        threading.Thread(target=self.look_for_update, daemon=True).start()
+        return {}
 
     # Running
 
@@ -478,7 +505,7 @@ class Server:
             claude.ask(request, connection)
         elif action == "finish_login":
             _send(connection, claude.finish_login(request.get("code") or ""))
-        elif action in ("status", "start_login", "cancel_login", "sign_out", "models", "usage"):
+        elif action in ("status", "start_login", "cancel_login", "sign_out", "models", "usage", "versions", "update"):
             _send(connection, getattr(claude, action)())
         else:
             raise Problem("Unknown request.", 400)

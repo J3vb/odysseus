@@ -36,6 +36,13 @@ def _ask(action: str, **more) -> dict:
         raise HTTPException(status, str(problem)) from problem
 
 
+def _models() -> list[str]:
+    try:
+        return client.current_models()
+    except client.ClaudeProblem as problem:
+        raise HTTPException(502, str(problem)) from problem
+
+
 def _is_of_anthropic(url: str) -> bool:
     try:
         parts = urlsplit(url)
@@ -52,7 +59,7 @@ def _own_endpoint(db, owner: str | None) -> ModelEndpoint | None:
 
 def connect(owner: str | None) -> dict:
     """Make the endpoint with the models, or refresh the one that is there. Claude Code has to be signed in."""
-    models = client.model_ids(_ask("models").get("models") or [])
+    models = _models()
     with SessionLocal() as db:
         row = _own_endpoint(db, owner)
         if row is None:
@@ -63,7 +70,7 @@ def connect(owner: str | None) -> dict:
         row.supports_tools = False
         row.model_type = "llm"
         row.endpoint_kind = "api"
-        row.model_refresh_mode = "manual"
+        row.model_refresh_mode = "auto"
         row.cached_models = json.dumps(models)
         db.commit()
         return {"id": row.id, "name": row.name, "base_url": row.base_url, "models": models}
@@ -96,6 +103,22 @@ def setup_claude_subscription_routes(start_container: Callable[[], None] | None 
     @router.get("")
     def get_status() -> dict:
         return _ask("status")
+
+    @router.get("/version")
+    def get_version() -> dict:
+        return _ask("versions")
+
+    @router.post("/update")
+    def update() -> dict:
+        """Look for a newer Claude Code and install it. The login stays."""
+        return _ask("update")
+
+    @router.post("/models")
+    def refresh_models(request: Request) -> dict:
+        """After an update there can be new models."""
+        if not _ask("status").get("signed_in"):
+            raise HTTPException(409, "Claude is signed out.")
+        return {"endpoint": connect(owner_of(request))}
 
     @router.post("/login")
     def start_login(request: Request, again: bool = False, waiting: bool = False) -> dict:

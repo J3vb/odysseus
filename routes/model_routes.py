@@ -927,6 +927,10 @@ def _is_google_api_base(base_url: str) -> bool:
 def _normalize_endpoint_refresh_mode(value: Any, endpoint_kind: str = "auto", base_url: str = "") -> str:
     if not str(value or "").strip() and _is_google_api_base(base_url):
         return "manual"
+    from src.claude_code.client import is_claude_subscription
+    if is_claude_subscription(base_url) and str(value or "").strip().lower() != "disabled":
+        # An update of Claude Code brings new models. The first connections were saved as manual.
+        return "auto"
     return _normalize_refresh_mode(value, endpoint_kind)
 
 
@@ -1025,8 +1029,8 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
     if provider == "claude-subscription":
         from src.claude_code import client
         try:
-            return client.model_ids(client.ask_container("models")["models"]) if client.is_ready() else []
-        except (client.ClaudeProblem, KeyError):
+            return client.current_models() if client.is_ready() else []
+        except client.ClaudeProblem:
             return []
     if provider == "featherless" or _host_match(base, "featherless.ai"):
         return []
@@ -1718,6 +1722,11 @@ def setup_model_routes(model_discovery):
                     if m not in curated:
                         curated.append(m)
                 models_metadata = {}
+                if is_claude_subscription(ep.base_url):
+                    from src.claude_code.client import shown_names
+                    shown = shown_names()
+                else:
+                    shown = {}
                 from src.chatgpt_subscription import get_chatgpt_model_metadata
                 for mid in list(curated) + list(extra):
                     meta = get_chatgpt_model_metadata(mid)
@@ -1728,9 +1737,9 @@ def setup_model_routes(model_discovery):
                     "port": 0,
                     "url": chat_url,
                     "models": curated,
-                    "models_display": [_model_display_name(mid) for mid in curated],
+                    "models_display": [shown.get(mid) or _model_display_name(mid) for mid in curated],
                     "models_extra": extra,
-                    "models_extra_display": [_model_display_name(mid) for mid in extra],
+                    "models_extra_display": [shown.get(mid) or _model_display_name(mid) for mid in extra],
                     "endpoint_id": ep.id,
                     "endpoint_name": ep.name,
                     "category": category,
