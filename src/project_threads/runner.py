@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, code_rules, context, git_view, library, memory, models, recap, threads_view
+from . import code_folders, code_rules, context, gallery, git_view, library, memory, models, recap, threads_view
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
@@ -473,6 +473,7 @@ class Runner:
             chat = self.store.get_chat(chat_id)
             if chat is None:
                 return
+            await asyncio.to_thread(gallery.bring_in, self.store.folder)
             if self.is_working(chat_id):
                 raise Busy("This thread does not stop yet. Try again in a moment.")
             self.store.delete_thread(chat_id)
@@ -520,6 +521,7 @@ class Runner:
             for path in sorted({folder["repo_path"] for folder in self.store.code_folders(project, also_removed=True)}):
                 await locks.enter_async_context(self.lock({"repo_path": path}))
             empty = await self.has_no_code(project)
+            await asyncio.to_thread(gallery.bring_in, self.store.folder)
             if self._busy_chats(project["id"]):
                 raise Busy("A thread of this project does not stop yet. Try again in a moment.")
             chats = self.store.list_chats(project["id"])

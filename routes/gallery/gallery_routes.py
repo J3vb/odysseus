@@ -1,5 +1,6 @@
 """Gallery routes — browsable library for photos and AI-generated images."""
 
+import asyncio
 import os
 import base64
 import hashlib
@@ -22,6 +23,7 @@ from src.upload_limits import (
 )
 from src.constants import GENERATED_IMAGES_DIR
 from src.path_confinement import confine
+from src.project_threads import gallery as project_gallery
 from src.optional_deps import patch_realesrgan_torchvision_compat
 
 from routes.gallery.gallery_helpers import (
@@ -231,7 +233,10 @@ GALLERY_IMAGE_DIR = Path(GENERATED_IMAGES_DIR)
 
 
 def _gallery_image_path(filename: str) -> Path:
-    """Resolve a stored gallery filename without leaving generated_images."""
+    """Resolve a stored gallery filename without leaving generated_images, or the gallery folder of the projects."""
+    from_project = project_gallery.path_of(filename)
+    if from_project:
+        return from_project
     if not isinstance(filename, str):
         raise HTTPException(400, "Unsafe gallery filename")
     safe_name = _sanitize_gallery_filename(filename)
@@ -466,7 +471,8 @@ def setup_gallery_routes() -> APIRouter:
             content = await read_upload_limited(file, GALLERY_UPLOAD_MAX_BYTES, "Gallery replacement")
             GALLERY_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
             img_path = _gallery_image_path(img.filename)
-            img_path.write_bytes(content)
+            project_gallery.write_apart(img_path, content)
+            img.project_file_name = None  # a newer version from its thread must not replace this edit
 
             # Refresh dimensions in case the editor resized the canvas.
             # updated_at auto-bumps via TimestampMixin's onupdate hook.
@@ -562,7 +568,8 @@ def setup_gallery_routes() -> APIRouter:
                     fmt = "PNG"
                 rotated.save(buf, format=fmt, **save_kwargs)
                 content = buf.getvalue()
-                img_path.write_bytes(content)
+                project_gallery.write_apart(img_path, content)
+                img.project_file_name = None
                 img.file_hash = hashlib.sha256(content).hexdigest()
                 img.file_size = len(content)
                 img.width, img.height = rotated.size
@@ -692,6 +699,7 @@ def setup_gallery_routes() -> APIRouter:
         tag: Optional[str] = Query(None),
         model: Optional[str] = Query(None),
         album: Optional[str] = Query(None),
+        project: Optional[str] = Query(None, max_length=64),
         favorites: bool = Query(False),
         sort: str = Query("recent"),
         seed: Optional[int] = Query(None),
@@ -699,6 +707,8 @@ def setup_gallery_routes() -> APIRouter:
         limit: int = Query(24, ge=1, le=100),
     ) -> Dict[str, Any]:
         user = get_current_user(request)
+        if offset == 0:
+            await asyncio.to_thread(project_gallery.bring_in)
         db = SessionLocal()
         try:
             # Distinct tags for filter UI
@@ -722,6 +732,14 @@ def setup_gallery_routes() -> APIRouter:
             model_rows = model_q.distinct().all()
             all_models = sorted([m for (m,) in model_rows if m])
 
+            # Projects for filter UI
+            project_q = db.query(GalleryImage.project_id, GalleryImage.project_name).filter(
+                GalleryImage.is_active == True, GalleryImage.project_id != None
+            )
+            project_rows = _owner_filter(project_q, user).distinct().all()
+            all_projects = sorted(({"id": key, "name": name or ""} for key, name in project_rows),
+                                  key=lambda item: item["name"].lower())
+
             # Base query with left join to sessions for session_name
             q = (
                 db.query(GalleryImage, DbSession.name)
@@ -730,7 +748,7 @@ def setup_gallery_routes() -> APIRouter:
             )
             q = _owner_filter(q, user)
 
-            # Search filter (prompt + tags + ai_tags)
+            # Search filter (prompt + tags + ai_tags + where a project picture comes from)
             if search:
                 term = f"%{search}%"
                 from sqlalchemy import or_
@@ -738,6 +756,9 @@ def setup_gallery_routes() -> APIRouter:
                     GalleryImage.prompt.ilike(term),
                     GalleryImage.tags.ilike(term),
                     GalleryImage.ai_tags.ilike(term),
+                    GalleryImage.project_name.ilike(term),
+                    GalleryImage.project_thread.ilike(term),
+                    GalleryImage.project_text.ilike(term),
                 ))
 
             # Tag filter. The UI stacks multiple tag pills by passing them
@@ -761,6 +782,10 @@ def setup_gallery_routes() -> APIRouter:
             # Album filter
             if album:
                 q = q.filter(GalleryImage.album_id == album)
+
+            # Project filter
+            if project:
+                q = q.filter(GalleryImage.project_id == project)
 
             # Favorites filter
             if favorites:
@@ -815,6 +840,7 @@ def setup_gallery_routes() -> APIRouter:
                 "total_tagged": total_tagged,
                 "tags": sorted(all_tags),
                 "models": all_models,
+                "projects": all_projects,
             }
         except Exception:
             logger.exception("Failed to fetch gallery library")
