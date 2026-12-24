@@ -40,6 +40,19 @@ services:
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_HTTPS_PORT:-7012}:7012"
     volumes:
+      # Docker mounts these folders by their name in data/, also for the containers below. The container could replace
+      # one by a link to another place on this computer, and get that place at its next start. A folder that is a mount
+      # itself cannot be moved or removed from inside. project_threads/threads cannot have one, because git data moves
+      # from there to project_threads/gits; scripts/odysseus_update.py checks that one.
+      - ${APP_DATA_DIR:-./data}/ssh:/app/data/ssh
+      - ${APP_DATA_DIR:-./data}/huggingface:/app/data/huggingface
+      - ${APP_DATA_DIR:-./data}/local:/app/data/local
+      - ${APP_DATA_DIR:-./data}/project_threads:/app/data/project_threads
+      - ${APP_DATA_DIR:-./data}/project_threads/run:/app/data/project_threads/run
+      - ${APP_DATA_DIR:-./data}/project_threads/run/offline:/app/data/project_threads/run/offline
+      - ${APP_DATA_DIR:-./data}/project_threads/run/online:/app/data/project_threads/run/online
+      - ${APP_DATA_DIR:-./data}/project_threads/run/home:/app/data/project_threads/run/home
+      - ${APP_DATA_DIR:-./data}/project_threads/run/gate:/app/data/project_threads/run/gate
       - ./src/agent_loop.py:/app/src/agent_loop.py:ro
       - ./src/llm_core.py:/app/src/llm_core.py:ro
       - ./src/chat_processor.py:/app/src/chat_processor.py:ro
