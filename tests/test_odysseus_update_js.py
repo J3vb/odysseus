@@ -95,7 +95,12 @@ def test_a_failed_update_shows_what_went_wrong_and_no_html_of_others():
     html = ask(f"(state = {json.dumps({'run': run})}, failedView())")
     assert "keeps trying" in html and "<img" not in html and "&#60;img" in html
     run = {**OLD, "status": "failed", "message": "restored"}
-    assert "Your data is as it was before" in ask(f"(state = {json.dumps({'run': run})}, failedView())")
+    html = ask(f"(state = {json.dumps({'run': run})}, failedView())")
+    assert "Your data is as it was before" in html and "interrupted" not in html
+    run["kept"] = "/backups/kept-1.tar"
+    assert "a copy is in <code>/backups/kept-1.tar</code>" in ask(f"(state = {json.dumps({'run': run})}, failedView())")
+    run["kept"] = "failed"
+    assert "could not be kept" in ask(f"(state = {json.dumps({'run': run})}, failedView())")
 
 
 def test_the_steps_are_in_the_order_of_the_updater():

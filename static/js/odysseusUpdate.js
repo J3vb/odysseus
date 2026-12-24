@@ -153,12 +153,19 @@ function doneView() {
     + buttons(button('Close', 'close', true));
 }
 
+function keptNote(kept) {
+  if (!kept) return '';
+  return kept === 'failed'
+    ? '<p>The update was interrupted. Anything you did in Odysseus after that could not be kept.</p>'
+    : `<p>The update was interrupted. Anything you did in Odysseus after that is not in your data now, but a copy is in <code>${safe(kept)}</code>.</p>`;
+}
+
 function failedView() {
   const run = state.run ?? {};
   const back = run.action === 'rollback';
   const restored = run.message === 'restored';
   const text = restored
-    ? `<p>Odysseus did not start with the ${back ? 'previous' : 'new'} version, so ${back ? 'the version you had' : 'your previous version'} is running again. Your data is as it was before.</p>${back ? '' : dim('This update is skipped until there is a newer one.')}`
+    ? `<p>Odysseus did not start with the ${back ? 'previous' : 'new'} version, so ${back ? 'the version you had' : 'your previous version'} is running again. Your data is as it was before.</p>${keptNote(run.kept)}${back ? '' : dim('This update is skipped until there is a newer one.')}`
     : `<p>${safe(run.message || 'Something went wrong.')}</p>${run.status === 'recovery_needed' ? dim('Odysseus Companion keeps trying. "Check now" in Settings, System, Updates does it right away.') : ''}`;
   return heading(ICONS.failed, back ? 'Going back did not work' : 'The update did not work') + text
     + buttons(button('Show log', 'log'), button('Close', 'close', true));

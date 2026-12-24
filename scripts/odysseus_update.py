@@ -401,6 +401,8 @@ class Updater:
             "undoing": False,
             "putting_back": False,
             "restored": False,
+            # Where the data of an undone version is, or "failed" when it could not be kept.
+            "kept": "",
             "from_outside": False,
             "started_at": time.time(),
             "finished_at": None,
@@ -759,8 +761,10 @@ class Updater:
             self.copy_data(run["image"], name)
         except (UpdateError, OSError) as error:
             self.note(f"The data of the new version was not kept: {error}")
+            run["kept"] = "failed"
             return
-        self.note(f"The data of the new version is in {self.backups / name}")
+        run["kept"] = str(self.backups / name)
+        self.note(f"The data of the new version is in {run['kept']}")
         for old in sorted(self.backups.glob("kept-*.tar"))[:-1]:
             self.remove_backup(old.name)
 

@@ -525,9 +525,11 @@ def test_work_in_a_version_that_is_undone_after_a_shutdown_is_kept(world):
     world.breaks("compose exec")
     world.do("check")
     world.works_again()
-    assert world.do("check")["run"]["message"] == "restored"
+    run = world.do("check")["run"]
+    assert run["message"] == "restored"
     assert "new work" not in world.chats()
     (kept,) = world.kept("kept")
+    assert run["kept"] == str(world.backups / kept)
     with tarfile.open(world.backups / kept) as archive:
         assert b"new work" in archive.extractfile("./chats.txt").read()
 
