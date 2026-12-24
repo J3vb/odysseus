@@ -217,6 +217,7 @@ async def test_model_that_keeps_asking_or_working_is_stopped(school, monkeypatch
     async def never(name, which, step, messages):
         if name == "add":
             return [call("ask_user", question=f"Is {step} right?", options=["Yes", "No"])]
+        await asyncio.sleep(0.1)  # else a fast computer gets to the most steps of a thread before the time is over
         return [call("read_file", path="app.py", first_line=step + 1)]
 
     monkeypatch.setattr(exam_runner, "MAX_SECONDS", 2)
