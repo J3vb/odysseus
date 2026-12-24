@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import select
 import shutil
@@ -74,6 +75,7 @@ class Claude:
         self._program = program
         self.problem = ""
         self.installing = False
+        self._expected_bytes = 0
         self._changing = threading.Lock()
         self._login: subprocess.Popen | None = None
         self._slots = threading.BoundedSemaphore(AT_ONCE)
@@ -95,6 +97,7 @@ class Claude:
             shutil.rmtree(new, ignore_errors=True)
             os.makedirs(new)
             cache = os.path.join(self.home, "npm")
+            self._expected_bytes = self._size_of_newest(cache)
             self._run(["npm", "install", "--prefix", new, "--cache", cache, "--no-audit", "--no-fund",
                        "--loglevel=error", f"{PACKAGE}@latest"], 15 * 60)
             shutil.rmtree(cache, ignore_errors=True)
@@ -113,6 +116,31 @@ class Claude:
             print(f"Claude Code was not installed: {self.problem}", flush=True)
         finally:
             self.installing = False
+
+    def _size_of_newest(self, cache: str) -> int:
+        """How many bytes the program takes on this kind of computer, or 0 when that is not known."""
+        kind = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+        try:
+            said = self._run(["npm", "view", f"{PACKAGE}-linux-{kind}@latest", "dist.unpackedSize", "--json",
+                              "--silent", "--cache", cache], CHECK_SECONDS)
+            size = json.loads(said)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 0
+        return size if type(size) is int and size > 0 else 0
+
+    def progress(self) -> int | None:
+        """How much of the first download is there, in percent. npm unpacks while it downloads."""
+        if not self._expected_bytes:
+            return None
+        there = 0
+        for folder, _, names in os.walk(os.path.join(self.home, "app.new")):
+            for name in names:
+                try:
+                    there += os.lstat(os.path.join(folder, name)).st_size
+                except OSError:
+                    pass
+        # It still has to be put in place and tried after this, so it is never quite done here.
+        return min(99, 100 * there // self._expected_bytes)
 
     def keep_installed(self) -> None:
         while True:
@@ -182,8 +210,10 @@ class Claude:
 
     def status(self) -> dict:
         state = {"installed": self.installed(), "installing": self.installing, "problem": self.problem,
-                 "signed_in": False, "email": "", "plan": "", "login_expires_at": None}
-        return {**state, **self.account()} if state["installed"] else state
+                 "progress": None, "signed_in": False, "email": "", "plan": "", "login_expires_at": None}
+        if state["installed"]:
+            return {**state, **self.account()}
+        return {**state, "progress": self.progress() if self.installing else None}
 
     def start_login(self) -> dict:
         """Claude Code makes the address of the page of Anthropic and waits for the code from that page."""

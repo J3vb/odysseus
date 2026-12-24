@@ -38,11 +38,11 @@ function _make(tag, className, text) {
   return node;
 }
 
-const _ASK_AGAIN_MS = 3000;
+const _ASK_AGAIN_MS = 1500;
 const _BUSY = {
   starting: { step: 'Starting...', text: 'Starting Claude Code. This can take a minute.', limit: 3 * 60 * 1000,
     late: 'Claude Code did not start. Look in Settings, System, Updates for what went wrong.' },
-  installing: { step: 'Downloading...', text: 'Downloading Claude Code, about 300 MB. This happens only once.', limit: 20 * 60 * 1000,
+  installing: { step: 'Downloading...', text: 'Downloading Claude Code. This happens only once.', limit: 20 * 60 * 1000,
     late: 'Claude Code is still downloading. Try again later.' },
 };
 
@@ -60,7 +60,14 @@ async function _askLogin(place, again, onStep) {
   const cancel = _make('button', 'admin-btn-sm', 'Cancel');
   cancel.type = 'button';
   row.append(text, cancel);
-  panel.append(row);
+  const bar = _make('div', 'adm-chatgpt-usage-bar');
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', 'Download of Claude Code');
+  const fill = _make('span', 'adm-chatgpt-usage-fill');
+  fill.style.background = 'var(--accent, var(--red))';
+  bar.append(fill);
+  bar.hidden = true;
+  panel.append(row, bar);
   place.className = '';
   place.replaceChildren(panel);
   let canceled = false;
@@ -73,8 +80,15 @@ async function _askLogin(place, again, onStep) {
     if (answer.wait !== busy) {
       busy = answer.wait;
       since = Date.now();
-      text.textContent = _BUSY[busy].text;
       onStep(_BUSY[busy].step);
+    }
+    const percent = answer.progress;
+    const isKnown = Number.isFinite(percent);
+    text.textContent = _BUSY[busy].text + (isKnown ? ` ${percent}%` : '');
+    bar.hidden = !isKnown;
+    if (isKnown) {
+      fill.style.width = `${percent}%`;
+      bar.setAttribute('aria-valuenow', percent);
     }
     if (Date.now() - since > _BUSY[busy].limit) throw new Error(_BUSY[busy].late);
     await new Promise(resolve => { wake = resolve; setTimeout(resolve, _ASK_AGAIN_MS); });

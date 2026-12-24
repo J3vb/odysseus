@@ -236,7 +236,14 @@ def test_a_model_cannot_use_these_routes(claude, db):
 
 def test_a_missing_or_failed_install_is_told(claude, web):
     claude.claude._program = str(claude.folder / "gone")
-    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing"}
+    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing", "progress": None}
+    claude.claude.installing, claude.claude._expected_bytes = True, 1000
+    half = os.path.join(claude.claude.home, "app.new")
+    os.makedirs(half)
+    with open(os.path.join(half, "part"), "wb") as file:
+        file.write(b"x" * 420)
+    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing", "progress": 42}
+    claude.claude.installing = False
     claude.claude.problem = "no network"
     assert "no network" in web.post("/api/claude-subscription/login").json()["detail"]
 

@@ -107,7 +107,7 @@ def setup_claude_subscription_routes(start_container: Callable[[], None] | None 
         if not state["installed"]:
             if state["problem"] and not state["installing"]:
                 raise HTTPException(503, f"Claude Code could not be installed: {state['problem']}")
-            return {"wait": "installing"}
+            return {"wait": "installing", "progress": state.get("progress")}
         if state["signed_in"] and not again:
             return {"endpoint": connect(owner_of(request))}
         url = _ask("start_login")["url"]
