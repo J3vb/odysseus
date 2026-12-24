@@ -63,6 +63,12 @@ _WIDER = {
     CONNECTION: "It can then read through this connection at once. Before it changes something there, you get a question.",
 }
 
+_CLOUD = {
+    models.SUBSCRIPTION: "This model runs in the cloud, through {endpoint}. What this chat reads goes there, and it counts for the limits of your subscription.",
+    models.API: "This model runs in the cloud, through {endpoint}. What this chat reads goes there, and you pay for every step. There is no spending limit in Odysseus.",
+}
+_MOST_MODELS = 40
+
 _READ = _schema("read_settings", "Show the settings that you can change, the models to choose from, the scheduled tasks with their id, and the "
                 "date and time now. Use it before you change something.", {}, ())
 _CANCEL = _schema("cancel_schedule", "Remove a scheduled task. Only when the user asks for it.", {
@@ -202,6 +208,8 @@ class OwnSettings:
             name = label[0].lower() + label[1:] if key == CONNECTION else label
             check(f"Turn on {name}?", _WIDER[key].format(branch=code["base_branch"] if key == "auto_merge" else ""),
                         True, "Turn it on", "Leave it off")
+        elif kind == _MODEL and (cloud := self._cloud(project, new if new[1] else [project["thread_endpoint_id"], project["thread_model"]])):
+            check(f"Use {cloud['model']}? {label}", _CLOUD[cloud["where"]].format(endpoint=cloud["endpoint"]), True, "Use it", "Leave it as it is")
         elif key == "instructions":
             check("Change the instructions of this project?", _WIDER[key].format(new=new or "none"), True)
         else:
@@ -240,8 +248,21 @@ class OwnSettings:
             item for item in known if value and value.casefold() in item["model"].casefold()]
         # The same model can be on two servers. The first one is the one that the page shows first.
         if len({item["model"] for item in found}) != 1:
-            raise ToolError("Choose one of these models: " + (", ".join(dict.fromkeys(item["model"] for item in known)) or "none is available"))
+            raise ToolError("Choose one of these models: " + (OwnSettings._names(project) or "none is available"))
         return [found[0]["endpoint_id"], found[0]["model"]]
+
+    @staticmethod
+    def _cloud(project: dict, chosen: list[str]) -> Optional[dict]:
+        return next((item for item in models.list_models(project["owner"])
+                     if [item["endpoint_id"], item["model"]] == chosen and item["where"] != models.LOCAL), None)
+
+    @staticmethod
+    def _names(project: dict) -> str:
+        """All local models. Some servers in the cloud have hundreds, and the names are only there to choose from."""
+        known = models.list_models(project["owner"])
+        names = list(dict.fromkeys(item["model"] for item in sorted(known, key=lambda item: item["where"] != models.LOCAL)))
+        most = max(_MOST_MODELS, sum(item["where"] == models.LOCAL for item in known))
+        return ", ".join(names[:most]) + (f" and {len(names) - most} more in the cloud" if len(names) > most else "")
 
     def _connection(self, chat: dict, name: Any) -> tuple[str, str]:
         shown = self._runner.connections.shown(chat)
@@ -393,7 +414,7 @@ class OwnSettings:
                 value = self._get(project, chat, kind, key, "")
                 shown = "from the project" if kind == _MODEL and chat["kind"] == "thread" and not value[1] else self._shown(kind, value)
             lines.append(f"{name}: {shown}")
-        lines.append("Models: " + (", ".join(dict.fromkeys(item["model"] for item in models.list_models(project["owner"]))) or "none"))
+        lines.append("Models: " + (self._names(project) or "none"))
         plans = [item for item in self._store.list_schedules(project["id"]) if chat["kind"] == "main" or item["target"] == THREAD + chat["id"]]
         lines += [f"Scheduled task {item['id']}: {title_of(item['task'])}. {when_text(item)}{'' if item['is_on'] else ', switched off'}"
                   for item in plans] or ["Scheduled tasks: none"]

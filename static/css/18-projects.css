@@ -532,6 +532,7 @@ body.projects-open .chat-container { display: none; }
 }
 textarea.projects-field-input { resize: vertical; }
 select.projects-field-input { height: 38px; padding-top: 0; padding-bottom: 0; }
+.projects-model-note { opacity: 0.72; font-size: 12px; }
 
 .projects-note { max-height: 65vh; padding: 8px 20px; overflow-y: auto; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
 .projects-note-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

@@ -1,4 +1,4 @@
-"""Local models that projects may use."""
+"""The models that the dashboard and the projects can use: local ones, a subscription, and cloud models with an API key."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -6,6 +6,9 @@ from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
 from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal, is_local_endpoint
+
+
+LOCAL, SUBSCRIPTION, API = "local", "subscription", "api"
 
 
 class ModelUnavailable(RuntimeError):
@@ -17,6 +20,9 @@ class ModelTarget:
     url: str
     model: str
     headers: dict = field(repr=False)
+    is_local: bool = True
+    text_tools: bool = False  # it only takes text, see text_tools.py
+    sees: bool = True
 
 
 def is_local(base_url: str, kind: Optional[str]) -> bool:
@@ -31,40 +37,95 @@ def is_local(base_url: str, kind: Optional[str]) -> bool:
     return host in _LOCAL_HOSTS or _is_private_ip_literal(host) or _in_tailscale_range(host)
 
 
-def _endpoints(db, owner: str):
+def _where(row) -> str:
+    if is_local(row.base_url, row.endpoint_kind):
+        return LOCAL
+    from src.copilot import is_copilot_base
+    from src.model_pricing import is_subscription_endpoint
+    return SUBSCRIPTION if is_subscription_endpoint(row.base_url) or is_copilot_base(row.base_url or "") else API
+
+
+def _endpoints(db, owner: str) -> list:
+    """Local servers first. A subscription is only for the user who signed in."""
     from core.database import ModelEndpoint
     from src.auth_helpers import owner_filter
+    from src.model_pricing import is_subscription_endpoint
 
     query = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled.is_(True))
-    return [row for row in owner_filter(query, ModelEndpoint, owner).order_by(ModelEndpoint.name).all()
-            if (row.model_type or "llm") == "llm" and is_local(row.base_url, row.endpoint_kind)]
+    rows = [row for row in owner_filter(query, ModelEndpoint, owner).order_by(ModelEndpoint.name).all()
+            if (row.model_type or "llm") == "llm"
+            and (not is_subscription_endpoint(row.base_url) or (row.owner or "") == (owner or ""))]
+    return sorted(rows, key=lambda row: (LOCAL, SUBSCRIPTION, API).index(_where(row)))
+
+
+def _names(row, where: str) -> list[str]:
+    """The same models as in the list of a normal chat."""
+    from routes.model_routes import _effective_endpoint_kind, _picker_models_for_endpoint, _visible_models
+
+    if where == LOCAL:
+        return _visible_models(row.cached_models, row.hidden_models, row.pinned_models)
+    return _picker_models_for_endpoint(row, row.base_url, _effective_endpoint_kind(row, row.base_url))[0]
 
 
 def list_models(owner: str) -> list[dict]:
     """The models to choose from. With thinks, llm_core can switch the thinking of the model on and off."""
     from core.database import SessionLocal
-    from routes.model_routes import _visible_models
     from src.llm_core import _supports_thinking
 
     with SessionLocal() as db:
-        return [{"endpoint_id": row.id, "endpoint": row.name, "model": model,
+        return [{"endpoint_id": row.id, "endpoint": row.name, "model": model, "where": where,
                  "thinks": _supports_thinking(model) and is_local_endpoint(row.base_url)}
-                for row in _endpoints(db, owner)
-                for model in _visible_models(row.cached_models, row.hidden_models, row.pinned_models)]
+                for row in _endpoints(db, owner) for where in (_where(row),) for model in _names(row, where)]
+
+
+def is_cloud(endpoint_id: str) -> bool:
+    from core.database import ModelEndpoint, SessionLocal
+
+    with SessionLocal() as db:
+        row = db.get(ModelEndpoint, endpoint_id) if endpoint_id else None
+        return row is not None and _where(row) != LOCAL
 
 
 def resolve(owner: str, endpoint_id: str, model: str) -> ModelTarget:
     from core.database import SessionLocal
+    from src.chatgpt_subscription import ChatGPTSubscriptionError, is_chatgpt_subscription_base
     from src.endpoint_resolver import build_chat_url, build_headers, resolve_endpoint_runtime
+    from src.model_pricing import is_subscription_endpoint
 
     if not endpoint_id or not model:
         raise ModelUnavailable("Choose a model in the project settings first")
     with SessionLocal() as db:
         row = next((row for row in _endpoints(db, owner) if row.id == endpoint_id), None)
         if row is None:
-            raise ModelUnavailable("The chosen model server is gone, switched off or not local")
-        base, api_key = resolve_endpoint_runtime(row, owner=owner or None)
-        return ModelTarget(build_chat_url(base), model, build_headers(api_key, base))
+            raise ModelUnavailable("The chosen model server is gone or switched off")
+        try:
+            base, api_key = resolve_endpoint_runtime(row, owner=owner or None)
+        except ChatGPTSubscriptionError as exc:
+            raise ModelUnavailable(str(exc)) from exc
+        local = _where(row) == LOCAL
+        return ModelTarget(build_chat_url(base), model, build_headers(api_key, base), local,
+                           text_tools=not local and (is_subscription_endpoint(base) or row.supports_tools is False),
+                           sees=not is_chatgpt_subscription_base(base))
+
+
+def wants_thoughts(target: ModelTarget) -> bool:
+    """DeepSeek refuses a chat in which its thoughts before a tool call are missing."""
+    return not target.is_local and "deepseek" in target.model.lower()
+
+
+def for_target(target: ModelTarget, messages: list[dict]) -> list[dict]:
+    """Some cloud models want back what they sent along with a tool call. Others can refuse to get that."""
+    result = []
+    for message in messages:
+        if message.get("tool_calls"):
+            message = dict(message)
+            thoughts = message.pop("reasoning_content", "")
+            if wants_thoughts(target):
+                message["reasoning_content"] = thoughts
+            if "gemini" not in target.model.lower():
+                message["tool_calls"] = [{key: value for key, value in call.items() if key != "extra_content"} for call in message["tool_calls"]]
+        result.append(message)
+    return result
 
 
 def known_secrets() -> tuple[str, ...]:

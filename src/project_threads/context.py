@@ -203,6 +203,8 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
             if meta.get("tool_calls"):
                 entry["tool_calls"] = meta["tool_calls"]
                 entry["content"] = message["content"] or None
+                if meta.get("reasoning"):
+                    entry["reasoning_content"] = meta["reasoning"]
                 open_calls.extend(call["id"] for call in meta["tool_calls"])
             result.append(entry)
     close_calls()

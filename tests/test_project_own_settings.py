@@ -21,7 +21,7 @@ def said(text):
 def app(setup, monkeypatch):  # noqa: F811
     runner, project, fake = setup
     monkeypatch.setattr(models, "list_models", lambda owner: [
-        {"endpoint_id": "e1", "endpoint": "Laptop", "model": name, "thinks": True} for name in ("Qwen4-35B", "Qwen4-4B")])
+        {"endpoint_id": "e1", "endpoint": "Laptop", "model": name, "where": "local", "thinks": True} for name in ("Qwen4-35B", "Qwen4-4B")])
     monkeypatch.setattr(runner.connections.servers, "list", lambda: [])
     runner.schedules._now = lambda: WEDNESDAY
     runner.store.update_project(project["id"], zone="Europe/Brussels")

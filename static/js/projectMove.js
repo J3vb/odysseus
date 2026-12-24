@@ -44,10 +44,10 @@ function place(menu, from, list) {
   menu.style.top = `${highest(from.top)}px`;
 }
 
-// A new project uses the model of the chat, when Projects can use that one too.
+// A new project uses the model of the chat when it is a local one. A cloud model for all threads is a choice for the settings.
 async function create(name, session) {
   const { models } = await api(`${API}/models`);
-  const same = models.filter(item => item.model === session.model);
+  const same = models.filter(item => item.model === session.model && item.where === 'local');
   const { endpoint_id = '', model = '' } = same.find(item => item.endpoint_id === session.endpoint_id) || same[0] || {};
   return (await api(`${API}/projects`, { name, endpoint_id, model })).id;
 }

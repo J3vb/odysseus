@@ -595,7 +595,7 @@ export class ProjectVoice {
     }, label));
     const news = h('input', { type: 'checkbox', checked: settings.news, 'data-key': 'news', onchange: () => this.change({ news: news.checked }) });
     this.settings.replaceChildren(
-      h('div', {}, h('h2', {}, 'Talk with your projects'), h('p', {}, 'Everything runs on your own laptop. What you say never goes to the cloud.')),
+      h('div', {}, h('h2', {}, 'Talk with your projects'), h('p', {}, 'Listening and speaking run on your own laptop. When the main chat uses a cloud model, your wishes go there as text.')),
       h('div', { class: 'voice-part', role: 'radiogroup', 'aria-label': 'Choose a voice' }, h('strong', {}, 'Choose a voice'), voices),
       h('div', { class: 'voice-part' }, h('strong', {}, 'Answer after I stop talking'),
         h('span', { class: 'projects-muted' }, 'Choose a longer pause when you like to think while you talk.'),

@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
-from . import code_folders, code_rules, context, git_view, library, memory, models, recap, threads_view
+from . import code_folders, code_rules, context, git_view, library, memory, models, recap, text_tools, threads_view
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
@@ -60,6 +60,9 @@ _NO_PICTURES = re.compile(r"mmproj|image input|image_url|multimodal|(support|acc
 _LOG_CHARS = 2_000
 _SUMMARY_CHARS = 240
 _UNKNOWN_CONTEXT = 16_000
+# Every step sends the whole chat again. That uses up a subscription or costs money, so a cloud model gets no more than this.
+_CLOUD_CONTEXT = 128_000
+CLOUD_ANSWER_TOKENS = 16_000  # the thoughts of the model count too
 PULL_STATES = {
     "testing": "its tests run on GitHub", "green": "tests are green, the user can merge it",
     "landing": "tests are green, it merges by itself", "red": "tests are red, the thread is repairing it",
@@ -134,9 +137,22 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
                 continue
             if is_error or "error" in data:
                 error = str(data.get("error") or data.get("text") or "The model server gave an error")
-                away = data.get("status") == 503 or error in _CUT_OFF
+                away = data.get("status") in (503, 529) or error in _CUT_OFF
                 raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
             yield data
+
+
+def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict], tools: list[dict], session_id: str,
+              thinking: str, **more) -> AsyncIterator[dict]:
+    """The events of one answer, the same for every kind of model."""
+    if not target.is_local:
+        more.pop("on_prompt_progress", None)
+    code = text_tools.code_of(session_id)
+    messages = text_tools.to_text(messages, tools, code) if target.text_tools else models.for_target(target, messages)
+    # Only llm_core with a local model knows how to switch the thinking. A cloud model does what it does by itself.
+    events = _events(stream(target.url, target.model, messages, headers=target.headers, tools=[] if target.text_tools else tools,
+                            session_id=session_id, thinking_mode=thinking if target.is_local else None, **more))
+    return text_tools.read(events, code) if target.text_tools else events
 
 
 class Runner:
@@ -417,14 +433,13 @@ class Runner:
                 stream = self._stream
                 if stream is None:
                     from src.llm_core import stream_llm as stream
-                async for event in _events(stream(
-                        target.url, target.model, recap.question(text, part), temperature=0.2, max_tokens=recap.ANSWER_TOKENS,
-                        headers=target.headers, tools=[], session_id=f"recap-{chat['id']}", thinking_mode="off")):
+                async for event in ask_model(stream, target, recap.question(text, part), [], f"recap-{chat['id']}", "off", temperature=0.2,
+                                             max_tokens=recap.ANSWER_TOKENS if target.is_local else CLOUD_ANSWER_TOKENS):
                     if isinstance(event.get("delta"), str) and not event.get("thinking"):
                         new += event["delta"]
                     elif event.get("type") == "usage":
                         usage = event.get("data") or {}
-                        self.store.add_usage(project["id"], chat["id"], target.model, True, 0,
+                        self.store.add_usage(project["id"], chat["id"], target.model, target.is_local, 0,
                                              usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
                 if not new.strip():
                     raise RunFailed("The model gave no summary")
@@ -665,6 +680,8 @@ class Runner:
             return self._context_window(target)
         from src.model_context import get_context_length_known
         length, known = await asyncio.to_thread(get_context_length_known, target.url, target.model)
+        if not target.is_local:
+            return min(length, _CLOUD_CONTEXT)
         return length if known else _UNKNOWN_CONTEXT
 
     def _target(self, project: dict, chat: dict) -> models.ModelTarget:
@@ -687,7 +704,7 @@ class Runner:
     async def _sizes(self, target: models.ModelTarget) -> tuple[int, int, int]:
         """The context window, the room for an answer and the room for everything else."""
         window = await self._window(target)
-        answer_tokens = min(8192, window // 4)
+        answer_tokens = min(8192 if target.is_local else CLOUD_ANSWER_TOKENS, window // 4)
         return window, answer_tokens, window - answer_tokens - 2500
 
     async def _wait_for_model(self, chat: dict, tries: int) -> None:
@@ -697,7 +714,7 @@ class Runner:
     async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
         kind, chat_id, on_dashboard = chat["kind"], chat["id"], bool(project["is_dashboard"])
         target = await asyncio.to_thread(self._target, project, chat)
-        if on_dashboard:
+        if on_dashboard and target.is_local:
             self.dashboard.first[chat_id] = target.url
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
@@ -784,10 +801,10 @@ class Runner:
                     asked_by = self.last_from_user(chat_id)["meta"].get("from")
                     request = ({**project, "main_thinking": "off"} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
-                        text, calls = await self._ask(*request)
+                        text, thoughts, calls = await self._ask(*request)
                         break
                     except ModelLooped:
-                        text, calls = await self._ask(*request, again=True)
+                        text, thoughts, calls = await self._ask(*request, again=True)
                         break
                     except ModelAway:
                         now = time.monotonic()
@@ -821,7 +838,7 @@ class Runner:
                         answered = True
                         continue
                     return text
-                self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls})
+                self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
             asked = False
             for call in calls:
                 function = call["function"]
@@ -862,6 +879,8 @@ class Runner:
 
     async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
         """The newest pictures of the user, as far as there is room for them."""
+        if not target.sees:
+            return {}
         since = self._blind.get((target.url, target.model))
         if since is not None and time.monotonic() - since < _BLIND_SECONDS:
             return {}
@@ -899,7 +918,7 @@ class Runner:
             await asyncio.sleep(0.3)
 
     async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
-                   schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, list[dict]]:
+                   schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, str, list[dict]]:
         stream = self._stream or (free_stream if project["is_dashboard"] else None)
         if stream is None:
             from src.llm_core import stream_llm as stream
@@ -910,7 +929,7 @@ class Runner:
                     text="", since=time.time())
         if again:
             messages = context.with_note(messages, _LOOP_NOTE)
-        started, text, calls, usage = time.monotonic(), "", [], {}
+        started, text, thoughts, calls, usage = time.monotonic(), "", "", [], {}
         error = ""
 
         def reading(read: int, total: int) -> None:
@@ -918,14 +937,13 @@ class Runner:
                 live["activity"] = f"reading the chat, {min(100, read * 100 // total)}%"
 
         try:
-            async for event in _events(stream(
-                    target.url, target.model, messages, temperature=0.2, max_tokens=answer_tokens,
-                    headers=target.headers, tools=schemas, session_id=f"project-{chat['id']}",
-                    on_prompt_progress=reading,
-                    thinking_mode=chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"])):
+            async for event in ask_model(stream, target, messages, schemas, f"project-{chat['id']}",
+                                         chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"],
+                                         temperature=0.2, max_tokens=answer_tokens, on_prompt_progress=reading):
                 if isinstance(event.get("delta"), str):
                     if event.get("thinking"):
                         live["activity"] = "thinking"
+                        thoughts += event["delta"]
                     else:
                         text += event["delta"]
                         live.update(activity="writing", text=text)
@@ -949,11 +967,12 @@ class Runner:
                            seconds=round(time.monotonic() - started, 1), error=error,
                            tokens_in=usage.get("input_tokens"), tokens_out=usage.get("output_tokens"))
             if usage:
-                self.store.add_usage(project["id"], chat["id"], target.model, True, step,
+                self.store.add_usage(project["id"], chat["id"], target.model, target.is_local, step,
                                      usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
-        return text, [{
+        return text, thoughts if calls and models.wants_thoughts(target) else "", [{
             "id": call.get("id") or f"call_{step}_{index}", "type": "function",
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
+            **({"extra_content": call["extra_content"]} if call.get("extra_content") else {}),
         } for index, call in enumerate(calls)]
 
     async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
