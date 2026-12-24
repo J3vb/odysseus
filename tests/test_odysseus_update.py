@@ -341,7 +341,7 @@ def test_what_the_container_writes_is_never_trusted(world, tmp_path):
 
 def test_boxes_for_commands_start_and_never_hold_up_an_update(world):
     """They get here with an update that was installed by an older updater, so a check starts them too."""
-    names = "thread-commands thread-commands-online thread-home-gate thread-commands-home"
+    names = "thread-commands thread-commands-online thread-home-gate thread-commands-home claude-code"
     (world.calls.parent / "services").write_text("odysseus\n" + names.replace(" ", "\n") + "\n")
     world.do("check")
     assert f"compose up -d --no-deps --pull never {names}" in world.calls.read_text()

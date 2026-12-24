@@ -220,7 +220,9 @@ def get_chatgpt_model_metadata(slug: str) -> Optional[dict[str, Any]]:
             "default_reasoning_level": "medium",
             "supported_reasoning_levels": list(STANDARD_CODEX_REASONING_LEVELS),
         }
-    return None
+    # Every place that asks for the levels of a model comes here, so the Claude subscription answers here too.
+    from src.claude_code.client import model_metadata
+    return model_metadata(slug)
 
 
 def validate_reasoning_effort(model: str, effort: Optional[str]) -> Optional[str]:

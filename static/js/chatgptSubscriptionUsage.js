@@ -137,7 +137,7 @@ export function buildUsageViewModel(payload, nowSeconds = Math.floor(Date.now() 
     const limitName = typeof limit.limit_name === 'string' ? limit.limit_name : '';
     limits.push({
       limitId,
-      title: limitId === 'codex' ? '' : (limitName || limitId || 'Additional limit'),
+      title: limitId === 'codex' || limitId === 'claude' ? '' : (limitName || limitId || 'Additional limit'),
       modelSlug: typeof limit.normal_model_slug === 'string' ? limit.normal_model_slug : '',
       limitReached: limit.limit_reached === true,
       windows,
@@ -171,7 +171,7 @@ function _barHtml(win, esc) {
       `<div class="adm-chatgpt-usage-bar adm-chatgpt-usage-${tone}" role="progressbar" aria-valuemin="0" aria-valuemax="100"` +
         (win.usedPercent === null ? '' : ` aria-valuenow="${Math.round(used)}"`) +
         ` aria-label="${esc(win.name)} ${esc(win.usedLabel)}">` +
-        `<span class="adm-chatgpt-usage-fill" style="width:${Math.max(0, Math.min(100, used)).toFixed(0)}%"></span>` +
+        `<span class="adm-chatgpt-usage-fill" style="width:${Math.max(0, Math.min(100, used)).toFixed(0)}%${tone === 'ok' ? ';background:var(--accent, var(--red))' : ''}"></span>` +
       `</div>` +
       `<div class="adm-chatgpt-usage-meta">` +
         `<span>${esc(win.usedLabel)}</span>` +
