@@ -25,6 +25,7 @@ from src.auth_helpers import effective_user, is_delegated_credential
 from src.owner_identity import auth_disabled, is_request_sentinel_owner
 from src.attachment_refs import attachment_refs_from_metadata
 from src.constants import GENERATED_IMAGES_DIR
+from src.project_threads.gallery import path_of as project_picture, write_apart
 from src.path_confinement import is_inside
 from src.upload_handler import (
     UploadCleanupSafetyError,
@@ -261,7 +262,9 @@ def setup_upload_routes(upload_handler):
                 if existing and (not owner or existing.owner == owner):
                     image_dir = Path(GENERATED_IMAGES_DIR)
                     image_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source_path, image_dir / existing.filename)
+                    # A project can share the bytes of this file, so do not write into it.
+                    write_apart(project_picture(existing.filename) or image_dir / existing.filename, Path(source_path).read_bytes())
+                    existing.project_file_name = None
                     existing.file_hash = file_hash
                     existing.file_size = meta.get("size")
                     existing.width = meta.get("width")

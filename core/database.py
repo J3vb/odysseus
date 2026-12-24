@@ -412,6 +412,16 @@ class GalleryImage(TimestampMixin, Base):
     height         = Column(Integer, nullable=True)
     file_size      = Column(Integer, nullable=True)  # bytes
 
+    # Where a picture of a project comes from (src/project_threads/gallery.py).
+    # The names stay when the project or thread is deleted.
+    project_id        = Column(String, nullable=True, index=True)
+    project_name      = Column(String, nullable=True)
+    project_chat_id   = Column(String, nullable=True)
+    project_thread    = Column(String, nullable=True)
+    project_file_id   = Column(String, nullable=True, index=True)
+    project_file_name = Column(String, nullable=True)
+    project_text      = Column(Text, nullable=True)
+
     session = relationship("Session", backref=backref("gallery_images"))
     album   = relationship("GalleryAlbum", back_populates="images")
 
@@ -1617,6 +1627,32 @@ def _migrate_add_gallery_caption_column():
             pass
 
 
+def _migrate_add_gallery_project_columns():
+    """Add where a gallery picture of a project comes from."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(gallery_images)").fetchall()]
+        if not columns:
+            return
+        for name in ("project_id", "project_name", "project_chat_id", "project_thread",
+                     "project_file_id", "project_file_name", "project_text"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE gallery_images ADD COLUMN {name} TEXT")
+        for name in ("project_id", "project_file_id"):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS ix_gallery_images_{name} ON gallery_images({name})")
+        conn.commit()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"Migration gallery project columns failed: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _migrate_add_api_token_scopes_column():
     """Add API token scopes for existing installs.
 
@@ -2432,6 +2468,7 @@ def init_db():
     _migrate_add_mode_column()
     _migrate_add_multiuser_owner_columns()
     _migrate_add_gallery_caption_column()
+    _migrate_add_gallery_project_columns()
     _migrate_add_api_token_scopes_column()
     _migrate_backfill_document_owner_from_session()
     _migrate_assign_legacy_owner()

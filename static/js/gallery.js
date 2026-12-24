@@ -150,6 +150,9 @@ let _search = '';
 // search box, and tears it down with the × on each pill.
 let _activeTags = [];
 let _activeModel = null;
+let _activeProject = null;
+let _projects = [];
+const SOURCE_NAMES = { imported: 'Imported', project: 'Made in a project', 'project-upload': 'Sent in a project' };
 let _activeAlbum = null;
 let _galleryCascaded = false;   // play the domino-in cascade once per open
 let _favoritesOnly = false;
@@ -209,6 +212,7 @@ async function _fetchLibrary(append) {
   if (_search) params.set('search', _search);
   if (_activeTags.length) params.set('tag', _activeTags.join(','));
   if (_activeModel) params.set('model', _activeModel);
+  if (_activeProject) params.set('project', _activeProject);
   if (_activeAlbum) params.set('album', _activeAlbum);
   if (_favoritesOnly) params.set('favorites', 'true');
   try {
@@ -222,7 +226,7 @@ async function _fetchLibrary(append) {
     // Cache an "empty" verdict so the next open of an empty gallery doesn't
     // flash skeleton tiles before the real "No photos yet" message.
     try {
-      const _noFilters = !_search && !_activeTags.length && !_activeModel && !_activeAlbum && !_favoritesOnly;
+      const _noFilters = !_search && !_activeTags.length && !_activeModel && !_activeProject && !_activeAlbum && !_favoritesOnly;
       if (_noFilters) {
         if (_items.length === 0) localStorage.setItem('gallery-known-empty', '1');
         else localStorage.removeItem('gallery-known-empty');
@@ -234,6 +238,7 @@ async function _fetchLibrary(append) {
     _renderGrid();
     _renderTags(data.tags || []);
     _renderModels(data.models || []);
+    _renderProjects(data.projects || []);
     _renderAlbums();
     _renderStats();
   } catch (e) {
@@ -487,9 +492,18 @@ function _renderModels(models) {
   let html = '<option value="">All sources</option>';
   models.forEach(m => {
     const selected = _activeModel === m ? ' selected' : '';
-    html += `<option value="${_esc(m)}"${selected}>${_esc(m)}</option>`;
+    html += `<option value="${_esc(m)}"${selected}>${_esc(SOURCE_NAMES[m] || m)}</option>`;
   });
   sel.innerHTML = html;
+}
+
+function _renderProjects(projects) {
+  _projects = projects;
+  const sel = document.getElementById('gallery-project-filter');
+  if (!sel) return;
+  sel.hidden = !projects.length && !_activeProject;
+  sel.innerHTML = '<option value="">All projects</option>' + projects.map(project =>
+    `<option value="${_esc(project.id)}"${_activeProject === project.id ? ' selected' : ''}>${_esc(project.name)}</option>`).join('');
 }
 
 function _renderAlbums() {
@@ -507,7 +521,8 @@ function _renderAlbums() {
       fhtml += `<button class="gallery-chip gallery-chip-fav${_favoritesOnly ? ' active' : ''}" data-fav="true" title="Favorites">&#9829;</button>`;
     }
     if (_search) fhtml += _filterPill('Search', `Search: ${_search}`, 'data-clear="search"');
-    if (_activeModel) fhtml += _filterPill('Source', _activeModel, 'data-clear="model"');
+    if (_activeModel) fhtml += _filterPill('Source', SOURCE_NAMES[_activeModel] || _activeModel, 'data-clear="model"');
+    if (_activeProject) fhtml += _filterPill('Project', _projects.find(item => item.id === _activeProject)?.name || 'Project', 'data-clear="project"');
     _activeTags.forEach(t => {
       fhtml += _filterPill('Tag', `#${t}`, `data-clear-tag="${_esc(t)}"`);
     });
@@ -517,7 +532,7 @@ function _renderAlbums() {
         fhtml += _filterPill('Album', a.name, 'data-clear="album"');
       }
     }
-    if (_search || _activeTags.length || _activeModel || _activeAlbum || _favoritesOnly) {
+    if (_search || _activeTags.length || _activeModel || _activeProject || _activeAlbum || _favoritesOnly) {
       fhtml += `<button class="gallery-chip gallery-clear-all-filters" data-clear="all" title="Clear every gallery filter">Clear all</button>`;
     }
     filterC.innerHTML = fhtml;
@@ -556,11 +571,18 @@ function _renderAlbums() {
       _fetchLibrary(false);
       _renderAlbums();
     });
+    filterC.querySelector('.gallery-chip-clear[data-clear="project"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _activeProject = null;
+      _fetchLibrary(false);
+      _renderAlbums();
+    });
     filterC.querySelector('.gallery-clear-all-filters')?.addEventListener('click', (e) => {
       e.stopPropagation();
       _search = '';
       _activeTags = [];
       _activeModel = null;
+      _activeProject = null;
       _activeAlbum = null;
       _favoritesOnly = false;
       const searchInput = document.getElementById('gallery-search');
@@ -1407,7 +1429,7 @@ function _renderGrid() {
     const labelText = (img.caption || '').trim() || (img.prompt || '').trim() || fallbackName || 'Photo';
     const promptPreview = labelText.length > 60 ? labelText.substring(0, 58) + '...' : labelText;
     const favCls = img.favorite ? ' gallery-fav-active' : '';
-    const sourceLabel = img.model === 'imported' ? 'Imported' : (img.model || 'Image');
+    const sourceLabel = img.project_name || SOURCE_NAMES[img.model] || img.model || 'Image';
     const badges = [
       img.favorite ? '<span class="gallery-card-badge gallery-card-badge-fav">&#9829;</span>' : '',
       img.album_id ? '<span class="gallery-card-badge">Album</span>' : '',
@@ -1544,7 +1566,8 @@ function _openDetail(img) {
   const fileSize = img.file_size ? _humanSize(img.file_size) : '';
   const fallbackName = (img.filename || '').replace(/^\d{4,}[_-]/, '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
   const displayTitle = (img.prompt || img.caption || fallbackName || 'Photo').trim();
-  const sourceLabel = img.model === 'imported' ? 'Imported' : (img.model || 'Unknown');
+  const sourceLabel = SOURCE_NAMES[img.model] || img.model || 'Unknown';
+  const projectPlace = [img.project_name, img.project_thread || (img.project_chat_id && 'Main chat')].filter(Boolean).join(' › ');
   const sessionLabel = img.session_name || (img.session_id ? 'Source chat' : '');
   // "Edited" row: only show when updated_at is meaningfully later than
   // created_at (>10s). Every photo bumps updated_at on insert via the
@@ -1581,7 +1604,7 @@ function _openDetail(img) {
         <div class="gallery-detail-menu dropdown" id="gallery-detail-menu" hidden>
           <button class="dropdown-item-compact" id="gallery-chat-photo-btn">
             <span class="dropdown-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg></span>
-            ${img.session_id ? 'Open chat' : 'Discuss in chat'}
+            ${img.project_name ? 'Open in project' : img.session_id ? 'Open chat' : 'Discuss in chat'}
           </button>
           <button class="dropdown-item-compact" id="gallery-fav-detail">
             <span class="dropdown-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="${img.favorite ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></span>
@@ -1638,11 +1661,13 @@ function _openDetail(img) {
           </div>
         </div>
         ${img.caption ? `<div class="gallery-detail-section"><label>OCR Caption</label><div class="gallery-detail-prompt">${_esc(img.caption)}</div></div>` : ''}
-        ${img.prompt && img.model !== 'imported' ? `<div class="gallery-detail-section gallery-detail-prompt-section"><label>Prompt</label><div class="gallery-detail-prompt">${_esc(img.prompt)}</div><div class="gallery-detail-mini-actions"><button class="gallery-detail-mini-btn" id="gallery-detail-copy-prompt"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button><button class="gallery-detail-mini-btn" id="gallery-detail-reuse-prompt"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>Reuse in chat</button></div></div>` : ''}
+        ${img.project_text ? `<div class="gallery-detail-section"><label>Message</label><div class="gallery-detail-prompt">${_esc(img.project_text)}</div></div>` : ''}
+        ${img.prompt && img.model !== 'imported' && !img.project_name ? `<div class="gallery-detail-section gallery-detail-prompt-section"><label>Prompt</label><div class="gallery-detail-prompt">${_esc(img.prompt)}</div><div class="gallery-detail-mini-actions"><button class="gallery-detail-mini-btn" id="gallery-detail-copy-prompt"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button><button class="gallery-detail-mini-btn" id="gallery-detail-reuse-prompt"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>Reuse in chat</button></div></div>` : ''}
         <div class="gallery-detail-meta-grid">
           <div class="gallery-detail-meta-card"><span>Date</span><strong>${date}</strong></div>
           <div class="gallery-detail-meta-card"><span>Size</span><strong>${dims}${fileSize ? ` · ${fileSize}` : ''}</strong></div>
           <div class="gallery-detail-meta-card"><span>Source</span><strong>${_esc(sourceLabel)}</strong></div>
+          ${img.project_name ? `<div class="gallery-detail-meta-card"><span>Project</span><strong><button class="gallery-detail-inline-link" id="gallery-detail-project-link">${_esc(projectPlace)}</button></strong></div>` : ''}
           ${sessionLabel ? `<div class="gallery-detail-meta-card"><span>Session</span><strong>${img.session_id ? `<button class="gallery-detail-inline-link" id="gallery-detail-source-link">${_esc(sessionLabel)}</button>` : _esc(sessionLabel)}</strong></div>` : ''}
         </div>
         ${editedHtml}
@@ -1691,7 +1716,31 @@ function _openDetail(img) {
     }
   };
 
+  const _openProject = async () => {
+    const failed = text => uiModule.showToast(text);
+    try {
+      const res = await fetch(`/api/project-threads/projects/${encodeURIComponent(img.project_id)}`, { credentials: 'same-origin' });
+      if (res.status === 404) return failed('This project is deleted. The photo stays in the gallery.');
+      if (!res.ok) throw new Error(`project ${res.status}`);
+      const { project, chats } = await res.json();
+      const { openProjectThread } = await import('./projects.js');
+      closeGallery();
+      if (project.is_dashboard) return document.dispatchEvent(new Event('open-dashboard'));
+      const thread = chats.find(chat => chat.id === img.project_chat_id && chat.kind === 'thread');
+      await openProjectThread(project.id, thread ? thread.id : '');
+      if (img.project_thread && !thread) failed('This thread is deleted. The photo stays in the gallery.');
+    } catch (e) {
+      console.error('Open project failed:', e);
+      failed('Could not open the project');
+    }
+  };
+  document.getElementById('gallery-detail-project-link')?.addEventListener('click', _openProject);
+
   document.getElementById('gallery-chat-photo-btn')?.addEventListener('click', async () => {
+    if (img.project_id) {
+      await _openProject();
+      return;
+    }
     if (img.session_id) {
       await _openSourceChat();
       return;
@@ -2275,6 +2324,7 @@ export function openGallery() {
           <select class="gallery-model-filter" id="gallery-model-filter">
             <option value="">All sources</option>
           </select>
+          <select class="gallery-model-filter" id="gallery-project-filter" aria-label="Project" hidden></select>
           <select class="gallery-sort" id="gallery-sort">
             <option value="shuffle"${_sort === 'shuffle' ? ' selected' : ''}>↭ Random order</option>
             <option value="recent"${_sort === 'recent' ? ' selected' : ''}>↓ Newest first</option>
@@ -2483,6 +2533,11 @@ export function openGallery() {
 
   document.getElementById('gallery-model-filter').addEventListener('change', (e) => {
     _activeModel = e.target.value || null;
+    _fetchLibrary(false);
+  });
+
+  document.getElementById('gallery-project-filter').addEventListener('change', (e) => {
+    _activeProject = e.target.value || null;
     _fetchLibrary(false);
   });
 
@@ -3137,6 +3192,7 @@ export async function openGalleryImage(imageId) {
   _search = '';
   _activeTags = [];
   _activeModel = null;
+  _activeProject = null;
   _activeAlbum = null;
   _favoritesOnly = false;
   _sort = 'recent';

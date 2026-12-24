@@ -1264,6 +1264,10 @@ body.gallery-selecting .gallery-dl-btn,
     padding-right: 8px;
   }
   .gallery-search-enter-hint { display: none; }
+  /* With a third dropdown there is no room for the search next to them. */
+  .gallery-toolbar:has(#gallery-project-filter:not([hidden])) { flex-wrap: wrap; }
+  .gallery-toolbar:has(#gallery-project-filter:not([hidden])) .gallery-search-wrap { flex-basis: 100%; }
+  .gallery-toolbar:has(#gallery-project-filter:not([hidden])) select { flex: 1 1 0; min-width: 0; }
   /* Disable the row break so the filters stay inline with search. */
   .gallery-toolbar-break { display: none; }
   .gallery-model-filter,
