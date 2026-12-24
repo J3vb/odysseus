@@ -301,7 +301,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if endpoint_id or model:
             known = {(item["endpoint_id"], item["model"]) for item in models.list_models(owner)}
             if (endpoint_id, model) not in known:
-                raise HTTPException(400, "This model is not available on a local model server")
+                raise HTTPException(400, "This model is not available now")
 
     def show_code(name: str, code: dict) -> dict:
         return {"id": code["folder"], "name": name, "removed": bool(code["removed_at"]), "repo_path": shown_folder(code["repo_path"]),
@@ -875,8 +875,12 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 raise HTTPException(409, str(exc)) from exc
             except ToolError as exc:
                 raise HTTPException(404, str(exc)) from exc
+            endpoint_id, model = project["main_endpoint_id"], project["main_model"]
+            if await asyncio.to_thread(models.is_cloud, endpoint_id):
+                # A cloud model here is not a choice for the threads of every new project.
+                endpoint_id, model = await asyncio.to_thread(service().dashboard.local_model, project["owner"])
             new = await make_project(project["owner"], ProjectCreate(
-                name=body.name, goal=body.goal, repo_path=body.code, endpoint_id=project["main_endpoint_id"], model=project["main_model"]))
+                name=body.name, goal=body.goal, repo_path=body.code, endpoint_id=endpoint_id, model=model))
             return service().dashboard.made(project, message, new, body.model_dump(exclude={"message_id"}))
 
     @router.get("/projects/{project_id}")

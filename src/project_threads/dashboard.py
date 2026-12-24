@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Optional
 
-from . import recap, threads_view
+from . import models, recap, threads_view
 from .memory import MEMORY_TOOLS
 from .project_messages import SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL
 from .pulls import Busy
@@ -93,7 +93,7 @@ class Dashboard:
     # The chat itself
 
     def open(self, owner: str) -> dict:
-        """The hidden project of this user. It starts with the model of the project that was used last."""
+        """The hidden project of this user. It starts with a local model."""
         with self._opening:
             project = self._store.dashboard_of(owner)
             if project is None:
@@ -102,10 +102,17 @@ class Dashboard:
                 branch = self._runner.git.create_repo(folder)
                 project = self._store.create_project(owner, NAME, folder, branch, project_id, is_dashboard=1, commands_on=0)
             if not project["main_model"]:
-                used = next((item for item in sorted(self._store.list_projects(owner), key=lambda item: -item["updated_at"]) if item["main_model"]), None)
-                if used:
-                    self._store.update_project(project["id"], main_endpoint_id=used["main_endpoint_id"], main_model=used["main_model"])
+                endpoint_id, model = self.local_model(owner)
+                if model:
+                    self._store.update_project(project["id"], main_endpoint_id=endpoint_id, main_model=model)
             return self._store.get_project(project["id"])
+
+    def local_model(self, owner: str) -> tuple[str, str]:
+        """The model that is used without a choice of the user, so never one in the cloud: the one of the project that was used last."""
+        for project in sorted(self._store.list_projects(owner), key=lambda item: -item["updated_at"]):
+            if project["main_model"] and not models.is_cloud(project["main_endpoint_id"]):
+                return project["main_endpoint_id"], project["main_model"]
+        return next(((item["endpoint_id"], item["model"]) for item in models.list_models(owner) if item["where"] == models.LOCAL), ("", ""))
 
     # What the projects do
 

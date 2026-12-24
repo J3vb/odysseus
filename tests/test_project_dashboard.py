@@ -206,7 +206,8 @@ def client(desk, monkeypatch):
     from routes import project_thread_routes as routes
     monkeypatch.setattr(routes, "require_user", lambda request: request.headers.get("x-user", "me"))
     monkeypatch.setattr(routes, "owner_is_admin_or_single_user", lambda owner: True)
-    monkeypatch.setattr(models, "list_models", lambda owner: [{"endpoint_id": "local", "model": "qwen"}])
+    monkeypatch.setattr(models, "list_models", lambda owner: [{"endpoint_id": "local", "model": "qwen", "where": "local"}])
+    monkeypatch.setattr(models, "is_cloud", lambda endpoint_id: False)
     desk.store.update_project(desk.desk["id"], main_endpoint_id="local", main_model="qwen")
     app = FastAPI()
     app.include_router(routes.setup_project_thread_routes(runner=desk.runner))
