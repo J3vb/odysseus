@@ -1569,7 +1569,7 @@ async function closePull(chat) {
   if (yes) await pullAction(chat, 'close');
 }
 
-function diffNode(diff) {
+export function diffNode(diff) {
   return h('pre', { class: 'projects-diff' }, diff.split('\n').map(line => {
     let kind = '';
     if (line.startsWith('diff --git')) kind = 'is-file';

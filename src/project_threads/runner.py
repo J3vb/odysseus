@@ -722,7 +722,7 @@ class Runner:
         return shown
 
     def basis_of(self, chat: dict) -> basis.Basis:
-        return basis.NOW if chat["kind"] == "thread" else basis.OLD
+        return basis.in_use(self.store.folder) if chat["kind"] == "thread" else basis.OLD
 
     # The exam on own tasks leaves out what belongs to the user or needs the internet, see exam_runner.py.
 

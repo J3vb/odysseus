@@ -1,8 +1,10 @@
-// The second brain, in the place of the chat: all pages on the left, one page with its links on the right.
+// The second brain, in the place of the chat: all pages on the left, one page with its links on the right, and a tab
+// Progress (brainProgress.js).
 // Talks to /api/second-brain (routes/second_brain_routes.py). Also tells when a normal chat saved something.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import { h, icon, button, iconButton, markdown, hideSidebarOnPhone, closeProjects, openProjectThread, openProjects } from './projects.js';
+import { ProgressTab } from './brainProgress.js';
 
 const API = `${window.location.origin}/api/second-brain`;
 const SEEN_KEY = 'odysseus-second-brain-seen';
@@ -13,6 +15,10 @@ const ON_MAP = 8;
 const READERS = [['local', 'Local models only'], ['claude', 'Local models and Claude'], ['all', 'All models']];
 const LINK = /\[\[([^[\]|#\n]+)(?:#[^[\]|\n]*)?(?:\|([^[\]\n]*))?\]\]/g;
 
+const TABS = [['pages', 'Pages'], ['progress', 'Progress']];
+
+let _tab = 'pages';
+let _progress = null;
 let _view = null;
 let _list = null;
 let _side = null;
@@ -150,7 +156,6 @@ const back = () => leaving(() => {
 });
 
 const backButton = () => iconButton('Back to all pages', 'back', back, { class: 'projects-icon-btn brain-back' });
-const closeButton = () => iconButton('Close second brain', 'close', () => leaving(leaveBrain));
 
 // [[Title]] in the text becomes a link, but not in code.
 function withLinks(node, titles) {
@@ -243,7 +248,7 @@ function showPage(page) {
   show(
     h('header', { class: 'brain-bar' }, backButton(),
       h('label', { class: 'brain-readers' }, 'Read by', readers),
-      button('History', () => leaving(() => showHistory(page.title))), button('Edit', () => editPage(page)), closeButton()),
+      button('History', () => leaving(() => showHistory(page.title))), button('Edit', () => editPage(page))),
     h('div', { class: `brain-page ${page.linked.length ? 'has-linked' : ''}` },
       h('article', {}, h('h1', {}, page.title), page.summary && h('p', { class: 'brain-summary' }, page.summary),
         partNodes(page.parts, page.titles), !page.parts.length && h('p', { class: 'brain-muted' }, 'This page is empty.')),
@@ -252,7 +257,7 @@ function showPage(page) {
 }
 
 function showNothing() {
-  _side.replaceChildren(h('header', { class: 'brain-bar' }, backButton(), closeButton()),
+  _side.replaceChildren(h('header', { class: 'brain-bar' }, backButton()),
     h('div', { class: 'brain-empty' }, _pages.length || _find ? 'Choose a page.' : [
       h('h2', {}, 'Nothing here yet'),
       h('p', {}, 'Odysseus writes pages by itself: what it found out, your environment, your network and you. All chats, projects and threads can read them.'),
@@ -302,7 +307,7 @@ function editPage(page, title = '') {
   }, field('Title', name), h('div', { class: 'brain-form-row' }, field('Topic', topic), field('Summary', summary)), field('Text', text),
   h('p', { class: 'brain-muted' }, 'Start a part with "## " and a heading. Link to a page with [[its title]]. A part that you change is yours: models cannot replace it any more. Never write passwords here.'),
   h('div', { class: 'brain-form-buttons' }, save, button('Cancel', cancel), page && button('Delete page', remove, { kind: 'brain-delete' })));
-  show(h('header', { class: 'brain-bar' }, backButton(), closeButton()), form);
+  show(h('header', { class: 'brain-bar' }, backButton()), form);
   (page ? text : name).focus();
 }
 
@@ -326,7 +331,7 @@ async function showHistory(title) {
         ...partNodes(old.parts, Object.fromEntries(_pages.map(page => [page.title, page.title]))));
     }),
   }, `Until ${moment(version.at)}`));
-  show(h('header', { class: 'brain-bar' }, backButton(), there && button('Back to the page', () => openPage(title)), closeButton()),
+  show(h('header', { class: 'brain-bar' }, backButton(), there && button('Back to the page', () => openPage(title))),
     h('div', { class: 'brain-history' }, h('h1', {}, title),
       h('p', { class: 'brain-summary' }, versions.length ? 'Older versions of this page. Choose one to read it.' : 'This page has no older versions.'), rows, preview));
 }
@@ -345,6 +350,19 @@ function markButtons() {
 // Choosing or starting a normal chat in the sidebar leaves this view.
 function onSidebarClick(event) {
   if (event.target.closest('#session-list, #sidebar-new-chat-btn, #rail-new-session')) closeBrain();
+}
+
+function showTab(tab) {
+  _tab = tab;
+  for (const [id] of TABS) {
+    const on = id === tab;
+    const node = document.getElementById(`brain-tab-${id}`);
+    node.classList.toggle('active', on);
+    node.setAttribute('aria-selected', String(on));
+    document.getElementById(`brain-panel-${id}`).hidden = !on;
+  }
+  if (tab === 'progress') _progress.open();
+  else _progress.close();
 }
 
 async function openBrain(title = '') {
@@ -366,11 +384,21 @@ async function openBrain(title = '') {
     _find = '';
     _list = h('div', { class: 'brain-list-body' });
     _side = h('div', { class: 'brain-side' });
+    const panel = (id, kind, ...nodes) => h('div', { class: `brain-tabpanel ${kind}`, id: `brain-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `brain-tab-${id}` }, nodes);
+    const progress = panel('progress', 'brain-progress');
+    _progress = new ProgressTab(progress);
     _view = h('main', { class: 'projects-view brain-view', id: 'second-brain-view', 'aria-label': 'Second brain' },
-      h('div', { class: 'brain-list' }, h('div', { class: 'brain-list-head' }, h('h1', {}, 'Second brain'),
-        iconButton('New page', 'plus', () => leaving(() => editPage(null))),
-        iconButton('Close second brain', 'close', () => leaving(leaveBrain), { class: 'projects-icon-btn brain-close-list' })), find, _list), _side);
+      h('header', { class: 'projects-head' },
+        h('div', { class: 'projects-tabs', role: 'tablist' }, TABS.map(([id, label]) => h('button', {
+          type: 'button', role: 'tab', class: 'projects-tab', id: `brain-tab-${id}`, 'aria-controls': `brain-panel-${id}`, onclick: () => showTab(id),
+        }, label))),
+        iconButton('Close second brain', 'close', () => leaving(leaveBrain))),
+      panel('pages', 'brain-pages',
+        h('div', { class: 'brain-list' }, h('div', { class: 'brain-list-head' }, h('h1', {}, 'Second brain'),
+          iconButton('New page', 'plus', () => leaving(() => editPage(null)))), find, _list), _side),
+      progress);
     document.getElementById('chat-container').after(_view);
+    showTab(title ? 'pages' : _tab);
     document.body.classList.add('second-brain-open');
     document.addEventListener('click', onSidebarClick, true);
     markButtons();
@@ -379,6 +407,7 @@ async function openBrain(title = '') {
     showNothing();
   }
   if (title) {
+    showTab('pages');
     await openPage(title);
     return;
   }
@@ -390,6 +419,7 @@ async function openBrain(title = '') {
 function closeBrain() {
   if (!_view) return;
   _turn += 1;
+  _progress.close();
   document.removeEventListener('click', onSidebarClick, true);
   document.body.classList.remove('second-brain-open');
   _view.remove();
@@ -427,7 +457,7 @@ async function news() {
 }
 
 function init() {
-  document.head.append(h('link', { rel: 'stylesheet', href: '/static/css/second-brain.css' }));
+  for (const name of ['second-brain', 'brain-progress']) document.head.append(h('link', { rel: 'stylesheet', href: `/static/css/${name}.css` }));
   const toggle = () => (_view ? leaving(leaveBrain) : openBrain());
   for (const id of BUTTONS) document.getElementById(id)?.addEventListener('click', toggle);
   document.addEventListener('open-brain-page', ({ detail }) => openBrain(detail));

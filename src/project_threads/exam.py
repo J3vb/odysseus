@@ -5,7 +5,8 @@
     docker compose exec odysseus python -m src.project_threads.exam stop
 
 Odysseus itself does the work, so this window can close. The exam goes on after a restart of Odysseus. Start it again to
-go on after a stop, or with more rounds to measure more precisely.
+go on after a stop, or with more rounds to measure more precisely. The screen for this is Progress in Second brain, see
+exam_view.py.
 """
 from __future__ import annotations
 
@@ -118,21 +119,29 @@ def chance(differences: list[int]) -> float:
     return sum(ways for total, ways in counts.items() if abs(total) >= seen) / sum(counts.values())
 
 
-def verdict(state: dict) -> str:
+def compare(state: dict) -> dict:
+    """How often both bases were right in the rounds that both did, and which one is better. That stays empty as long as
+    the difference can be luck."""
     pairs = _pairs(state)
     old, new = (sum(pair[side] for items in pairs.values() for pair in items) for side in (0, 1))
-    count = sum(map(len, pairs.values()))
-    if not count:
-        return "Too early to say something."
-    numbers = f"Right the first time: old {old} of {count}, new {new} of {count}."
     luck = chance([sum(pair[1] - pair[0] for pair in items) for items in pairs.values()])
     is_done = not any(plan(state))
-    if luck <= (0.05 if is_done else 0.01):  # who looks often sees a lucky difference sooner or later
-        better = "new" if new > old else "old"
-        often = f"{round(luck * 100)}" if luck >= 0.01 else "less than 1"
-        return (f"{numbers} The {better} basis is better. If both were equally good, a difference like this would come up in "
-                f"{often} of 100 exams.")
-    if not is_done:
+    is_clear = luck <= (0.05 if is_done else 0.01)  # who looks often sees a lucky difference sooner or later
+    return {"old": old, "new": new, "count": sum(map(len, pairs.values())), "is_done": is_done,
+            "better": ("new" if new > old else "old") if is_clear else "",
+            "often": f"{round(luck * 100)}" if luck >= 0.01 else "less than 1"}
+
+
+def verdict(state: dict) -> str:
+    found = compare(state)
+    count = found["count"]
+    if not count:
+        return "Too early to say something."
+    numbers = f"Right the first time: old {found['old']} of {count}, new {found['new']} of {count}."
+    if found["better"]:
+        return (f"{numbers} The {found['better']} basis is better. If both were equally good, a difference like this would come up in "
+                f"{found['often']} of 100 exams.")
+    if not found["is_done"]:
         return f"{numbers} Too early to say which one is better."
     return f"{numbers} That can be luck, so there is no clear difference. More rounds measure more precisely."
 
@@ -144,6 +153,21 @@ def _time(seconds: float) -> str:
 
 def _average(runs: list[dict], key: str) -> float:
     return sum(run[key] for run in runs) / len(runs)
+
+
+def seconds_left(state: dict, left: list[dict]) -> Optional[float]:
+    """The work that is still to do, or nothing when there is no run yet to go by."""
+    runs = state["runs"]
+    by = {name: [run for run in runs if run["basis"] == name] for name in state["about"]["bases"]}
+    return sum(_average(by[run["basis"]] or runs, "seconds") for run in left) if runs else None
+
+
+def standing_still(state: dict, now: float) -> float:
+    """For how long nothing changed, when that is strange."""
+    here = state.get("now") or {}
+    if state["status"] != RUNNING or not here or here["activity"].startswith(("checking", "running", "getting", "copying")):
+        return 0
+    return now - here["at"] if now - here["at"] > 120 else 0
 
 
 def report(state: dict, now: Optional[float] = None) -> str:
@@ -162,12 +186,12 @@ def report(state: dict, now: Optional[float] = None) -> str:
         where = f"Task {here['task']}, {here['basis']} basis, round {here['round']}: " if "task" in here else ""
         steps = f", step {here['steps']}, {_time(here['seconds'])}" if "steps" in here else ""
         lines.append(f"Now: {where}{here['activity']}{steps}")
-        if now - here["at"] > 120 and not here["activity"].startswith(("checking", "running", "getting", "copying")):
-            lines.append(f"Nothing changed here for {_time(now - here['at'])}. Is Odysseus running?")
+        if still := standing_still(state, now):
+            lines.append(f"Nothing changed here for {_time(still)}. Is Odysseus running?")
     left = list(plan(state)) if state["tasks"] else []
     if state["tasks"] and (runs or "task" in here):
         lines.append(f"Runs: {len(runs)} of {len(runs) + len(left)}" + (
-            f", about {_time(sum(_average(by[run['basis']] or runs, 'seconds') for run in left))} of work left" if runs and left else ""))
+            f", about {_time(seconds_left(state, left))} of work left" if runs and left else ""))
     if runs:
         width = max(len(about["title"]) for about in state["tasks"].values())
         lines += ["", f"{'Task':<4} {'':<{width}}  " + "  ".join(f"{name:>7}" for name in names)]

@@ -33,7 +33,7 @@ from .tools import ASK_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, T
 
 logger = logging.getLogger(__name__)
 
-BASES = {"old": basis.OLD, "new": basis.NEW}
+BASES = basis.BASES
 MAX_SECONDS = 3 * 3600
 MAX_QUESTIONS = 5
 MAX_PROBLEMS = 5
@@ -203,6 +203,7 @@ class Exam:
         self._task: Optional[asyncio.Task] = None
         self._runner: Optional[ExamRunner] = None
         self._state: dict = {}
+        self._looking = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -216,7 +217,33 @@ class Exam:
                 logger.warning("Could not look at the exam", exc_info=True)
             await asyncio.sleep(LOOK_SECONDS)
 
+    def state(self) -> dict:
+        return self._files.read()
+
+    async def do(self, what: str, rounds: int = 1, model: str = "", again: bool = False) -> None:
+        """The same as the command, for the screen."""
+        self._files.give_order({"do": what, "rounds": rounds, "model": model, "again": again})
+        await self.look()
+
+    def kept(self, task: str, name: str, number: int) -> Optional[dict]:
+        """Everything of one run, or nothing when there is no such run."""
+        state = self._files.read()
+        if not any((run["task"], run["basis"], run["round"]) == (task, name, number) for run in state.get("runs", [])):
+            return None
+        try:
+            with gzip.open(self._kept_file(state, task, name, number), "rt", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, EOFError, ValueError):
+            return None
+
+    def _kept_file(self, state: dict, task: str, name: str, number: int) -> str:
+        return os.path.join(self._files.folder, "runs", state["id"], f"{task}-{name}-{number}.json.gz")
+
     async def look(self) -> None:
+        async with self._looking:  # the screen and watch() do this too
+            await self._look()
+
+    async def _look(self) -> None:
         order = self._files.take_order() if self._files.has_order() else {}
         real = self._real() if order or not self._state else None
         if not self._state:
@@ -271,10 +298,11 @@ class Exam:
         """The local model that the user works with now, or the one with this name."""
         projects = real.store.all_projects()
         if wanted:
-            for owner in dict.fromkeys(project["owner"] for project in projects):
-                for item in models.list_models(owner):
-                    if item["where"] == models.LOCAL and wanted.lower() in item["model"].lower():
-                        return {"owner": owner, "endpoint_id": item["endpoint_id"], "model": item["model"]}
+            found = [(owner, item) for owner in dict.fromkeys(project["owner"] for project in projects)
+                     for item in models.list_models(owner) if item["where"] == models.LOCAL and wanted.lower() in item["model"].lower()]
+            if found:
+                owner, item = next((pair for pair in found if pair[1]["model"] == wanted), found[0])
+                return {"owner": owner, "endpoint_id": item["endpoint_id"], "model": item["model"]}
             raise ToolError(f"There is no local model with {wanted} in its name")
         for project in projects:
             chosen = {"owner": project["owner"], "endpoint_id": project["thread_endpoint_id"], "model": project["thread_model"]}
@@ -443,9 +471,9 @@ class Exam:
             changes = self._runner.git.changes(self._runner.clone_path(chat), chat["base_commit"])["diff"] if chat["base_commit"] else ""
         except GitError as exc:
             changes = f"[{exc}]"
-        folder = os.path.join(self._files.folder, "runs", self._state["id"])
-        os.makedirs(folder, exist_ok=True)
-        with gzip.open(os.path.join(folder, f"{run['task']}-{run['basis']}-{run['round']}.json.gz"), "wt", encoding="utf-8") as handle:
+        path = self._kept_file(self._state, run["task"], run["basis"], run["round"])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
             json.dump({
                 **run, "result": result, "tests": grade["text"], "changes": changes, "messages": store.list_messages(chat["id"]),
                 "log": list(reversed(store.list_log(chat["project_id"], chat["id"], limit=5_000)))}, handle, ensure_ascii=False, indent=1)

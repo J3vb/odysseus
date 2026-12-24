@@ -1,10 +1,12 @@
 """How a thread works with its model: the settings of an answer, and the help when something goes wrong.
 
-NOW is what threads use. The exam on own tasks compares OLD with NEW, see exam_runner.py. Change NOW only after such an
-exam shows that the other one is better.
+The exam on own tasks compares OLD with NEW, see exam_runner.py. Threads use NOW, until the user chooses another one on the
+screen because such an exam shows that it is better.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 from dataclasses import dataclass
 
@@ -42,3 +44,21 @@ class Basis:
 OLD = Basis("old")
 NEW = Basis("new", local_answer_tokens=24_000, follows_makers=True, keeps_thoughts=True, empty_answers=2, helps_editing=True)
 NOW = OLD
+BASES = {"old": OLD, "new": NEW}
+_CHOICE = "basis.json"
+
+
+def in_use(folder: str) -> Basis:
+    """What the threads with their data in this folder use."""
+    try:
+        with open(os.path.join(folder, _CHOICE), encoding="utf-8") as handle:
+            return BASES[json.load(handle)["basis"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return NOW
+
+
+def use(folder: str, name: str) -> None:
+    path = os.path.join(folder, _CHOICE)
+    with open(f"{path}.new", "w", encoding="utf-8") as handle:
+        json.dump({"basis": BASES[name].name}, handle)
+    os.replace(handle.name, path)
