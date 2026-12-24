@@ -25,7 +25,7 @@ const SOURCES = [
 const COUNTED = { question: ['question', 'questions'], approval: ['approval', 'approvals'], ready: ['thread is ready', 'threads are ready'], error: ['error', 'errors'] };
 
 let _view = null;
-// Whether the dashboard comes back when Projects or Usage is closed: yes, until the user opens a chat.
+// Whether the dashboard comes back when Projects, Second brain or Usage is closed: yes, until the user opens a chat.
 let _isHome = false;
 let _timers = [];
 let _shown = {};
@@ -348,7 +348,7 @@ function closeDashboard() {
 function init() {
   document.head.append(h('link', { rel: 'stylesheet', href: '/static/css/dashboard.css' }));
   for (const id of BUTTONS) document.getElementById(id)?.addEventListener('click', openDashboard);
-  for (const opened of ['projects-opened', 'usage-opened']) document.addEventListener(opened, closeDashboard);
+  for (const opened of ['projects-opened', 'usage-opened', 'second-brain-opened']) document.addEventListener(opened, closeDashboard);
   document.addEventListener('open-dashboard', openDashboard);
   // Search results, notifications and links in a chat open a chat too.
   window.addEventListener('odysseus:session-changed', ({ detail }) => detail?.sessionId && toChat());

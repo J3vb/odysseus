@@ -115,6 +115,8 @@ def _line(message: dict) -> str:
     role, meta, text = message["role"], message["meta"], _cut_middle(message["content"], _MESSAGE_CHARS).strip()
     if role == "user":
         return {"start": "", "news": ""}.get(meta.get("from"), f"{'Odysseus' if meta.get('from') else 'User'}: {text}")
+    if meta.get("gathered"):
+        return ""
     if role == "report" and meta.get("passed"):
         return f"The user answered a question of the project \"{meta['passed']['project']}\". {text}"
     if role == "report":

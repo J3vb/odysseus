@@ -27,7 +27,7 @@ export const UI_VIS_MAP = {
   'tool-memory':         '#tool-memory-btn, #rail-memory',
   'tool-skills':         '#tool-skills-btn, #rail-skills',
   'tool-notes':          '#tool-notes-btn, #rail-notes',
-  'tool-projects':       '#projects-nav, #rail-projects, #rail-usage-storage',
+  'tool-projects':       '#projects-nav, #rail-projects, #rail-second-brain, #rail-usage-storage',
   'tool-tasks':          '#tool-tasks-btn, #rail-tasks',
   'tool-theme':          '#tool-theme-btn, #rail-theme',
   'user-bar':            '#user-bar-profile',

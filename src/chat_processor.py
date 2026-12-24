@@ -376,6 +376,13 @@ class ChatProcessor:
             # (skills index injection moved out — see below; only fires in
             # agent mode so chat mode and incognito stay clean.)
 
+        # Second brain: the pages that fit this message, see src/second_brain/chat.py.
+        if use_memory:
+            from src.second_brain.chat import context_for
+            pages, used_pages = context_for(session, owner, message)
+            preface += pages
+            self._last_used_memories += used_pages
+
         # RAG: search if enabled and rag_manager available, inject only above threshold
         if use_rag:
             try:
