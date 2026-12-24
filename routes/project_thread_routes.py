@@ -9,7 +9,7 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Callable, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -234,6 +234,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     router = APIRouter(prefix="/api/project-threads", tags=["project-threads"])
     pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
+    wishes: list[Callable[[Runner], None]] = []
     creating = threading.Lock()
     making = asyncio.Lock()
 
@@ -247,6 +248,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 new.store.prune_log()
                 new.recover()
                 new.github_login.clean_up()
+                for wish in wishes:
+                    wish(new)
                 created["runner"] = new
             return created["runner"]
 
@@ -1212,5 +1215,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     both.stop_running_work = stop_running_work
     both.runner = service
     both.laptop_news = laptop_news
+    both.used_store = used_store
+    both.when_made = wishes.append
     both.watch_schedules = lambda: schedules.watch(lambda: service() if used_store() else None)
     return both

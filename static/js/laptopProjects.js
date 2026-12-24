@@ -33,7 +33,7 @@ function toggle(name, label) {
 
 function render() {
   const html = '<h2>Laptop</h2>'
-    + row('Notifications in Windows', 'When a thread is ready, stops or needs a choice from you. Not when you have that thread open on your screen.', toggle('notify', 'Notifications in Windows'))
+    + row('Notifications in Windows', 'When a thread is ready, stops or needs a choice from you, and when something in Odysseus needs you. Not when you have that thread open on your screen.', toggle('notify', 'Notifications in Windows'))
     + row('Keep the laptop awake', 'While a thread works and the laptop is plugged in. The screen can still turn off, and closing the lid still puts it to sleep.', toggle('keep_awake', 'Keep the laptop awake'))
     + row('Now', describeNow(state))
     + row('Test notification', sent ? 'Sent. Nothing to see? Check Do not disturb in Windows.' : 'See if Windows shows them. Do not disturb in Windows hides them.',

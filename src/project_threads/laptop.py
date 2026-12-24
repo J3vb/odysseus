@@ -122,6 +122,13 @@ class LaptopNews:
                       project_id="", chat_id="")
             self._write()
 
+    def tell_problem(self, problem: dict) -> None:
+        """Something went wrong that the user has to solve, see src/problems.py."""
+        with self._lock:
+            if self.settings()["notify"]:
+                self._add(title=problem["title"], why=problem["why"][:300], project="", project_id="", chat_id="", problem_id=problem["id"])
+                self._write()
+
     def look(self) -> None:
         with self._lock:
             store = self._store()

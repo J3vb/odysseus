@@ -114,6 +114,13 @@ services:
       - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
       - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
       - ./static/js/laptopPrograms.js:/app/static/js/laptopPrograms.js:ro
+      # The tab Problems, with everything that goes wrong.
+      - ./src/problems.py:/app/src/problems.py:ro
+      - ./src/problem_watch.py:/app/src/problem_watch.py:ro
+      - ./routes/problem_routes.py:/app/routes/problem_routes.py:ro
+      - ./static/js/problems.js:/app/static/js/problems.js:ro
+      - ./static/js/pageErrors.js:/app/static/js/pageErrors.js:ro
+      - ./static/css/problems.css:/app/static/css/problems.css:ro
       # Voice in Projects; scripts/companion_voice.py hears and speaks on Windows.
       - ./src/project_voice:/app/src/project_voice:ro
       - ./routes/project_voice_routes.py:/app/routes/project_voice_routes.py:ro

@@ -76,13 +76,14 @@ const ACTIONS = {
   message_thread: [() => 'Sent a message to a thread', count => `Sent ${count} messages to threads`],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
   list_projects: [() => 'Looked at your projects', () => 'Looked at your projects'],
+  list_problems: [() => 'Looked at what went wrong', () => 'Looked at what went wrong'],
   read_project: [name => `Looked at the project ${name}`, count => `Looked at ${count} projects`],
   search_chat: [text => `Looked for "${text}" in this chat`, count => `Looked for ${count} things in this chat`],
 };
 // These show something in the chat themselves, so they need no line in the list.
 const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
 const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
-const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
+const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
 const RESOLVED = 'Resolved';

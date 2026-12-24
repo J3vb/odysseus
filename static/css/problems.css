@@ -1,0 +1,67 @@
+/* The tab Problems (static/js/problems.js) */
+.usage-body:has(.problems) { overflow: hidden; }
+.problems { --problems-soft: color-mix(in srgb, var(--fg) 68%, var(--bg)); display: flex; flex-direction: column; height: 100%; }
+.problems :is(ul, ol) { margin: 0; padding: 0; list-style: none; }
+.problems p { margin: 0; }
+.problems .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.problems-dot { display: inline-block; width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--color-success); }
+.problems-dot.is-wrong, .is-wrong > .problems-dot { background: var(--color-error); }
+.problems-dot.is-trying { background: var(--hl-function); }
+.problems-dot.is-noted { background: var(--warn); }
+.is-off > .problems-dot { background: transparent; box-shadow: inset 0 0 0 2px var(--problems-soft); }
+
+.problems-parts { display: flex; align-items: center; gap: 24px; padding: 14px 24px; border-bottom: 1px solid var(--projects-line); }
+.problems-parts ul { flex: 1; display: flex; flex-wrap: wrap; gap: 6px 24px; font-size: 14px; }
+.problems-parts li { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.problems-parts .is-off { color: var(--problems-soft); }
+.problems-checked { white-space: nowrap; }
+
+.problems-panes { flex: 1; min-height: 0; display: flex; }
+.problems-list { flex: 0 0 clamp(300px, 30%, 430px); box-sizing: border-box; padding: 18px 14px 32px; border-right: 1px solid var(--projects-line); overflow-y: auto; }
+.usage-view .problems-list h3 { margin: 18px 10px 6px; color: var(--problems-soft); font-size: 14px; font-weight: 600; opacity: 1; }
+.usage-view .problems-list section:first-child h3 { margin-top: 0; }
+.problems-fine { padding: 0 10px 4px; }
+.problems-row { display: flex; align-items: flex-start; gap: 12px; width: 100%; padding: 10px; border: 0; border-radius: 10px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
+.problems-row:hover { background: var(--projects-raise); }
+.problems-row[aria-current] { background: color-mix(in srgb, var(--fg) 13%, var(--bg)); }
+.problems-row .problems-dot { margin-top: 7px; }
+.problems-row > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.problems-row strong { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; color: inherit; font-size: 15px; font-weight: 600; }
+.problems-row small { display: block; color: var(--problems-soft); font-size: 13.5px; }
+.problems-more { min-height: 36px; padding: 0 10px; border: 0; background: none; color: var(--problems-soft); font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.problems-list > .problems-more { margin-top: 14px; }
+.problems-more:hover { background: none; color: var(--fg); }
+
+.problems-detail { flex: 1; min-width: 0; padding: 26px 40px 48px; overflow-y: auto; }
+.problems-back { display: none; }
+.usage-view .problems-detail h2 { margin: 0 0 4px; font-size: 22px; line-height: 1.3; overflow-wrap: anywhere; }
+.usage-view .problems-detail h3 { margin: 26px 0 8px; font-size: 16px; font-weight: 600; opacity: 1; }
+.problems-detail p + p { margin-top: 6px; }
+.problems .problems-why { max-width: 68ch; margin-top: 14px; font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.problems-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+.problems-buttons .projects-btn { min-height: 38px; }
+.problems-buttons .problems-plain { border-color: transparent; background: transparent; color: var(--problems-soft); }
+.problems-buttons .problems-plain:hover { color: var(--fg); }
+.problems-times li { display: flex; gap: 18px; padding: 8px 0; border-top: 1px solid var(--projects-line); }
+.problems-times time { flex: none; min-width: 72px; color: var(--problems-soft); font: 13px/1.7 'Fira Code', monospace; }
+.problems-times :is(span, button) { min-width: 0; overflow-wrap: anywhere; }
+.problems-chat { padding: 0; border: 0; background: none; color: var(--fg); font-size: inherit; text-align: left; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.problems-chat:hover { background: none; opacity: 0.8; }
+.problems-detail pre { max-height: 340px; margin: 0; padding: 12px 16px; border-radius: 10px; background: color-mix(in srgb, black 28%, var(--bg)); color: var(--fg); font: 13px/1.55 'Fira Code', monospace; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+
+.problems-count { flex: none; min-width: 18px; box-sizing: border-box; padding: 0 5px; border-radius: 9px; background: var(--color-error); color: #1b1a18; font: 700 11px/18px 'Inter', sans-serif; text-align: center; }
+#rail-usage-storage { position: relative; }
+#rail-usage-storage .problems-count { position: absolute; top: 1px; right: 1px; min-width: 15px; padding: 0 4px; font-size: 10px; line-height: 15px; }
+
+/* On the dashboard, above the column */
+.dashboard-view .dash-pop.is-problem { border-color: var(--color-error); box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-error) 14%, transparent), 0 20px 50px color-mix(in srgb, black 35%, transparent); }
+
+@media (max-width: 900px) {
+  .problems-parts { flex-wrap: wrap; gap: 6px 24px; padding: 12px 16px; }
+  .problems-list { flex: 1; border: 0; }
+  .problems-detail { display: none; padding: 12px 16px 40px; }
+  .problems.is-detail .problems-list { display: none; }
+  .problems.is-detail .problems-detail { display: block; }
+  .problems-back { display: block; margin: 0 0 6px -10px; }
+  .problems-buttons .projects-btn, .problems-more { min-height: 44px; }
+}

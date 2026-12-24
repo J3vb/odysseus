@@ -10,7 +10,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import Callable, Optional
 
 from . import models, recap, threads_view
 from .memory import MEMORY_TOOLS
@@ -27,11 +27,13 @@ _MAX_GOAL_CHARS = 2_000
 _MAX_TASK_CHARS = 8_000
 _ERROR_IS_NEWS_S = 86_400
 _NOT_READY = ("testing", "landing", "red", "closed")
-_WEB = ("web_search", "read_page")
+# Their answers hold words of others, which must not send something to a project.
+_WEB = ("web_search", "read_page", "list_problems")
 
 PROMPT = """You are Odysseus, the main agent on the dashboard of the user. You talk with the user, think along about ideas and choices, and keep an eye on all projects.
 - Thinking along comes first. Give your own opinion with the reason, and ask one question at a time when something is not clear.
 - Every project has its own main chat, which does the work with threads. You cannot see or change files and you do not start threads yourself.
+- When the user asks what went wrong, or something in Odysseus does not work, look with list_problems.
 - Look with list_projects how the projects are before you say something about them, and with read_project when you need to know more about one.
 - When the user wants something done in a project, pass it on with message_project. Tell the user in one sentence that you passed it on. The answer comes back here later by itself.
 - When a project asked the user something and the user answers it here, pass that on with answer_question, in the words of the user. Never answer for the user yourself.
@@ -50,6 +52,7 @@ _WHY = {"question": "asks the user something", "approval": "waits for an approva
 LIST = _schema("list_projects", "All projects of the user: what they work on, what waits for the user, and the questions with their id.", {}, ())
 READ = _schema("read_project", "Read more about one project: its goal, its overview, the last answer of its main chat and its threads.", {
     "project": _text("Name of the project")}, ("project",))
+PROBLEMS = _schema("list_problems", "What went wrong in Odysseus in the last days: models, threads, schedules, GitHub, updates and errors in the log.", {}, ())
 ANSWER = _schema("answer_question", "Pass the answer of the user on to the project that asked. Only with an answer that the user gave in this chat.", {
     "question_id": _text("Id of the question from list_projects"),
     "answer": _text("The answer in the words of the user. When it is one of the choices, write that choice exactly")}, ("question_id", "answer"))
@@ -63,7 +66,7 @@ _MESSAGE = _schema(MESSAGE_TOOL, "Pass a wish or question of the user on to the 
                    "by itself.", MESSAGE_PROJECT["function"]["parameters"]["properties"], ("project", "message"))
 
 
-TOOLS = [LIST, READ, _MESSAGE, ANSWER, PROPOSE, *ASK_TOOLS, *MEMORY_TOOLS, *WEB_TOOLS, *SHOW_TOOLS, recap.SEARCH_CHAT]
+TOOLS = [LIST, READ, PROBLEMS, _MESSAGE, ANSWER, PROPOSE, *ASK_TOOLS, *MEMORY_TOOLS, *WEB_TOOLS, *SHOW_TOOLS, recap.SEARCH_CHAT]
 
 
 def clean_project(arguments: dict) -> dict:
@@ -80,7 +83,7 @@ def clean_project(arguments: dict) -> dict:
 
 
 class Dashboard:
-    names = frozenset(schema["function"]["name"] for schema in (LIST, READ, ANSWER, PROPOSE))
+    names = frozenset(schema["function"]["name"] for schema in (LIST, READ, PROBLEMS, ANSWER, PROPOSE))
     offered = frozenset(schema["function"]["name"] for schema in TOOLS)
 
     def __init__(self, runner) -> None:
@@ -89,6 +92,8 @@ class Dashboard:
         self._opening = threading.Lock()
         # The model servers that work on an answer for the dashboard, by chat.
         self.first: dict[str, str] = {}
+        # Gives what went wrong, as text. app.py puts it here, see src/problems.py.
+        self.problems: Callable[[], str] = lambda: "[not known]"
 
     # The chat itself
 
@@ -168,6 +173,8 @@ class Dashboard:
         """Returns the text for the model and what the page shows about it."""
         if name == "list_projects":
             return self._list(project["owner"]), {}
+        if name == "list_problems":
+            return _cut(self.problems()), {}
         if name == "read_project":
             return self._read(project["owner"], arguments.get("project")), {}
         if name == "propose_project":

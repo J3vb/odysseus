@@ -527,6 +527,46 @@ class Store:
                 "FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.kind = 'thread' AND p.archived_at = 0").fetchall()
         return [dict(row) for row in rows]
 
+    # For src/problem_watch.py, over all projects
+
+    def all_chats(self) -> list[dict]:
+        """Every chat with the name of its project. The model of a main chat stands with the project."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT c.id, c.project_id, c.kind, c.title, c.status, c.error, c.updated_at, c.resolved_at, p.is_dashboard, "
+                "p.name AS project_name, CASE c.kind WHEN 'main' THEN p.main_endpoint_id ELSE c.endpoint_id END AS endpoint_id, "
+                "CASE c.kind WHEN 'main' THEN p.main_model ELSE c.model END AS model "
+                "FROM chats c JOIN projects p ON p.id = c.project_id WHERE p.archived_at = 0").fetchall()
+        return [dict(row) for row in rows]
+
+    def all_schedules(self) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT s.* FROM schedules s JOIN projects p ON p.id = s.project_id WHERE p.archived_at = 0")]
+
+    def github_notes(self) -> list[dict]:
+        """The code folders that have a problem with GitHub."""
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id AS project_id, name, repo_path, github_note FROM projects WHERE github_note != '' AND archived_at = 0 "
+                "UNION ALL SELECT p.id, p.name, f.repo_path, f.github_note FROM folders f JOIN projects p ON p.id = f.project_id "
+                "WHERE f.github_note != '' AND f.removed_at = 0 AND p.archived_at = 0")]
+
+    def last_event_id(self) -> int:
+        with self._log_db() as db:
+            return db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+
+    def model_events(self, after: int) -> list[dict]:
+        with self._log_db() as db:
+            rows = db.execute("SELECT * FROM events WHERE id > ? AND kind = 'model' ORDER BY id LIMIT 1000", (after,)).fetchall()
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def last_model_event(self, chat: dict) -> Optional[dict]:
+        with self._log_db() as db:
+            row = db.execute("SELECT * FROM events WHERE project_id = ? AND chat_id = ? AND kind = 'model' ORDER BY id DESC LIMIT 1",
+                             (chat["project_id"], chat["id"])).fetchone()
+        return {**dict(row), "data": json.loads(row["data"])} if row else None
+
     def waiting_chats(self) -> list[dict]:
         with self._db() as db:
             rows = db.execute("SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id "
