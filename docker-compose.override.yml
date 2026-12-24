@@ -63,6 +63,7 @@ services:
       # Laptop meter in the sidebar; scripts/laptop_meter.py feeds it from Windows.
       - ./app.py:/app/app.py:ro
       - ./routes/laptop_meter_routes.py:/app/routes/laptop_meter_routes.py:ro
+      - ./routes/laptop_programs_routes.py:/app/routes/laptop_programs_routes.py:ro
       - ./static/index.html:/app/static/index.html:ro
       - ./static/js/laptopMeter.js:/app/static/js/laptopMeter.js:ro
       - ./static/css/laptop-meter.css:/app/static/css/laptop-meter.css:ro
@@ -112,6 +113,7 @@ services:
       - ./routes/usage_storage_routes.py:/app/routes/usage_storage_routes.py:ro
       - ./static/js/usageStorage.js:/app/static/js/usageStorage.js:ro
       - ./static/css/usage-storage.css:/app/static/css/usage-storage.css:ro
+      - ./static/js/laptopPrograms.js:/app/static/js/laptopPrograms.js:ro
       # Voice in Projects; scripts/companion_voice.py hears and speaks on Windows.
       - ./src/project_voice:/app/src/project_voice:ro
       - ./routes/project_voice_routes.py:/app/routes/project_voice_routes.py:ro

@@ -19,6 +19,7 @@ let railButton;
 let panel;
 let releaseEscape = null;
 let timer = null;
+let downloading = null;
 
 function smooth(history) {
   return history.map((value, index) => {
@@ -65,6 +66,28 @@ export function describe(stats) {
   };
 }
 
+// One line for all downloads: the first in the list is the one that is moving.
+export function describeDownloads(downloads) {
+  if (!downloads?.length) return null;
+  const [first] = downloads;
+  if (first.kind === 'update') return { text: 'Updating Odysseus', value: `${first.step}/${first.steps}`, percent: Math.round((100 * first.step) / first.steps) };
+  const percent = first.total ? Math.min(100, Math.floor((100 * first.done) / first.total)) : 0;
+  const text = downloads.length > 1 ? `Downloading 1 of ${downloads.length}` : 'Downloading';
+  return { text, value: `${percent}%`, percent };
+}
+
+function renderDownloads(downloads) {
+  downloading = describeDownloads(downloads);
+  for (const element of [button, railButton]) {
+    const row = element.querySelector('[data-downloads]');
+    row.hidden = !downloading;
+    if (!downloading) continue;
+    row.querySelector('[data-download-text]')?.replaceChildren(downloading.text);
+    row.querySelector('[data-download-value]').textContent = downloading.value;
+    row.querySelector('.laptop-meter-progress > span').style.width = `${downloading.percent}%`;
+  }
+}
+
 function meterButton(id) {
   const element = document.createElement('button');
   element.type = 'button';
@@ -83,19 +106,28 @@ function build(sidebar) {
   document.head.appendChild(stylesheet);
 
   button = meterButton('laptop-meter');
-  button.innerHTML = ROWS.map(([key, name]) => `
+  button.innerHTML = `
+    <span class="laptop-meter-download" data-downloads hidden>
+      <span><span data-download-text></span><strong data-download-value></strong></span>
+      <span class="laptop-meter-progress"><span></span></span>
+    </span>${ROWS.map(([key, name]) => `
     <span class="laptop-meter-row" data-key="${key}">
       <span class="laptop-meter-name">${name}</span>
       <svg class="laptop-meter-line" aria-hidden="true" viewBox="0 0 ${LINE_WIDTH} ${LINE_HEIGHT}" preserveAspectRatio="none"><polygon/><polyline/></svg>
       <span class="laptop-meter-value">${WARNING_ICON}<span data-value></span></span>
-    </span>`).join('');
+    </span>`).join('')}`;
 
   railButton = meterButton('laptop-meter-rail');
-  railButton.innerHTML = ROWS.map(([key, name]) => `
+  railButton.innerHTML = `
+    <span class="laptop-meter-stack" data-downloads hidden>
+      <span class="laptop-meter-label">Get</span>
+      <span data-download-value></span>
+      <span class="laptop-meter-progress"><span></span></span>
+    </span>${ROWS.map(([key, name]) => `
     <span class="laptop-meter-stack" data-key="${key}">
       <span class="laptop-meter-label">${name}${WARNING_ICON}</span>
       <span data-value></span>
-    </span>`).join('');
+    </span>`).join('')}`;
 
   panel = document.createElement('div');
   panel.id = 'laptop-meter-details';
@@ -108,7 +140,11 @@ function build(sidebar) {
       <div><span>${name}</span><strong data-value></strong></div>
       <div class="laptop-meter-track"><div></div></div>
       <div class="laptop-meter-note"></div>
-    </div>`).join('')}`;
+    </div>`).join('')}<button type="button" class="laptop-meter-programs">See what is running</button>`;
+  panel.querySelector('.laptop-meter-programs').addEventListener('click', () => {
+    closePanel();
+    document.dispatchEvent(new Event('laptop-programs-wanted'));
+  });
 
   sidebar.insertBefore(button, document.getElementById('sidebar-user-bar'));
   const railSettings = document.getElementById('rail-settings');
@@ -156,6 +192,7 @@ function setStale(reason) {
 
 function render(stats) {
   const parts = describe(stats);
+  renderDownloads(stats.stale ? [] : stats.downloads);
   for (const [key] of ROWS) {
     const row = button.querySelector(`[data-key="${key}"]`);
     const stack = railButton.querySelector(`[data-key="${key}"]`);
@@ -184,6 +221,7 @@ function render(stats) {
   }
   const spoken = DETAILS.filter(([key]) => parts[key])
     .map(([key, name]) => `${name} ${parts[key].percent}%${parts[key].full ? ', almost full' : ''}`);
+  if (downloading) spoken.push(`${downloading.text} ${downloading.value}`);
   setStale(stats.stale ? NOT_RUNNING : '');
   if (!stats.stale) {
     const label = `Laptop use: ${spoken.join(', ')}`;

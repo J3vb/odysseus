@@ -1,13 +1,16 @@
-// Usage of the local models and the space on the disk, in the place of the chat.
-// Talks only to /api/usage-storage (routes/usage_storage_routes.py).
+// Usage of the local models, the space on the disk and what runs on the laptop, in the place of the chat.
+// Talks to /api/usage-storage (routes/usage_storage_routes.py); laptopPrograms.js draws the tab Laptop.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openProjectThread } from './projects.js';
+import { programsPage } from './laptopPrograms.js';
 
 const API = `${window.location.origin}/api/usage-storage`;
+const PROGRAMS = `${window.location.origin}/api/laptop-programs`;
+const PROGRAMS_MS = 3000;
 const CHOICE_KEY = 'odysseus-usage-choice';
 const BUTTONS = ['usage-storage-btn', 'rail-usage-storage'];
-const TABS = [['usage', 'Usage'], ['storage', 'Storage']];
+const TABS = [['usage', 'Usage'], ['storage', 'Storage'], ['laptop', 'Laptop']];
 const PERIODS = [['7', '7 days'], ['30', '30 days'], ['all', 'All time']];
 const PER_BAR = { 1: 'Saved per day', 7: 'Saved per week', 28: 'Saved per 4 weeks' };
 const WHERE = { chats: 'Chats outside projects', deleted: 'Deleted projects' };
@@ -22,6 +25,7 @@ let _view = null;
 let _body = null;
 let _tab = 'usage';
 let _turn = 0;
+let _timer = null;
 let _choice = { period: '30', price: 'sonnet' };
 let _open = new Set();
 
@@ -65,8 +69,8 @@ function barLabel(day, days) {
 
 // ── Loading ──
 
-async function ask(path, method = 'GET') {
-  const response = await fetch(API + path, { method, credentials: 'same-origin' });
+async function ask(path, method = 'GET', api = API) {
+  const response = await fetch(api + path, { method, credentials: 'same-origin' });
   const answer = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof answer.detail === 'string' ? answer.detail : `The server answered with ${response.status}`);
   return answer;
@@ -87,6 +91,30 @@ async function load() {
     if (turn !== _turn || !_view) return;
     _body.replaceChildren(page(h('p', { role: 'alert' }, error.message), h('div', {}, button('Try again', load))));
   }
+}
+
+// The programs change all the time, so this tab keeps looking as long as someone can see it.
+async function loadPrograms() {
+  clearTimeout(_timer);
+  const turn = ++_turn;
+  if (!_body.firstElementChild) _body.replaceChildren(page(h('p', { role: 'status' }, 'Looking at the laptop…')));
+  try {
+    const report = await ask('', 'GET', PROGRAMS);
+    if (turn !== _turn || !_view) return;
+    showPrograms(report);
+  } catch (error) {
+    if (turn !== _turn || !_view) return;
+    _body.replaceChildren(page(h('p', { role: 'alert' }, error.message)));
+  }
+  if (!document.hidden) _timer = setTimeout(loadPrograms, PROGRAMS_MS);
+}
+
+function showPrograms(report) {
+  const kept = _body.scrollTop;
+  const fold = _body.contains(document.activeElement) ? document.activeElement.dataset.fold : '';
+  _body.replaceChildren(programsPage(report, () => showPrograms(report)));
+  _body.scrollTop = kept;
+  if (fold) _body.querySelector(`[data-fold="${fold}"]`)?.focus();
 }
 
 const page = (...parts) => h('div', { class: 'usage-page' }, parts);
@@ -297,8 +325,10 @@ function showTab(tab) {
     node.setAttribute('aria-selected', String(on));
     if (on) _body.setAttribute('aria-labelledby', node.id);
   }
+  clearTimeout(_timer);
   _body.replaceChildren();
-  load();
+  if (tab === 'laptop') loadPrograms();
+  else load();
 }
 
 function markButtons() {
@@ -338,6 +368,7 @@ function openUsage() {
 function closeUsage() {
   if (!_view) return;
   _turn += 1;
+  clearTimeout(_timer);
   document.removeEventListener('click', onSidebarClick, true);
   document.body.classList.remove('usage-open');
   _view.remove();
@@ -359,6 +390,13 @@ function init() {
   if (!PERIODS.some(([id]) => id === _choice.period)) _choice.period = '30';
   const toggle = () => (_view ? leaveUsage() : openUsage());
   for (const id of BUTTONS) document.getElementById(id)?.addEventListener('click', toggle);
+  document.addEventListener('laptop-programs-wanted', () => {
+    if (!_view) openUsage();
+    showTab('laptop');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && _view && _tab === 'laptop') loadPrograms();
+  });
   for (const opened of ['projects-opened', 'dashboard-opened']) document.addEventListener(opened, closeUsage);
 }
 
