@@ -5,7 +5,7 @@ const PULLS = 'https://github.com/J3vb/odysseus/pull/';
 const IDLE_MS = 30000;
 const ACTIVE_MS = 1000;
 const ANSWER_MS = 5000;
-const STEPS = ['Back up your data', 'Get the new version', 'Restart Odysseus', 'Check that it works'];
+const STEPS = ['Get the new version', 'Back up your data', 'Restart Odysseus', 'Check that it works'];
 const SEEN = 'odysseus-update-seen';
 const RELOADED = 'odysseus-update-reloaded';
 
@@ -21,6 +21,7 @@ const ICONS = {
 let state = null;
 let loadedCommit;
 let view = '';
+let runBefore = '';
 let problem = '';
 let notice;
 let rail;
@@ -56,12 +57,12 @@ export function describeTime(seconds, now = new Date()) {
   return `${date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} at ${time}`;
 }
 
-const isChanging = (s) => s.run?.status === 'running' || ['install', 'rollback'].includes(s.waiting);
+const isChanging = (s) => s.run?.status === 'running' || ['install', 'rollback', 'rollback_data'].includes(s.waiting);
 
 /** What the sidebar says, or null when there is nothing to say. */
 export function describeNotice(s, { loaded, seen } = {}) {
   if (isChanging(s)) return { kind: 'progress', title: 'Updating…', note: '' };
-  if (s.run?.status === 'failed' && String(s.run.started_at) !== seen) {
+  if (['failed', 'recovery_needed'].includes(s.run?.status) && String(s.run.started_at) !== seen) {
     return { kind: 'failed', title: 'Update failed', note: '' };
   }
   if (loaded && s.current?.commit && s.current.commit !== loaded) {
@@ -70,6 +71,17 @@ export function describeNotice(s, { loaded, seen } = {}) {
   if (!s.update || s.skipped) return null;
   const note = plural(s.update.count, 'change');
   return { kind: 'ready', title: s.when_idle ? 'Update waiting' : 'Update ready', note };
+}
+
+const runKey = (run) => (run ? `${run.started_at} ${run.finished_at}` : '');
+
+/** How the change ended that the page was waiting for. An older run says nothing about that. */
+export function describeOutcome(s, before) {
+  if (runKey(s.run) === before) {
+    if (s.unanswered) return { view: 'ready', problem: 'Odysseus Companion did not start the update. Check its icon next to the Windows clock.' };
+    return { view: 'ready', problem: s.companion_problem || s.error || 'The update did not start.' };
+  }
+  return { view: s.run.status === 'done' ? 'done' : 'failed', problem: '' };
 }
 
 const heading = (symbol, text) => `<h2 id="ody-update-title">${symbol}<span>${text}</span></h2>`;
@@ -117,7 +129,7 @@ function progressView() {
   const run = state.run?.status === 'running' ? state.run : null;
   const step = run ? run.step : -1;
   const back = (run?.action ?? state.waiting) === 'rollback';
-  const names = back ? STEPS.with(1, 'Get the previous version') : STEPS;
+  const names = back ? STEPS.with(0, 'Get the previous version') : STEPS;
   const rows = names.map((name, index) => {
     const now = index === Math.max(step, 0);
     const symbol = index < step ? ICONS.done : now ? ICONS.busy : '<span class="ody-update-todo"></span>';
@@ -147,7 +159,7 @@ function failedView() {
   const restored = run.message === 'restored';
   const text = restored
     ? `<p>Odysseus did not start with the ${back ? 'previous' : 'new'} version, so ${back ? 'the version you had' : 'your previous version'} is running again. Your data is as it was before.</p>${back ? '' : dim('This update is skipped until there is a newer one.')}`
-    : `<p>${safe(run.message || 'Something went wrong.')}</p>`;
+    : `<p>${safe(run.message || 'Something went wrong.')}</p>${run.status === 'recovery_needed' ? dim('Odysseus Companion keeps trying. "Check now" in Settings, System, Updates does it right away.') : ''}`;
   return heading(ICONS.failed, back ? 'Going back did not work' : 'The update did not work') + text
     + buttons(button('Show log', 'log'), button('Close', 'close', true));
 }
@@ -174,6 +186,7 @@ function renderDialog() {
 }
 
 function openView(next) {
+  if (next === 'progress' && view !== 'progress') runBefore = runKey(state.run);
   view = next;
   problem = '';
   renderDialog();
@@ -234,6 +247,7 @@ function renderCard() {
   const warnings = [];
   if (!state.companion) warnings.push('Odysseus Companion is not running on the laptop, so updates cannot be found or installed.');
   else if (state.unanswered) warnings.push('Odysseus Companion did not answer. Stop it with its icon next to the Windows clock and start it again.');
+  if (state.companion_problem) warnings.push(`The last check or update did not finish: ${state.companion_problem}`);
   if (state.error) warnings.push(state.error);
   let updateRow = '';
   if (isChanging(state)) {
@@ -254,16 +268,14 @@ function renderCard() {
 
 function render() {
   if (view === 'progress' && !isChanging(state)) {
-    if (state.run?.status === 'done') {
+    const outcome = describeOutcome(state, runBefore);
+    if (outcome.view === 'done') {
       remember(sessionStorage, RELOADED, '1');
       location.reload();
       return;
     }
-    if (state.run?.status === 'failed') openView('failed');
-    else {
-      openView('ready');
-      problem = 'Odysseus Companion did not start the update. Check its icon next to the Windows clock.';
-    }
+    openView(outcome.view);
+    problem = outcome.problem;
   }
   renderDialog();
   renderNotice();

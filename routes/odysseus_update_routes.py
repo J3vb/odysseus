@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -27,10 +28,11 @@ UNANSWERED_AFTER_SECONDS = 60
 IDLE_LOOK_SECONDS = 10
 IDLE_LOOKS_NEEDED = 3
 LOG_CHARACTERS = 100_000
+UNFINISHED = ("running", "recovery_needed")
 
 
 class UpdateAction(BaseModel):
-    action: Literal["check", "install", "install_when_idle", "cancel", "rollback"]
+    action: Literal["check", "install", "install_when_idle", "cancel", "rollback", "rollback_data"]
 
 
 class UpdateSettings(BaseModel):
@@ -71,11 +73,15 @@ def count_working(research_handler=None) -> dict:
 
 
 class OdysseusUpdates:
+    """One lock for everything: clicks and watch() run in threads of their own and share the files."""
+
     def __init__(self, folder: Path, count=count_working, clock=time.monotonic):
         self._state_path = folder / "odysseus-update.json"
         self._request_path = folder / "odysseus-update-request.json"
         self._settings_path = folder / "odysseus-update-settings.json"
         self._log_path = folder / "odysseus-update.log"
+        self._report_path = folder / "odysseus-update-companion.json"
+        self._lock = threading.RLock()
         self._companion = LaptopMeter(folder / "laptop-meter.json", clock)
         self._count = count
         self._clock = clock
@@ -116,34 +122,43 @@ class OdysseusUpdates:
         return None
 
     def read(self) -> dict:
-        state = read_json(self._state_path)
-        settings = self._settings()
-        meter = self._companion.read()
-        update = state.get("available")
-        return {
-            "known": bool(state),
-            "companion": meter["available"] and not meter["stale"],
-            "checked_at": state.get("checked_at"),
-            "error": state.get("error") or "",
-            "current": state.get("current"),
-            "update": update,
-            "skipped": bool(update) and update["commit"] == state.get("skipped"),
-            "can_go_back": bool(state.get("previous")),
-            "run": state.get("run"),
-            "waiting": self._waiting(state),
-            "unanswered": self._unanswered,
-            "when_idle": bool(update) and settings["when_idle"],
-            "auto": settings["auto"],
-            "working": self._working(),
-        }
+        with self._lock:
+            state = read_json(self._state_path)
+            settings = self._settings()
+            meter = self._companion.read()
+            update = state.get("available")
+            return {
+                "known": bool(state),
+                "companion": meter["available"] and not meter["stale"],
+                "checked_at": state.get("checked_at"),
+                "error": state.get("error") or "",
+                "current": state.get("current"),
+                "update": update,
+                "skipped": bool(update) and update["commit"] == state.get("skipped"),
+                "can_go_back": bool(state.get("previous")),
+                "can_go_back_data": bool(state.get("previous") and state.get("previous_backup")),
+                "previous_at": state.get("previous_at"),
+                "run": state.get("run"),
+                "waiting": self._waiting(state),
+                "unanswered": self._unanswered,
+                "companion_problem": str(read_json(self._report_path).get("problem") or "")[:300],
+                "when_idle": bool(update) and settings["when_idle"],
+                "auto": settings["auto"],
+                "working": self._working(),
+            }
 
     def set_auto(self, auto: bool) -> None:
-        atomic_write_json(str(self._settings_path), {**self._settings(), "auto": auto})
+        with self._lock:
+            atomic_write_json(str(self._settings_path), {**self._settings(), "auto": auto})
 
     def _set_when_idle(self, wanted: bool) -> None:
         atomic_write_json(str(self._settings_path), {**self._settings(), "when_idle": wanted})
 
     def act(self, action: str) -> None:
+        with self._lock:
+            self._act(action)
+
+    def _act(self, action: str) -> None:
         if action == "cancel":
             self._set_when_idle(False)
             return
@@ -156,6 +171,8 @@ class OdysseusUpdates:
             raise HTTPException(409, "There is no update.")
         if action == "rollback" and not now["can_go_back"]:
             raise HTTPException(409, "There is no previous version.")
+        if action == "rollback_data" and not now["can_go_back_data"]:
+            raise HTTPException(409, "There is no backup from before the update.")
         if action == "install_when_idle":
             self._idle_looks = 0
             self._set_when_idle(True)
@@ -175,6 +192,10 @@ class OdysseusUpdates:
 
     def install_when_idle(self) -> None:
         """Start a waiting update once nothing has been working for a while."""
+        with self._lock:
+            self._install_when_idle()
+
+    def _install_when_idle(self) -> None:
         now = self.read()
         run = now["run"] or {}
         wanted = now["when_idle"] or (now["auto"] and not now["skipped"])
@@ -185,7 +206,7 @@ class OdysseusUpdates:
             and now["companion"]
             and not now["error"]
             and not now["waiting"]
-            and run.get("status") != "running"
+            and run.get("status") not in UNFINISHED
             and (now["when_idle"] or not tried)
         )
         if not ready or now["working"] is None or any(now["working"].values()):
