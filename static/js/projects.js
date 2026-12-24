@@ -130,6 +130,11 @@ let _dragging = false;
 let _timer = null;
 let _tick = 0;
 let _models = [];
+const PLACES = {
+  local: { group: 'On your own computer', short: 'local' },
+  subscription: { group: 'Cloud, with your subscription', short: 'subscription', note: 'Runs in the cloud. What the chat reads goes there, and it counts for the limits of your subscription.' },
+  api: { group: 'Cloud, paid per use', short: 'paid per use', note: 'Runs in the cloud. What the chat reads goes there. You pay for every step, and Odysseus has no spending limit.' },
+};
 let _projects = [];
 let _project = null;
 let _chats = [];
@@ -1075,7 +1080,7 @@ function renderHomeModel() {
       await refresh();
     }),
   });
-  line.replaceChildren(...[noModels() || select].filter(Boolean));
+  line.replaceChildren(...[noModels() || withModelNote(select)].flat());
 }
 
 function seeOpenThread() {
@@ -1148,11 +1153,11 @@ function renderModelLine() {
   const line = part('model');
   if (!line) return;
   const model = _project?.main_model;
-  const state = JSON.stringify([_project?.id, model, _project?.commands.on, _project?.commands.mode, isArchived()]);
+  const state = JSON.stringify([_project?.id, model, _project?.main_endpoint_id, _models, _project?.commands.on, _project?.commands.mode, isArchived()]);
   if (line.dataset.state !== state) {
     line.dataset.state = state;
     line.replaceChildren(...[statusDot(model ? 'merged' : 'idle'),
-      h('span', { class: 'projects-muted' }, model ? `${model}, local` : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
+      h('span', { class: 'projects-muted' }, model ? [model, PLACES[findModel(_project.main_endpoint_id, model)?.where]?.short].filter(Boolean).join(', ') : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
   }
   const inThread = _tab === 'thread' && _threadPane?.modeLine;
   if (inThread && inThread.dataset.state !== state) {
@@ -1418,13 +1423,32 @@ async function openThread(id, view = 'chat') {
 
 function modelSelect(endpointId, model, emptyLabel, props = {}) {
   const value = endpointId ? JSON.stringify([endpointId, model]) : '';
-  const options = _models.map(item => [JSON.stringify([item.endpoint_id, item.model]), `${item.model} (${item.endpoint})`]);
-  if (value && !options.some(([key]) => key === value)) options.unshift([value, `${model} (not available now)`]);
+  const option = (key, label) => h('option', { value: key, selected: key === value }, label);
   return h('select', { class: 'projects-field-input', ...props },
-    [['', emptyLabel], ...options].map(([key, label]) => h('option', { value: key, selected: key === value }, label)));
+    option('', emptyLabel),
+    value && !findModel(endpointId, model) && option(value, `${model} (not available now)`),
+    Object.entries(PLACES).map(([where, { group }]) => {
+      const items = _models.filter(item => item.where === where);
+      return items.length > 0 && h('optgroup', { label: group },
+        items.map(item => option(JSON.stringify([item.endpoint_id, item.model]), `${item.model} (${item.endpoint})`)));
+    }));
 }
 
-const canThink = (endpointId, model) => _models.some(item => item.endpoint_id === endpointId && item.model === model && item.thinks);
+// Says below the choice what a cloud model means.
+function withModelNote(select, inherited = ['', '']) {
+  const note = h('small', { class: 'projects-model-note', role: 'status' });
+  const look = () => {
+    const chosen = readModel(select);
+    note.textContent = PLACES[findModel(...(chosen[1] ? chosen : inherited))?.where]?.note || '';
+    note.hidden = !note.textContent;
+  };
+  select.addEventListener('change', look);
+  look();
+  return [select, note];
+}
+
+const findModel = (endpointId, model) => _models.find(item => item.endpoint_id === endpointId && item.model === model);
+const canThink = (endpointId, model) => Boolean(findModel(endpointId, model)?.thinks);
 
 function thinkingButton(chat) {
   const choose = thinking => attempt(async () => {
@@ -1785,7 +1809,7 @@ function form(body, title, fields, buttonText, onsubmit, busyText = () => button
 }
 
 function noModels() {
-  return _models.length ? null : h('div', { class: 'is-error' }, 'No local model found. Add your local model server in the settings of Odysseus first. Projects do not use cloud models yet.');
+  return _models.length ? null : h('div', { class: 'is-error' }, 'No model found. Add one in the settings of Odysseus first, under Add Models.');
 }
 
 // A field for a repository, and the choice of its branch as soon as there is one.
@@ -1837,8 +1861,9 @@ function renderNewProject(body) {
   const goal = textArea('', 3, { maxLength: 4000 });
   const { repo, cloning, chosen } = repoWithBranch('', isLink, { placeholder: 'Empty: Odysseus makes a new folder' });
   const model = modelSelect('', '', 'Choose later');
-  if (_models.length === 1) model.selectedIndex = 1;
-  form(body, 'New project', [noModels(), field('Name', name), field('What do you want to work on? (optional)', goal), field('Code folder or GitHub link', repo), cloning, field('Local model', model)],
+  const own = _models.filter(item => item.where === 'local');
+  if (own.length === 1) model.value = JSON.stringify([own[0].endpoint_id, own[0].model]);
+  form(body, 'New project', [noModels(), field('Name', name), field('What do you want to work on? (optional)', goal), field('Code folder or GitHub link', repo), cloning, field('Model of the main chat and the threads', withModelNote(model))],
     'Create project', async () => {
       const [endpoint_id, modelName] = readModel(model);
       const project = await api('/projects', 'POST', { name: name.value, goal: goal.value, repo_path: repo.value, branch: chosen(), endpoint_id, model: modelName });
@@ -1856,7 +1881,7 @@ function renderNewThread(body) {
   const model = modelSelect('', '', `${_project.thread_model || 'none chosen'}, from the project`);
   const folders = openFolders();
   const code = h('select', { class: 'projects-field-input' }, folders.map(item => h('option', { value: item.id }, item.name)));
-  form(body, 'New thread', [field('Title', title), folders.length > 1 && field('Code', code), field('Task', task), tray.node, field('Model', model)], 'Start thread', async () => {
+  form(body, 'New thread', [field('Title', title), folders.length > 1 && field('Code', code), field('Task', task), tray.node, field('Model', withModelNote(model, [_project.thread_endpoint_id, _project.thread_model]))], 'Start thread', async () => {
     const [endpoint_id, modelName] = readModel(model);
     const chat = await api(`/projects/${_project.id}/threads`, 'POST',
       { title: title.value, task: task.value, endpoint_id, model: modelName, folder: code.value, pictures: tray.sent() });
@@ -1877,8 +1902,8 @@ function renderSettings(body) {
   const overview = textArea(_project.overview, 8, { maxLength: 12000 });
   form(body, 'Settings', [
     noModels(), field('Name', name), field('Goal', goal),
-    field('Model of the main chat', main), thinkingField('Thinking in the main chat', mainThinking, main),
-    field('Model of the threads', thread), thinkingField('Thinking in new threads', threadThinking, thread),
+    field('Model of the main chat', withModelNote(main)), thinkingField('Thinking in the main chat', mainThinking, main),
+    field('Model of the threads', withModelNote(thread)), thinkingField('Thinking in new threads', threadThinking, thread),
     field('Instructions for every chat', instructions), field('Decisions and current state', overview),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);

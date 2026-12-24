@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from src.project_threads import models
 from src.project_threads.models import free_stream
-from src.project_threads.runner import Busy, RunFailed, Runner, _events
+from src.project_threads.runner import CLOUD_ANSWER_TOKENS, Busy, RunFailed, Runner, ask_model
 from src.project_threads.store import ACTIVE_STATUSES, ASKING, WAITING
 from src.project_threads.tools import parse_arguments
 
@@ -207,8 +207,7 @@ class Conversation:
         project = self._runner.store.get_project(self.project_id)
         if project is None:
             raise RunFailed("This project does not exist any more.")
-        target = await asyncio.to_thread(
-            models.resolve, project["owner"], project["main_endpoint_id"], project["main_model"])
+        target = await asyncio.to_thread(self._target, project)
         for _ in range(MOST_ROUNDS):
             system = {"role": "system", "content": self._prompt(project)}
             calls = await self._say_answer(target, [system, *messages])
@@ -221,14 +220,21 @@ class Conversation:
             if self._answered and all(call["function"]["name"] == "tell_main_chat" for call in calls):
                 return  # It already said that it passes this on.
 
+    def _target(self, project: dict) -> models.ModelTarget:
+        """A local model talks, because that is fast. The main chat can still use a model in the cloud."""
+        endpoint_id, model = project["main_endpoint_id"], project["main_model"]
+        if models.is_cloud(endpoint_id):
+            local = self._runner.dashboard.local_model(self.owner)
+            endpoint_id, model = local if local[1] else (endpoint_id, model)
+        return models.resolve(project["owner"], endpoint_id, model)
+
     async def _say_answer(self, target: models.ModelTarget, messages: list[dict]) -> list[dict]:
         sentences: asyncio.Queue[Optional[str]] = asyncio.Queue()
         speaker = asyncio.create_task(self._speak(sentences))
         rest, calls = "", []
         try:
-            async for event in _events(self._stream(
-                    target.url, target.model, messages, temperature=0.4, max_tokens=MOST_WORDS_TOKENS,
-                    headers=target.headers, tools=TOOLS, session_id=f"voice-{self.project_id}", thinking_mode="off")):
+            async for event in ask_model(self._stream, target, messages, TOOLS, f"voice-{self.project_id}", "off", temperature=0.4,
+                                         max_tokens=MOST_WORDS_TOKENS if target.is_local else CLOUD_ANSWER_TOKENS):
                 if isinstance(event.get("delta"), str) and not event.get("thinking"):
                     ready, rest = cut_sentences(rest + event["delta"])
                     for sentence in ready:
@@ -237,7 +243,7 @@ class Conversation:
                     calls = event.get("calls") or []
                 elif event.get("type") == "usage":
                     usage = event.get("data") or {}
-                    self._runner.store.add_usage(self.project_id, self._main_id, target.model, True, 0,
+                    self._runner.store.add_usage(self.project_id, self._main_id, target.model, target.is_local, 0,
                                                  usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
             sentences.put_nowait(rest)
             sentences.put_nowait(None)
