@@ -45,7 +45,7 @@ elif args[:2] == ["auth", "login"]:
 elif args[:2] == ["auth", "logout"]:
     os.path.exists(login) and os.remove(login)
 else:
-    log(args=args, env=sorted(os.environ), pid=os.getpid(),
+    log(args=args, env=sorted(os.environ), pid=os.getpid(), remember=os.environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL"),
         system=open(args[args.index("--system-prompt-file") + 1]).read() if "--system-prompt-file" in args else "")
     for line in sys.stdin:
         asked = json.loads(line)
@@ -346,6 +346,13 @@ def test_a_longer_conversation_keeps_its_beginning_the_same():
     assert texts[0].startswith("<user-") and "[Used the tool look with {}]" in texts[1] and texts[2].startswith("<tool-result-")
     # What was sent up to here can be read from the cache next time.
     assert [("cache_control" in part) for part in first["content"]] == [False, False, True, False]
+
+
+def test_all_parts_are_remembered_for_the_same_time(claude, key):
+    """The API refuses a request where a part of Odysseus has another ttl than those of Claude Code."""
+    assert "error" not in "".join(ask([*HELLO, {"role": "assistant", "content": "Hello"}, {"role": "user", "content": "Again"}], key))
+    started, asked = claude.log()[-2:]
+    assert [part["cache_control"]["ttl"] for part in asked["content"] if "cache_control" in part] == [started["remember"]]
 
 
 def test_pictures_go_along():

@@ -36,6 +36,9 @@ UPDATE_SECONDS = 24 * 3600
 RETRY_SECONDS = 5 * 60
 MAX_REQUEST_BYTES = 64 * 1024**2
 AT_ONCE = 6
+# How long Anthropic remembers a conversation. Claude Code picks this itself, and differently for a plan than for
+# paid extra usage. The API refuses a request that mixes the two, so it has to be the same for all parts.
+REMEMBER = "1h"
 _URL = re.compile(rb"https://[!-~]+")
 _CODE = re.compile(r"[A-Za-z0-9_\-#.~=+/]{4,4000}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,99}")
@@ -171,7 +174,7 @@ class Claude:
         """No API key ever gets in here, so nothing can be paid through the API by accident."""
         return {**{name: os.environ[name] for name in _PASSED_ON if name in os.environ},
                 "HOME": self.home, "TMPDIR": tempfile.gettempdir(), "TERM": "dumb", "NO_COLOR": "1",
-                "DISABLE_AUTOUPDATER": "1"}
+                "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_PROMPT_CACHE_TTL": REMEMBER}
 
     def _folder(self) -> str:
         """Claude Code tells the model where it is, so give it an empty place with a plain name."""
@@ -325,6 +328,8 @@ class Claude:
         content = request["content"]
         if not isinstance(content, list) or not content:
             raise Problem("There is nothing to ask.", 400)
+        content = [{**part, "cache_control": {"type": "ephemeral", "ttl": REMEMBER}} if "cache_control" in part else part
+                   for part in content]
         arguments = [*self._print_mode(), "--include-partial-messages", "--model", model]
         if effort in _EFFORTS:
             arguments += ["--effort", effort]
