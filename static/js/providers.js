@@ -110,6 +110,7 @@ export function providerLogo(modelId) {
 const _ENDPOINT_LABELS = [
   [/(^|\.)githubcopilot\.com$/i, "GitHub Copilot"],
   [/(^|\.)chatgpt\.com$/i, "ChatGPT Subscription"],
+  [/^claude-code\.invalid$/i, "Claude Subscription"],
   [/(^|\.)featherless\.ai$/i, "Featherless.ai"],
   [/(^|\.)openrouter\.ai$/i, "OpenRouter"],
   [/(^|\.)anthropic\.com$/i, "Anthropic"],

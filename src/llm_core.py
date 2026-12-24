@@ -1096,6 +1096,9 @@ def _detect_provider(url: str) -> str:
     from src.chatgpt_subscription import is_chatgpt_subscription_base
     if is_chatgpt_subscription_base(url):
         return "chatgpt-subscription"
+    from src.claude_code.client import PROVIDER, is_claude_subscription
+    if is_claude_subscription(url):
+        return PROVIDER
     from src.copilot import is_copilot_base
     if is_copilot_base(url):
         return "copilot"
@@ -1351,6 +1354,8 @@ def _provider_label(url: str) -> str:
     if _host_match(url, "groq.com"): return "Groq"
     from src.chatgpt_subscription import is_chatgpt_subscription_base
     if is_chatgpt_subscription_base(url): return "ChatGPT Subscription"
+    from src.claude_code.client import NAME, is_claude_subscription
+    if is_claude_subscription(url): return NAME
     from src.copilot import is_copilot_base
     if is_copilot_base(url): return "GitHub Copilot"
     if _host_match(url, "featherless.ai"): return "Featherless.ai"
@@ -2309,6 +2314,13 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
              thinking_mode: Optional[str] = None,
              reasoning_effort: Optional[str] = None) -> str:
     """Synchronous LLM call with optional prompt type enhancement."""
+    if _detect_provider(url) == "claude-subscription":
+        from concurrent.futures import ThreadPoolExecutor
+
+        # This runs in and outside of an event loop, so give the call a thread with a loop of its own.
+        with ThreadPoolExecutor(1) as pool:
+            return pool.submit(lambda: asyncio.run(llm_call_async(
+                url, model, messages, headers=headers, reasoning_effort=reasoning_effort))).result()
     h = _provider_headers(_detect_provider(url))
     # Tolerate headers that arrive as a JSON string (some sessions stored them
     # double-encoded) — otherwise h.update() throws "dictionary update sequence
@@ -2684,7 +2696,7 @@ async def llm_call_async(
             return cached_response, (_get_cached_response_model(cache_key) or model)
         return cached_response
 
-    if provider == "chatgpt-subscription":
+    if provider in ("chatgpt-subscription", "claude-subscription"):
         # ChatGPT/Codex requires streamed Responses requests even for callers
         # that want a plain string (auto-title, memory extraction, etc.).
         # Reuse stream_llm's validated Codex SSE path and collect deltas.
@@ -2730,7 +2742,7 @@ async def llm_call_async(
                     continue
                 if event_is_error or data.get("error") or (data.get("status") and data.get("text")):
                     status = int(data.get("status") or 502)
-                    text = data.get("text") or data.get("error") or "ChatGPT Subscription request failed"
+                    text = data.get("text") or data.get("error") or "The subscription request failed"
                     error_type = (
                         _FallbackIneligibleHTTPException
                         if data.get("fallback_eligible") is False
@@ -2742,7 +2754,7 @@ async def llm_call_async(
                     if isinstance(reported_model, str) and reported_model.strip():
                         actual_model = reported_model.strip()
                 delta = data.get("delta")
-                if isinstance(delta, str):
+                if isinstance(delta, str) and not data.get("thinking"):
                     parts.append(delta)
         response = "".join(parts)
         _set_cached_response(cache_key, response, actual_model=actual_model)
@@ -2948,7 +2960,41 @@ def _stream_target_url(url: str) -> str:
         return _normalize_ollama_url(url)
     if provider == "chatgpt-subscription":
         return _normalize_chatgpt_subscription_url(url)
+    if provider == "claude-subscription":
+        return url
     return _normalize_openai_chat_url(url)
+
+
+async def _stream_claude_subscription(model: str, messages: List[Dict], headers: Optional[Dict],
+                                      reasoning_effort: Optional[str]):
+    """Claude with the user's own subscription, through Claude Code. See src/claude_code."""
+    from src.claude_code import client
+
+    actual_model = ""
+    try:
+        if not client.may_ask(headers):
+            raise client.ClaudeProblem("Claude Subscription is not connected. Connect it in Settings, Add Models.", 401)
+        async for part in client.stream(client.build_request(model, messages, reasoning_effort)):
+            if part.get("model") and not actual_model:
+                actual_model = _reported_model_name(part["model"])
+                model_event = _model_actual_event(model, actual_model)
+                if model_event:
+                    yield model_event
+            if part.get("thinking"):
+                yield _stream_delta_event(part["thinking"], thinking=True)
+            if part.get("text"):
+                yield _stream_delta_event(part["text"])
+            if part.get("done"):
+                usage = _normalize_usage_counts(part.get("input_tokens"), part.get("output_tokens"))
+                if usage:
+                    _annotate_usage_model(usage, model, actual_model)
+                    yield f'data: {json.dumps({"type": "usage", "data": usage})}\n\n'
+        yield "data: [DONE]\n\n"
+    except client.ClaudeProblem as problem:
+        text = str(problem)
+        if problem.status == 401 and "Settings" not in text:
+            text = "Claude is signed out. Sign in again in Settings, Added Models."
+        yield f'event: error\ndata: {json.dumps({"status": problem.status, "text": text})}\n\n'
 
 
 async def stream_llm(url: str, model: str, messages: List[Dict], temperature: float = LLMConfig.DEFAULT_TEMPERATURE,
@@ -3011,6 +3057,11 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
         messages_copy = [{"role": "system", "content": "\n\n".join(sys_parts)}] + non_sys
     else:
         messages_copy = non_sys
+
+    if provider == "claude-subscription":
+        async for chunk in _stream_claude_subscription(model, messages_copy, headers, reasoning_effort):
+            yield chunk
+        return
 
     if provider == "anthropic":
         target_url = _normalize_anthropic_url(url)
