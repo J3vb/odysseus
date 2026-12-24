@@ -438,6 +438,11 @@ VARIABLE_NOTES: dict[str, tuple[str, str, str]] = {
         "On by default. Set 0, false, no or off to drop the gate that checks a local "
         "endpoint before routing a request to it.",
     ),
+    "ODYSSEUS_CLAUDE_CODE_SOCKET": (
+        "Model routing and providers", INTERNAL,
+        "Socket of the container that runs Claude Code for the Claude Subscription. "
+        "docker-compose.override.yml mounts it at the default path.",
+    ),
     "ODYSSEUS_FIRST_TOKEN_TIMEOUT": (
         "Model routing and providers", USER,
         "Seconds to wait for the first streamed token from a local endpoint before "
