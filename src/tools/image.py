@@ -66,7 +66,11 @@ async def do_edit_image(content: str, owner: Optional[str] = None) -> Dict:
         root = Path(GENERATED_IMAGES_DIR).resolve()
         source_name = Path(str(source.filename or "")).name
         source_path = (root / source_name).resolve()
-        if source_name != source.filename or source_path.parent != root or not source_path.is_file():
+        from src.project_threads.gallery import path_of
+        from_project = path_of(source.filename)
+        if from_project:
+            source_path = from_project
+        elif source_name != source.filename or source_path.parent != root or not source_path.is_file():
             return {"error": "Image file not found", "exit_code": 1}
 
         if action == "prompt":

@@ -43,6 +43,8 @@ This spec covers media surfaces in:
 
 Frontend gallery behavior includes upload progress, folder-drop album import, stale-while-revalidate cards, saved editor projects, detail actions, bulk delete/download, and cache-busted image refreshes.
 
+Pictures of Projects (sent by the user, made or shown by a chat, or added as a project file; no SVG) come into the gallery through `src/project_threads/gallery.py`. It runs when the first page of the library is read, before a thread or project is deleted, and before the gallery is wiped. A picture is a hard link in `data/project_threads/gallery` to the project's file (a copy where links are not possible), so its bytes are on the disk once and it stays when either side deletes it. `path_of()` finds it for the resolvers of `data/generated_images`. Edits go through `write_apart()` and must never write into the existing file. `GalleryImage.project_*` holds the source; inactive rows with a `project_file_id` remember pictures that must not come back. Search also covers the project, the thread and the message or description that belongs to the picture, and `project=<id>` filters.
+
 Album assignment and gallery image detail/update endpoints enforce owner scope and fail closed when no authenticated owner is available instead of falling back to broad access.
 
 Generated media provenance:
