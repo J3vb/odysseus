@@ -44,6 +44,20 @@ class ProjectCreate(BaseModel):
     model: str = Field(default="", max_length=300)
 
 
+class ProposedProject(BaseModel):
+    message_id: int
+    name: str = Field(min_length=1, max_length=80)
+    goal: str = Field(default="", max_length=MAX_GOAL_CHARS)
+    first_task: str = Field(default="", max_length=8_000)
+    code: str = Field(default="", max_length=1000)
+
+
+class PassedAnswer(BaseModel):
+    chat_id: str = Field(max_length=64)
+    message_id: int
+    answer: str = Field(min_length=1, max_length=8_000)
+
+
 class ProjectUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     main_endpoint_id: Optional[str] = Field(default=None, max_length=100)
@@ -221,6 +235,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     pages = APIRouter(tags=["project-threads"])
     created: dict[str, Runner] = {"runner": runner} if runner else {}
     creating = threading.Lock()
+    making = asyncio.Lock()
 
     def service() -> Runner:
         with creating:
@@ -259,6 +274,13 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if project is None:
             raise HTTPException(404, "Project not found")
         return project if also_archived else check_archive(request, project)
+
+    def normal_project_for(request: Request, project_id: str, also_archived: bool = False) -> dict:
+        """The chat on the dashboard is a project too, but it has no threads and always stays."""
+        project = project_for(request, project_id, also_archived)
+        if project["is_dashboard"]:
+            raise HTTPException(400, "This does not work for the chat on the dashboard")
+        return project
 
     def chat_for(request: Request, chat_id: str) -> tuple[dict, dict]:
         owner = user(request)
@@ -688,7 +710,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.post("/projects/{project_id}/archive")
     async def archive_project(request: Request, project_id: str, body: Switch):
         try:
-            await service().archive_project(project_for(request, project_id, also_archived=True), body.on)
+            await service().archive_project(normal_project_for(request, project_id, also_archived=True), body.on)
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
         return show_project(service().store.get_project(project_id))
@@ -783,9 +805,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         service().store.take_folder_out(folder)
         return show_project(service().store.get_project(project_id))
 
-    @router.post("/projects")
-    async def create_project(request: Request, body: ProjectCreate):
-        owner = user(request)
+    async def make_project(owner: str, body: ProjectCreate) -> dict:
         name = body.name.strip()
         if not name:
             raise HTTPException(400, "Give the project a name")
@@ -805,11 +825,59 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             main_endpoint_id=body.endpoint_id, main_model=body.model,
             thread_endpoint_id=body.endpoint_id, thread_model=body.model)
         await link_itself(project, linked)
-        if body.goal.strip():
-            remember_typed(service().store, project_id, body.goal)
-            if body.model:
-                service().begin(project)
-        return show_project(service().store.get_project(project_id))
+        return service().store.get_project(project_id)
+
+    @router.post("/projects")
+    async def create_project(request: Request, body: ProjectCreate):
+        project = await make_project(user(request), body)
+        remember_typed(service().store, project["id"], body.goal)
+        if body.goal.strip() and body.model:
+            service().begin(project)
+        return show_project(service().store.get_project(project["id"]))
+
+    # The chat on the dashboard, see src/project_threads/dashboard.py
+
+    async def dashboard_for(request: Request) -> dict:
+        return await asyncio.to_thread(service().dashboard.open, user(request))
+
+    @router.get("/dashboard")
+    async def get_dashboard(request: Request):
+        return {"project_id": (await dashboard_for(request))["id"]}
+
+    @router.get("/dashboard/now")
+    async def dashboard_now(request: Request):
+        owner = user(request)
+        service().pulls.wake()
+        return await asyncio.to_thread(service().dashboard.now, owner)
+
+    @router.post("/dashboard/answers")
+    async def pass_answer_on(request: Request, body: PassedAnswer):
+        asking, _ = chat_for(request, body.chat_id)
+        if not body.answer.strip():
+            raise HTTPException(400, "The answer is empty")
+        remember_typed(service().store, asking["id"], body.answer)
+        project = await dashboard_for(request)
+        try:
+            return service().dashboard.answered(project, body.chat_id, body.message_id, body.answer)
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ToolError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/dashboard/projects")
+    async def create_proposed_project(request: Request, body: ProposedProject):
+        """The user pressed the button below a project that the chat on the dashboard proposed."""
+        project = await dashboard_for(request)
+        async with making:
+            try:
+                message = service().dashboard.proposal(project, body.message_id)
+            except Busy as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except ToolError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            new = await make_project(project["owner"], ProjectCreate(
+                name=body.name, goal=body.goal, repo_path=body.code, endpoint_id=project["main_endpoint_id"], model=project["main_model"]))
+            return service().dashboard.made(project, message, new, body.model_dump(exclude={"message_id"}))
 
     @router.get("/projects/{project_id}")
     async def get_project(request: Request, project_id: str):
@@ -998,14 +1066,14 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str):
         try:
-            await service().delete_project(project_for(request, project_id, also_archived=True))
+            await service().delete_project(normal_project_for(request, project_id, also_archived=True))
         except Busy as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"deleted": project_id}
 
     @router.post("/projects/{project_id}/threads")
     async def create_thread(request: Request, project_id: str, body: ThreadCreate):
-        project = project_for(request, project_id)
+        project = normal_project_for(request, project_id)
         await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
         pictures = [picture.read() for picture in body.pictures]
         remember_typed(service().store, project_id, body.task)
@@ -1019,7 +1087,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     async def move_chat(request: Request, project_id: str, body: MovedChat):
         """Copy a normal chat to a new thread. The page then puts the chat itself in the archive."""
         from src import agent_runs
-        project = project_for(request, project_id)
+        project = normal_project_for(request, project_id)
         owner, session_id = project["owner"], body.session_id
         title = await asyncio.to_thread(normal_chat.find, session_id, owner)
         if title is None:

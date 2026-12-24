@@ -1,8 +1,9 @@
 // static/js/projects.js
 //
 // Projects view next to the sidebar: the main chat of a project on the left,
-// its threads, files, log and settings on the right. Talks only to
-// /api/project-threads (routes/project_thread_routes.py).
+// its threads, files, log and settings on the right. The chat on the dashboard
+// is the main chat of a hidden project and runs here too, see openHome. Talks
+// only to /api/project-threads (routes/project_thread_routes.py).
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import markdownModule from './markdown.js';
@@ -14,6 +15,7 @@ import { initProjectMove } from './projectMove.js';
 import { CHANGES, ownSettingParts } from './projectOwnSettings.js';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { ProjectVoice } from './projectVoice.js';
+import { dashboardParts } from './dashboardChat.js';
 import { fileParts } from './projectFiles.js';
 import { scheduleParts } from './projectSchedules.js';
 
@@ -73,9 +75,12 @@ const ACTIONS = {
   stop_thread: [() => 'Stopped a thread', count => `Stopped ${count} threads`],
   message_thread: [() => 'Sent a message to a thread', count => `Sent ${count} messages to threads`],
   read_thread: [() => 'Read the work of a thread', count => `Read the work of ${count} threads`],
+  list_projects: [() => 'Looked at your projects', () => 'Looked at your projects'],
+  read_project: [name => `Looked at the project ${name}`, count => `Looked at ${count} projects`],
+  search_chat: [text => `Looked for "${text}" in this chat`, count => `Looked for ${count} things in this chat`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project', 'read_settings', ...CHANGES];
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
 const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
 const FROM = { main: 'From the main chat', schedule: 'Scheduled' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
@@ -119,6 +124,8 @@ const ICONS = {
 };
 
 let _view = null;
+// Whether _view is the dashboard. It has a chat, and none of the other parts.
+let _isHome = false;
 let _dragging = false;
 let _timer = null;
 let _tick = 0;
@@ -207,6 +214,10 @@ const projectMessages = messageParts({ h, api, attempt });
 const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
 const connections = connectionParts({ h, api, attempt, bindMenuDismiss, openSettings: () => settingsModule.open('integrations') });
 
+const home = dashboardParts({
+  h, icon, button, api, attempt, markdown, projects: () => activeProjects(), openProject: id => openProjects(id),
+});
+
 const part = name => _view?.querySelector(`[data-part="${name}"]`);
 const chatById = id => _chats.find(chat => chat.id === id);
 const isBusy = chat => chat && (chat.status === 'running' || chat.status === 'queued');
@@ -273,7 +284,7 @@ function needsUser(chat) {
   return chat.status === 'stopped' ? 'it has stopped' : 'read its answer';
 }
 
-function ago(seconds) {
+export function ago(seconds) {
   const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
   if (minutes < 1) return 'now';
   if (minutes < 60) return `${minutes}m`;
@@ -434,7 +445,7 @@ class ChatPane {
     this.picker = h('input', { type: 'file', hidden: true, multiple: true, onchange: () => attempt(() => this.addPicked()) });
     this.sendButton = h('button', { type: 'button', class: 'projects-send', title: 'Send', 'aria-label': 'Send', onclick: () => this.send() }, icon('send'));
     this.stopButton = button('Stop', () => this.stop(), { symbol: 'stop', hidden: true });
-    this.plus = iconButton('Add a file or a connection', 'plus', () => connections.menu(
+    this.plus = _isHome ? iconButton('Add files or photos', 'plus', () => this.picker.click()) : iconButton('Add a file or a connection', 'plus', () => connections.menu(
       this.plus, this.composer, chatId, chatById(chatId).kind === 'thread', () => this.picker.click()), { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
     this.archived = h('div', { class: 'projects-ask projects-archived', hidden: true }, h('div', { class: 'projects-ask-text' }, 'This project is archived'),
       h('small', {}, 'You can still read everything. Threads and scheduled tasks do not run.'),
@@ -480,6 +491,12 @@ class ChatPane {
     this.input.style.height = `${Math.min(this.input.scrollHeight, 180)}px`;
   }
 
+  fill(text) {
+    this.input.value = _drafts[this.chatId] = text;
+    this.fitInput();
+    this.input.focus();
+  }
+
   addPicked() {
     const files = [...this.picker.files];
     this.picker.value = '';
@@ -514,7 +531,7 @@ class ChatPane {
   }
 
   needsKey() {
-    return JSON.stringify([threads().map(needsUser), isArchived(), _files.length, chatById(this.chatId)?.inbox]);
+    return JSON.stringify([threads().map(needsUser), isArchived(), _files.length, chatById(this.chatId)?.inbox, _isHome && activeProjects().map(project => [project.id, project.name])]);
   }
 
   render(forceScroll = false) {
@@ -532,22 +549,34 @@ class ChatPane {
       const shows = message.role === 'report'
         ? [why, why && thread.title, why && madeFiles().filter(file => file.chat_id === thread.id).map(file => file.id)]
         : (message.meta.pictures || []).map(picture => _files.some(file => file.id === picture.id));
-      const key = JSON.stringify(shows);
+      const key = JSON.stringify([shows, _isHome && message.role === 'assistant' && activeProjects().map(project => project.name)]);
       const known = this.nodes.get(message.id);
       if (known?.key === key) return known.node;
-      const node = message.role === 'report' ? needsLine(thread, why) : messageNode(message, message === this.messages[0]);
+      const node = message.meta.passed ? home.passed(message)
+        : message.role === 'report' ? needsLine(thread, why)
+          : _isHome && message.role === 'assistant' ? message.content && home.answer(message) : messageNode(message, message === this.messages[0]);
       this.nodes.set(message.id, { key, node });
       return node;
     };
-    const nodes = [...this.between(0), ...this.messages.flatMap(message => [nodeOf(message), this.between(message.id)].flat())].filter(Boolean);
-    if (this.liveText) nodes.push(h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
+    let day = '';
+    const dayOf = message => {
+      const date = new Date(message.created_at * 1000).toDateString();
+      if (!_isHome || date === day) return null;
+      day = date;
+      return this.keep(`day-${message.id}`, [new Date().toDateString()], () => home.day(message.created_at));
+    };
+    const nodes = [...this.between(0), ...this.messages.flatMap(message => {
+      const shown = [nodeOf(message), this.between(message.id)].flat().filter(Boolean);
+      return shown.length ? [dayOf(message), ...shown] : [];
+    })].filter(Boolean);
+    if (this.liveText) nodes.push(_isHome ? home.says(markdown(this.liveText)) : h('div', { class: 'projects-message is-assistant' }, markdown(this.liveText)));
     for (const item of chatById(this.chatId)?.inbox || []) {
       nodes.push(h('div', { class: 'projects-message is-user is-waiting' },
         h('div', { class: 'projects-from-main' }, sentBy(item) ? `${sentBy(item)}, read ${item.project ? 'after this' : 'at the next step'}` : 'Read at the next step'),
         h('div', { class: 'projects-text projects-plain' }, [item.text, ...item.pictures].filter(Boolean).join('\n'))));
     }
     if (!nodes.length) {
-      nodes.push(h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
+      nodes.push(_isHome ? this.keep('welcome', [], () => home.welcome(text => this.fill(text))) : h('div', { class: 'projects-empty' }, 'Ask a question about the project, or describe what has to change. The main chat starts threads for work on files.'));
     }
     // Moving a frame loads it again, so nodes that are already in place stay there.
     nodes.forEach((node, index) => {
@@ -577,6 +606,7 @@ class ChatPane {
       if (thread) return startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
       if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
+      if (message.meta.passed) return home.passed(message);
       if (message.meta.sent_to) return projectMessages.sent(message, calls.get(message.meta.call_id));
       if (message.meta.ok && message.meta.name === 'remember') {
         return h('div', { class: 'projects-aside' }, `Saved to the memory: ${message.content.replace(/^.*?: /, '')}`);
@@ -593,6 +623,15 @@ class ChatPane {
             this.render();
           })));
       }
+    }
+    if (message.meta.new_project) {
+      result.push(this.keep(`new-${message.id}`, [message.meta.new_project, activeProjects().some(project => project.id === message.meta.new_project.project_id)],
+        () => home.proposal(message, async changed => {
+          Object.assign(message, changed);
+          await attempt(loadProjects);
+          await attempt(refresh);
+          this.render();
+        })));
     }
     const { suggested } = message.meta;
     if (suggested) {
@@ -671,6 +710,7 @@ class ChatPane {
   }
 
   async send() {
+    await attempt(async () => this.dictation?.finish());
     const text = this.input.value.trim();
     const pictures = this.tray.sent();
     if ((!text && !pictures.length) || this.sending) return;
@@ -947,6 +987,7 @@ function bubble(message) {
   });
   const files = message.meta.files || [];
   if (!message.content && !pictures.length && !files.length) return null;
+  if (_isHome && message.meta.from === 'project') return home.heard(message);
   if (message.meta.from === 'github') {
     return h('details', { class: 'projects-from' }, h('summary', {}, message.meta.title), h('pre', {}, message.content));
   }
@@ -978,7 +1019,7 @@ function takeProject(data) {
 
 async function openProject(id) {
   const turn = ++_opening;
-  localStorage.setItem(LAST_PROJECT_KEY, id);
+  if (!_isHome) localStorage.setItem(LAST_PROJECT_KEY, id);
   const data = await api(`/projects/${id}`);
   if (turn !== _opening || !_view) return;
   takeProject(data);
@@ -986,14 +1027,15 @@ async function openProject(id) {
   forgetFiles();
   _rows = new Map();
   _threadPane = null;
-  _tab = 'threads';
-  _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, 'Ask something or give a task');
+  _tab = _isHome ? 'home' : 'threads';
+  _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, _isHome ? 'Say something to Odysseus' : 'Ask something or give a task');
   part('chat').replaceChildren(_mainPane.node);
   _voice?.close();
-  _voice = new ProjectVoice(id, _mainPane, { h, icon, button, attempt });
-  renderAll();
+  _voice = new ProjectVoice(id, _mainPane, { h, icon, button, attempt, address: _isHome ? '/' : '' });
+  if (_isHome) renderHomeModel();
+  else renderAll();
   await _mainPane.load(true);
-  _mainPane.input.focus();
+  if (!_isHome || window.innerWidth >= 768) _mainPane.input.focus({ preventScroll: true });
 }
 
 async function refresh() {
@@ -1007,7 +1049,8 @@ async function refresh() {
   seeOpenThread();
   const changed = before !== seen();
   if (changed) loadProjects().catch(() => {});
-  renderModelLine();
+  if (_isHome) renderHomeModel();
+  else renderModelLine();
   if (_tab === 'threads') renderThreads();
   else if (_tab === 'files' && changed) renderFiles();
   else if (_tab === 'schedules') renderSchedules(true);
@@ -1015,6 +1058,24 @@ async function refresh() {
   else if (_tab === 'memory') await renderMemory(true);
   else if (_tab === 'thread') renderThreadHead();
   await Promise.all([_mainPane, _tab === 'thread' ? _threadPane : null].filter(Boolean).map(pane => pane.load()));
+}
+
+// The dashboard has no settings of its own, so its model is chosen below the chat.
+function renderHomeModel() {
+  const line = part('home-model');
+  const state = JSON.stringify([_project.main_endpoint_id, _project.main_model, _models]);
+  if (line.dataset.state === state || line.contains(document.activeElement)) return;
+  line.dataset.state = state;
+  const select = modelSelect(_project.main_endpoint_id, _project.main_model, 'Choose a model', {
+    'aria-label': 'Model of Odysseus',
+    onchange: () => attempt(async () => {
+      const [main_endpoint_id, main_model] = readModel(select);
+      select.blur();
+      await api(`/projects/${_project.id}`, 'PATCH', { main_endpoint_id, main_model });
+      await refresh();
+    }),
+  });
+  line.replaceChildren(...[noModels() || select].filter(Boolean));
 }
 
 function seeOpenThread() {
@@ -1035,13 +1096,14 @@ function schedule() {
 // ── Right side ──
 
 function show(tab) {
+  if (_isHome) return;
   if (tab !== _tab && _view) part('body').scrollTop = 0;
   _tab = tab;
   renderAll();
 }
 
 function renderAll() {
-  if (!_view) return;
+  if (!_view || _isHome) return;
   renderNav();
   renderProjectPicker();
   renderTabs();
@@ -1592,7 +1654,21 @@ function renderSchedules(onlyWhenNew = false) {
   plans.render(part('body'), _project.id, _schedules, refresh, onlyWhenNew);
 }
 
+// The dashboard has no place next to the chat for a file, so it lies over the page.
+function openFileOver(file) {
+  const over = h('dialog', { class: 'dash-file', 'aria-label': file.name, onclose: () => over.remove(), onclick: event => event.target === over && over.close() },
+    h('header', {}, h('h2', {}, file.name), h('a', { class: 'projects-btn', href: `${API}/files/${file.id}`, download: file.name }, 'Download'),
+      iconButton('Close', 'close', () => over.close())),
+    filePreview(file, false));
+  _view.append(over);
+  over.showModal();
+}
+
 function openFile(file) {
+  if (_isHome) {
+    openFileOver(file);
+    return;
+  }
   const from = _tab;
   _tab = 'file';
   renderTabs();
@@ -2026,7 +2102,7 @@ function initGithubCard() {
 // ── The list in the sidebar ──
 
 function navRow(project) {
-  const open = Boolean(_view) && _tab !== 'new-project' && _project?.id === project.id;
+  const open = Boolean(_view) && !_isHome && _tab !== 'new-project' && _project?.id === project.id;
   const count = (status, amount, label) => amount > 0 && h('span', { class: 'projects-nav-count', title: `${amount} ${label}` },
     statusDot(status), String(amount));
   return h('div', {
@@ -2338,7 +2414,7 @@ function buildView() {
       h('header', { class: 'projects-head' },
         h('div', { class: 'projects-tabs', role: 'tablist', 'data-part': 'tabs' }),
         button('New thread', () => show('new-thread'), { symbol: 'plus', 'data-part': 'new-thread' }),
-        iconButton('Close projects', 'close', closeProjects)),
+        iconButton('Close projects', 'close', leaveProjects)),
       h('div', { class: 'projects-note', role: 'status', 'data-part': 'note', hidden: true }),
       h('div', { class: 'projects-body', 'data-part': 'body' })));
 }
@@ -2351,7 +2427,7 @@ function onSidebarClick(event) {
 export async function openProjects(id = '', create = false) {
   hideSidebarOnPhone();
   if (id) localStorage.setItem(LAST_PROJECT_KEY, id);
-  if (_view) {
+  if (_view && !_isHome) {
     if (create) show('new-project');
     else if (id && id === _project?.id) show('threads');
     else if (id) await attempt(() => openProject(id));
@@ -2380,11 +2456,11 @@ export async function searchProjects(text) {
   const labels = { project: 'Project', thread: 'Thread', user: 'You', assistant: 'AI', main: 'Main chat' };
   const groups = new Map();
   for (const item of results) {
-    if (!groups.has(item.project_id)) groups.set(item.project_id, { name: `Projects, ${item.project}`, items: [] });
+    if (!groups.has(item.project_id)) groups.set(item.project_id, { name: item.is_dashboard ? 'Dashboard' : `Projects, ${item.project}`, items: [] });
     groups.get(item.project_id).items.push({
       role: labels[item.kind], text: item.text, time: new Date(item.at * 1000).toISOString(),
       dot: item.chat && dotKind(item.chat), note: item.chat && !item.chat.resolved && (isAsking(item.chat) || isWaiting(item.chat) || isReady(item.chat)) ? 'needs you' : '',
-      open: () => openProjectThread(item.project_id, item.chat_id),
+      open: () => (item.is_dashboard ? document.dispatchEvent(new Event('open-dashboard')) : openProjectThread(item.project_id, item.chat_id)),
     });
   }
   return [...groups.values()];
@@ -2395,6 +2471,32 @@ export async function openProjectThread(projectId, threadId) {
   if (threadId && _view && _project?.id === projectId) await attempt(() => openThread(threadId));
 }
 
+// The chat on the dashboard. dashboard.js makes the view, with a part "chat" and a part "home-model".
+export async function openHome(view) {
+  closeProjects();
+  _view = view;
+  _isHome = true;
+  try {
+    const [{ project_id: id }] = await Promise.all([api('/dashboard'), api('/models').then(data => { _models = data.models; }), loadProjects()]);
+    if (_view !== view) return;
+    await openProject(id);
+  } catch (error) {
+    if (_view === view) part('chat').replaceChildren(h('div', { class: 'projects-empty', role: 'alert' }, error.message));
+  }
+  if (_view === view) schedule();
+}
+
+// Something outside the chat changed it, such as an answer in the window of a question.
+export async function refreshHome() {
+  if (!_isHome || !_mainPane) return;
+  await attempt(refresh);
+  _mainPane.follow();
+}
+
+export const whyReady = pull => PULLS[pull]?.why || 'ready to merge';
+
+export const homeVoice = () => (_isHome ? _voice : null);
+
 export function closeProjects() {
   clearTimeout(_timer);
   document.removeEventListener('click', onSidebarClick, true);
@@ -2404,7 +2506,15 @@ export function closeProjects() {
   _voice = null;
   _view?.remove();
   _view = null;
+  _mainPane = null;
+  if (_isHome) [_isHome, _project, _chats, _files, _documents, _schedules] = [false, null, [], [], [], []];
   renderNav();
+}
+
+// Closed by the user, without a choice of what comes next. The dashboard then shows itself when no chat is open.
+function leaveProjects() {
+  closeProjects();
+  document.dispatchEvent(new Event('view-left'));
 }
 
 // A notification from Odysseus Companion links to its thread, see scripts/companion_projects.py.
@@ -2423,7 +2533,7 @@ async function openLinkedThread() {
 
 export function initProjects() {
   for (const id of ['tool-projects-btn', 'rail-projects']) {
-    document.getElementById(id)?.addEventListener('click', () => (_view ? closeProjects() : openProjects()));
+    document.getElementById(id)?.addEventListener('click', () => (_view && !_isHome ? leaveProjects() : openProjects()));
   }
   initNav();
   initGithubCard();

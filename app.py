@@ -841,7 +841,7 @@ app.include_router(calendar_router)
 from routes.parameter_routes import setup_parameter_routes
 app.include_router(setup_parameter_routes())
 
-# Dashboard (meldingen API + Unraid/netwerk status)
+# Dashboard: messages, Unraid and the home network
 from routes.dashboard_routes import setup_dashboard_routes
 app.include_router(setup_dashboard_routes())
 
@@ -974,23 +974,7 @@ app.include_router(setup_companion_routes())
 # ========= ROUTES (kept in app.py) =========
 
 @app.get("/")
-async def serve_dashboard(request: Request):
-    """Default startpagina: het dashboard. De oude chat-startpagina (index.html)
-    blijft bereikbaar via /chat."""
-    # Links to a project, a document or a setting carry a query and belong to the chat app.
-    if request.url.query:
-        return RedirectResponse(
-            url=with_asgi_root_path(request.scope, f"/chat?{request.url.query}"),
-            status_code=302,
-        )
-    static_path = abs_join(BASE_DIR, "static/dashboard.html")
-    if os.path.exists(static_path):
-        return serve_html_with_nonce(request, static_path)
-    # Dashboard-template ontbreekt (oudere deploy) — val terug op de chat-SPA.
-    return await serve_chat(request)
-
-@app.get("/chat")
-async def serve_chat(request: Request):
+async def serve_index(request: Request):
     static_path = abs_join(BASE_DIR, "static/index.html")
     if os.path.exists(static_path):
         return serve_html_with_nonce(request, static_path)
@@ -1001,13 +985,19 @@ async def serve_chat(request: Request):
     # bundled-template routes instead of mislabelling the fault as a 404.
     return serve_html_with_nonce(request, abs_join(BASE_DIR, "index.html"))
 
+@app.get("/chat")
+async def serve_old_chat_address(request: Request):
+    """The chat lived here for a short while. The browser keeps the part after # itself."""
+    query = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(url=with_asgi_root_path(request.scope, f"/{query}"), status_code=302)
+
 @app.get("/notes")
 async def serve_notes(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/calendar")
 async def serve_calendar(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 # Per-tool deep-link routes — all serve the same SPA, the JS auto-opens
 # the matching modal based on window.location.pathname. Each route also
@@ -1015,27 +1005,27 @@ async def serve_calendar(request: Request):
 # bookmarks render with tool-specific icons.
 @app.get("/cookbook")
 async def serve_cookbook(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/email")
 async def serve_email(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/memory")
 async def serve_memory(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/gallery")
 async def serve_gallery(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/tasks")
 async def serve_tasks(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/library")
 async def serve_library(request: Request):
-    return await serve_chat(request)
+    return await serve_index(request)
 
 @app.get("/backgrounds")
 async def serve_backgrounds(request: Request):

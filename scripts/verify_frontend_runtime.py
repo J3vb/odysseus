@@ -39,12 +39,7 @@ with TestClient(app) as client:
     shell = client.get('/')
     assert shell.status_code == 200, shell.status_code
     assert '{{CSP_NONCE}}' not in shell.text
-    # "/" serves the dashboard; the chat app shell lives on "/chat".
-    assert 'Dashboard' in shell.text, shell.text[:200]
-    chat = client.get('/chat')
-    assert chat.status_code == 200, chat.status_code
-    assert '{{CSP_NONCE}}' not in chat.text
-    assert '/static/app.js' in chat.text
+    assert '/static/app.js' in shell.text
 print('PASS: isolated Python lifespan, shell, deployed bytes, MIME, revalidation, CSP and source-tree 404')
 """
 

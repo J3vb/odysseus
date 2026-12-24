@@ -1,0 +1,197 @@
+/* The dashboard (static/js/dashboard.js), in the place of the empty chat: the chat with Odysseus and a column with what happens. */
+body.dashboard-open .chat-container { display: none; }
+body.dashboard-open #session-list .active-session { background: transparent; }
+
+#sidebar-dashboard-btn { margin: 0; padding: 8px; }
+#sidebar-dashboard-btn .sidebar-action-icon { position: relative; left: -1.5px; }
+#sidebar-dashboard-btn .grow { position: relative; left: -2px; }
+#sidebar-dashboard-btn.active { box-shadow: inset 2px 0 0 var(--red); }
+
+.dashboard-view {
+  --dash-soft: color-mix(in srgb, var(--fg) 66%, var(--bg));
+  --dash-ask: var(--hl-function);
+  --dash-ok: var(--color-success);
+  --dash-said: color-mix(in srgb, var(--red) 26%, var(--bg));
+  --dash-emblem: 46px;
+  position: relative;
+  min-height: 0;
+  font-size: 16px;
+}
+.dashboard-view :is(ul, dl, dd) { margin: 0; padding: 0; list-style: none; }
+.dashboard-view :is(strong, b) { color: inherit; font-weight: 600; }
+.dash-muted { color: var(--dash-soft); font-size: 13px; }
+.projects-view a.dash-link { color: var(--fg); text-underline-offset: 3px; }
+
+/* The emblem of an agent or a project. The state gives the color. */
+.dash-emblem { --dash-mark: var(--red); flex: none; width: var(--dash-emblem); height: var(--dash-emblem); color: var(--dash-mark); fill: none; stroke: currentColor; }
+.dash-emblem.is-ask { --dash-mark: var(--dash-ask); }
+.dash-emblem.is-find { --dash-mark: var(--warn); }
+.dash-emblem.is-wrong { --dash-mark: var(--color-error); }
+.dash-emblem.is-quiet { --dash-mark: var(--dash-soft); }
+.dash-shield { fill: var(--panel); stroke-width: 2.4; }
+.dash-studs { stroke-width: 2.4; stroke-dasharray: 2.9 3.5; opacity: 0.75; }
+.dash-emblem g { stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.dash-emblem text { fill: currentColor; stroke: none; font: 600 26px 'Inter', sans-serif; }
+
+/* The chat */
+.dash-talk { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.dash-talk :is(.projects-messages, .projects-foot, .dash-model) { max-width: 880px; }
+.dash-talk .projects-scroll { padding: 28px 24px 12px; }
+.dash-talk .projects-messages { gap: 20px; }
+.dash-talk .projects-messages { max-width: 832px; }
+.dash-welcome { display: flex; flex-direction: column; align-items: center; max-width: 660px; margin: auto; padding: 24px 0; text-align: center; }
+.dash-welcome .dash-emblem { width: 104px; height: 104px; }
+.dash-welcome h1 { margin: 20px 0 6px; color: var(--fg); font: 600 30px/1.25 'Inter', sans-serif; letter-spacing: -0.02em; }
+.dash-welcome p { max-width: 540px; margin: 0; color: var(--dash-soft); }
+.dash-welcome .dash-buttons { justify-content: center; margin-top: 24px; }
+.dash-talk .projects-foot { padding: 0 24px 8px; }
+.dash-says { display: flex; align-items: flex-start; gap: 16px; padding-right: 8%; }
+.dash-bubble { min-width: 0; padding: 12px 18px 14px; border-radius: 4px 18px 18px; background: var(--projects-raise); overflow-wrap: anywhere; }
+.dash-bubble p { margin: 0; }
+.dash-bubble .projects-text p + p { margin-top: 0.7em; }
+.dashboard-view .dash-name { display: block; margin-bottom: 2px; color: var(--red); font-size: 14px; }
+.dash-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.dash-talk .projects-btn { min-height: 38px; }
+.dash-talk .projects-message.is-user { max-width: 72%; padding: 11px 18px; border-radius: 18px 4px 18px 18px; background: var(--dash-said); }
+/* Steps, questions and pictures stand in line with the words of Odysseus. */
+.dash-talk .projects-messages > :is(.projects-steps, .projects-ask, .projects-aside, .projects-from, .projects-made, .projects-card, .dash-heard, .dash-passed, .voice-past) { margin-left: calc(var(--dash-emblem) + 16px); margin-right: 8%; }
+.dash-talk .projects-messages > .projects-steps { padding: 8px 0; border: 0; color: var(--dash-soft); font-size: 14px; }
+.dash-talk .projects-messages > .projects-steps.is-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 0; }
+.dash-talk .projects-steps.is-auto .projects-steps-more { margin: 0; text-decoration: underline; text-underline-offset: 3px; }
+.dash-new-form .projects-field-input { font-size: 15px; }
+.dash-day { display: flex; align-items: center; gap: 16px; color: var(--dash-soft); font-size: 13px; }
+.dash-day::before, .dash-day::after { content: ''; flex: 1; height: 1px; background: var(--projects-line); }
+.dash-passed { display: flex; align-items: center; gap: 8px; margin-top: -10px; color: var(--dash-soft); font-size: 14px; }
+.dash-passed svg { flex: none; color: var(--color-success); }
+.dash-exchange { display: flex; flex-direction: column; gap: 20px; }
+.dash-exchange .dash-passed { justify-content: flex-end; }
+.dash-heard { color: var(--dash-soft); font-size: 14px; }
+.dash-heard summary { cursor: pointer; }
+.dash-new { display: grid; grid-template-columns: auto 1fr; gap: 9px 24px; }
+.dashboard-view .dash-new { margin-top: 12px; padding: 14px 18px; border-radius: 12px; background: color-mix(in srgb, var(--bg) 70%, var(--panel)); }
+.dash-new dt { color: var(--dash-soft); }
+.dash-new dd { white-space: pre-wrap; }
+.dash-new-form { display: flex; flex-direction: column; gap: 12px; width: min(560px, 60vw); margin-top: 8px; }
+.dash-talk .projects-composer { align-items: center; padding: 9px 10px; border-radius: 16px; }
+.dash-talk .projects-input { padding: 8px 6px; font-size: 16px; }
+.dash-talk .projects-input::placeholder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash-talk .projects-composer :is(.projects-icon-btn, .projects-send) { width: 42px; height: 42px; }
+.dash-talk .projects-send { border-radius: 11px; }
+.dash-model { width: 100%; box-sizing: border-box; margin: 0 auto; padding: 0 24px 14px; }
+.dash-model select { width: auto; max-width: 100%; padding: 3px 6px; border-color: transparent; background: transparent; color: var(--dash-soft); font-size: 12px; cursor: pointer; }
+.dash-model select:hover { border-color: var(--projects-line); }
+
+/* The column */
+.dash-side { position: relative; flex: 0 0 clamp(300px, 24vw, 380px); min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--projects-line); background: color-mix(in srgb, var(--panel) 45%, var(--bg)); overflow: hidden auto; }
+.dash-column { display: flex; flex-direction: column; gap: 26px; padding: 28px 22px; }
+.dashboard-view .dash-column h2 { margin-bottom: 6px; color: var(--dash-soft); font-size: 15px; font-weight: 500; }
+.dash-row { display: flex; align-items: center; gap: 14px; width: calc(100% + 16px); margin: 0 -8px; padding: 8px; border: 0; border-radius: 12px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
+.dash-row:hover { background: var(--projects-raise); }
+.dash-row > span { min-width: 0; overflow-wrap: anywhere; }
+.dash-row :is(strong, small) { display: block; }
+.dash-row small { color: var(--dash-soft); font-size: 13.5px; line-height: 1.4; }
+.dash-row span small { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.dash-quiet { margin: 0; color: var(--dash-soft); font-size: 14px; }
+
+/* The window with a question */
+.dash-pop { flex: none; margin: 16px 14px 0; padding: 18px; border: 1.5px solid var(--dash-ask); border-radius: 18px; background: var(--projects-raise); box-shadow: 0 0 0 5px color-mix(in srgb, var(--dash-ask) 14%, transparent), 0 20px 50px color-mix(in srgb, black 35%, transparent); animation: dash-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1); }
+@keyframes dash-in { from { opacity: 0; translate: 0 -14px; } }
+.dash-pop header { display: flex; align-items: center; gap: 12px; }
+.dash-pop header > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dash-pop header .projects-icon-btn { align-self: flex-start; margin: -8px -8px 0 0; }
+.dash-pop h2 { line-height: 1.3; }
+.dash-pop small { color: var(--dash-soft); font-size: 13px; }
+.dash-pop > p { max-height: 32vh; margin: 14px 0 16px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dash-options { display: flex; flex-wrap: wrap; gap: 10px; }
+.dash-options .projects-btn { min-height: 42px; padding: 7px 16px; border-radius: 11px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.dash-options small { display: block; font-weight: 400; }
+.dash-options .is-main small { color: inherit; }
+.dash-tell { display: flex; align-items: center; gap: 4px; margin-top: 14px; padding: 5px; border: 1px solid var(--border); border-radius: 13px; background: var(--bg); }
+.dash-tell:focus-within { border-color: var(--red); }
+.dash-tell input { flex: 1; min-width: 0; padding: 6px 8px; border: 0; outline: 0 !important; background: transparent; color: var(--fg); }
+.dashboard-view .dash-go { display: block; margin-top: 12px; padding: 4px 0; border: 0; background: none; color: var(--dash-soft); font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.dashboard-view .dash-go:hover { color: var(--fg); }
+
+/* What is behind a line of the column */
+.dash-details { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; gap: 24px; padding: 16px 22px 28px; background: var(--bg); overflow-y: auto; }
+.dash-details > header { display: flex; align-items: center; gap: 6px; margin-left: -10px; }
+.dash-details > section { display: flex; flex-direction: column; gap: 14px; }
+.dash-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.dashboard-view .dash-details h3 { margin: 0; font-size: 15px; font-weight: 600; opacity: 1; }
+.dash-details p { margin: 0; }
+.dash-message { display: flex; align-items: flex-start; gap: 12px; padding: 12px 0; border-top: 1px solid var(--projects-line); }
+.dash-message > .projects-dot { margin-top: 7px; }
+.dash-message > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dash-message p { color: var(--dash-soft); font-size: 14px; }
+.dash-led { display: inline-block; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--dash-led, var(--dash-ok)); }
+.is-wrong { --dash-led: var(--color-error); }
+.is-off .dash-led { background: transparent; box-shadow: inset 0 0 0 2px var(--dash-soft); }
+.dash-readings { display: flex; flex-direction: column; gap: 14px; }
+.dash-reading { display: flex; flex-direction: column; gap: 1px; }
+.dash-reading dt { font-size: 13px; color: var(--dash-soft); }
+.dash-reading dd { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px; }
+.dash-reading strong { font-size: 20px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.dash-meter { flex: 0 0 100%; height: 5px; overflow: hidden; border-radius: 3px; background: color-mix(in srgb, var(--red) 18%, var(--panel)); }
+.dash-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--red); transition: width 0.6s; }
+
+.dash-disks { display: flex; flex-direction: column; gap: 14px; }
+.dash-disk { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 10px; }
+.dash-disk > .dash-muted:nth-child(3) { text-align: right; }
+.dash-tray { grid-column: 1 / -1; height: 5px; overflow: hidden; border-radius: 3px; background: color-mix(in srgb, var(--red) 18%, var(--panel)); }
+.dash-tray:empty { background: repeating-linear-gradient(90deg, var(--dash-line) 0 6px, transparent 6px 10px); }
+.dash-fill { display: block; height: 100%; border-radius: 3px; background: var(--red); }
+.dash-tray ~ * { grid-column: 1 / -1; font-size: 13px; }
+.dash-meter.is-full > span, :is(.is-full, .is-wrong) .dash-fill { background: var(--color-error); }
+.dash-wrong, .dash-names .is-wrong small { color: color-mix(in srgb, var(--color-error) 72%, var(--fg)); font-weight: 600; }
+
+.dash-names { display: grid; gap: 2px 24px; }
+.dash-names li { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 30px; }
+.dash-names li > span:last-of-type { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash-names small { flex-shrink: 0; font-size: 13px; color: var(--dash-soft); }
+.dash-names .is-off { color: var(--dash-soft); }
+.dash-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; font-size: 14px; overflow-wrap: anywhere; }
+.dash-print { font-family: 'Fira Code', monospace; font-size: 12px; }
+
+.dash-file { width: min(1100px, 92vw); max-height: 90vh; box-sizing: border-box; padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); color: var(--fg); }
+.dash-file::backdrop { background: color-mix(in srgb, black 60%, transparent); }
+.dash-file header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.dash-file h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+/* Next to each other needs room. Below that the column becomes a strip above the chat, and the window lies over the chat. */
+@media (max-width: 1000px) {
+  .dashboard-view { --dash-emblem: 38px; flex-direction: column; }
+  .dash-side { order: -1; flex: none; position: static; border: 0; border-bottom: 1px solid var(--projects-line); overflow: visible; }
+  .dash-side:has(.dash-column:empty) { border: 0; }
+  .dash-column { flex-direction: row; gap: 8px; padding: 10px 16px; overflow-x: auto; scrollbar-width: none; }
+  .dash-column:empty { display: none; }
+  .dash-column :is(section, ul) { display: contents; }
+  .dashboard-view .dash-column h2 { display: none; }
+  .dash-column li { flex: none; }
+  .dash-column .dash-row { width: auto; max-width: 240px; margin: 0; padding: 5px 14px 5px 6px; border: 1px solid var(--projects-line); border-radius: 30px; gap: 10px; }
+  .dash-column .dash-row small { -webkit-line-clamp: 1; font-size: 12px; }
+  .dash-column .dash-row strong { font-size: 14px; line-height: 1.3; }
+  .dash-quiet { padding: 8px 0; }
+  .dash-pop { position: absolute; inset: 76px 12px auto; z-index: 3; margin: 0; }
+  .dash-details { z-index: 4; }
+  .dash-talk .projects-scroll { padding: 16px 14px 8px; }
+  .dash-talk .projects-foot, .dash-model { padding-inline: 14px; }
+  .dash-says { gap: 10px; padding-right: 0; }
+  .dash-talk .projects-message.is-user { max-width: 86%; }
+  .dash-talk .projects-messages > :is(.projects-steps, .projects-ask, .projects-aside, .projects-from, .projects-made, .projects-card, .dash-heard, .dash-passed, .voice-past) { margin-left: calc(var(--dash-emblem) + 10px); margin-right: 0; }
+  .dash-new-form { width: auto; }
+}
+@media (max-width: 768px) {
+  #sidebar-dashboard-btn { padding: 12px 10px !important; min-height: 48px !important; }
+  #sidebar-dashboard-btn .grow { left: 0; }
+  /* The button of the sidebar stands at the top on the right. */
+  .dash-column { margin-right: 58px; padding: 8px 0 8px 12px; }
+  .dash-details { padding-right: 58px; }
+  .dash-pop { inset-block-start: 72px; }
+  .dash-talk .projects-composer { gap: 0; padding: 6px; }
+  .dash-new { grid-template-columns: 1fr; gap: 2px; }
+  .dash-new dd + dt { margin-top: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dash-pop { animation: none; }
+  .dash-meter > span { transition: none; }
+}

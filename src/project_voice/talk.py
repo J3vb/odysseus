@@ -10,9 +10,10 @@ import logging
 import re
 import time
 import wave
-from typing import AsyncIterator, Callable, Optional
+from typing import Callable, Optional
 
 from src.project_threads import models
+from src.project_threads.models import free_stream
 from src.project_threads.runner import Busy, RunFailed, Runner, _events
 from src.project_threads.store import ACTIVE_STATUSES, ASKING, WAITING
 from src.project_threads.tools import parse_arguments
@@ -32,7 +33,7 @@ GONE_SECONDS = 20.0
 NEEDS_USER = ("green", "held", "failed", "conflict", "blocked", "closed")
 _SENTENCE = re.compile(r"(.+?[.!?](?=\s)|.+?\n)", re.S)
 
-PROMPT = """You are the voice of the project "{name}" in Odysseus. You have a spoken conversation with the user. What you write is read out loud, and what the user says reaches you through speech recognition, so a word can be wrong. Work out what was meant: names and English computer words are often misspelled (a new "trail" or "trait" is a new thread), and a short Dutch answer can arrive in German.
+PROMPT = """You are {who}. You have a spoken conversation with the user. What you write is read out loud, and what the user says reaches you through speech recognition, so a word can be wrong. Work out what was meant: names and English computer words are often misspelled (a new "trail" or "trait" is a new thread), and a short Dutch answer can arrive in German.
 - Answer in the language of the user, usually Dutch from Belgium. Use one to three short sentences, like in a normal conversation.
 - No lists, no markdown, no code, no links and no file paths. Say what a thing does instead.
 - Answer small talk and questions about the state of the project yourself, from what stands below.
@@ -85,13 +86,6 @@ def cut_sentences(text: str) -> tuple[list[str], str]:
 def length_of(sound: bytes) -> float:
     with wave.open(io.BytesIO(sound)) as file:
         return file.getnframes() / file.getframerate()
-
-
-def free_stream(*args, **kwargs) -> AsyncIterator[str]:
-    """Ask the model without waiting for a thread that uses it. Its server answers several at once."""
-    from src.llm_core import _stream_llm_inner
-
-    return _stream_llm_inner(*args, **kwargs)
 
 
 class Conversation:
@@ -270,7 +264,8 @@ class Conversation:
         return [chat for chat in self._runner.store.list_chats(self.project_id) if chat["kind"] == "thread"]
 
     def _prompt(self, project: dict) -> str:
-        parts = [PROMPT.format(name=project["name"])]
+        parts = [PROMPT.format(who="the voice of Odysseus, the main agent above all projects of the user" if project["is_dashboard"]
+                               else f"the voice of the project \"{project['name']}\" in Odysseus")]
         if project["overview"].strip():
             parts.append("Project overview:\n" + project["overview"].strip()[:4000])
         notes = [note["text"] for note in self._runner.store.list_notes(self.project_id)]
@@ -281,7 +276,10 @@ class Conversation:
             pull = self._runner._pull_text(chat)
             asks = self._question(chat)
             lines.append(f"- {chat['title']}: {self._runner.display_status(chat)}. {asks or chat['summary']} {pull}".strip())
-        parts.append("Threads:\n" + ("\n".join(lines) or "There are no threads yet."))
+        if project["is_dashboard"]:
+            parts.append(self._runner.dashboard.in_message(self.owner) or "No project waits for the user.")
+        else:
+            parts.append("Threads:\n" + ("\n".join(lines) or "There are no threads yet."))
         main = self._runner.store.get_chat(self._main_id)
         busy = main["status"] in ACTIVE_STATUSES
         parts.append("The main chat is " + ("working on something now." if busy else "free."))

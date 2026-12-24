@@ -31,7 +31,9 @@ def setup_usage_storage_routes(usage: LocalUsage, runner: Callable, data_dir: Op
     @router.get("/usage")
     async def get_usage(request: Request, period: Literal["7", "30", "all"] = "30", zone: str = Query("", max_length=60)):
         owner = user(request)
-        names = {project["id"]: project["name"] for project in runner().store.list_projects(owner)}
+        store = runner().store
+        projects = [store.dashboard_of(owner), *store.list_projects(owner)]
+        names = {project["id"]: project["name"] for project in projects if project}
         await asyncio.to_thread(usage.sync)
         return await asyncio.to_thread(usage.report, owner, period, zone, names)
 

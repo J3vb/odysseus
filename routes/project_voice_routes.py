@@ -1,8 +1,9 @@
-"""Talk with a project: sound comes in as small pieces, events and speech go out."""
+"""Talk with a project: sound comes in as small pieces, events and speech go out. Or only write down what is said."""
 from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
@@ -24,6 +25,8 @@ from src.tool_security import owner_is_admin_or_single_user
 # The page sends a quarter of a second at a time; this leaves room to catch up after a hiccup.
 MOST_SOUND_BYTES = 16_000 * 2 * 30
 PING_SECONDS = 10
+# The laptop only gives the last words when it is quiet after them.
+SILENCE = bytes(16_000 * 2 * 3 // 2)
 SAMPLE = "Dag, ik ben de stem van Odysseus. Zo klink ik als wij over je project praten."
 
 
@@ -62,6 +65,7 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
     settings = VoiceSettings(data / "project_voice" / "settings.json")
     made: dict[str, Store] = {}
     current: dict[str, Conversation] = {}
+    writing = {"id": "", "owner": ""}
     starting = asyncio.Lock()
 
     def store() -> Store:
@@ -153,6 +157,7 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
         async with starting:
             for talk in list(current.values()):
                 await end(talk)
+            writing["id"] = ""
             try:
                 await laptop.begin()
             except VoiceError as error:
@@ -162,16 +167,52 @@ def setup_project_voice_routes(service: Callable[[], Runner], folder: Optional[s
             current[talk.id] = talk
         return {"id": talk.id}
 
-    @router.post("/talks/{conversation_id}/sound")
-    async def hear(request: Request, conversation_id: str) -> dict:
-        talk = talk_for(request, conversation_id)
+    async def sound_of(request: Request) -> bytes:
         sound = bytearray()
         async for piece in request.stream():
             sound += piece
             if len(sound) > MOST_SOUND_BYTES:
                 raise HTTPException(413, "Too much sound at once")
+        return bytes(sound)
+
+    # Speech that becomes text in a field. The user reads and sends it.
+
+    @router.post("/writing")
+    async def begin_writing(request: Request) -> dict:
+        owner = user(request)
+        if laptop.state()["status"] != "running":
+            raise HTTPException(409, "Voice is not running on the laptop")
+        async with starting:
+            if any(not talk.ended for talk in current.values()):
+                raise HTTPException(409, "You are in a voice conversation. End it first.")
+            try:
+                await laptop.begin()
+            except VoiceError as error:
+                raise HTTPException(502, str(error)) from error
+            writing.update(id=uuid.uuid4().hex, owner=owner)
+        return {"id": writing["id"]}
+
+    @router.post("/writing/{writing_id}/sound")
+    async def write_down(request: Request, writing_id: str, last: bool = False) -> dict:
+        owner = user(request)
+        sound = await sound_of(request)
+        if not writing["id"] or (writing["id"], writing["owner"]) != (writing_id, owner):
+            raise HTTPException(404, "The recording has stopped, because the laptop hears one at a time")
+        if last:
+            writing["id"] = ""
+            sound += SILENCE
         try:
-            await talk.hear(bytes(sound))
+            found = await laptop.listen(sound)
+        except VoiceError as error:
+            raise HTTPException(502, str(error)) from error
+        return {"text": " ".join(found["heard"]), "missed": bool(found.get("missed"))}
+
+    @router.post("/talks/{conversation_id}/sound")
+    async def hear(request: Request, conversation_id: str) -> dict:
+        talk = talk_for(request, conversation_id)
+        sound = await sound_of(request)
+        try:
+            await talk.hear(sound)
         except VoiceError as error:
             await end(talk)
             raise HTTPException(502, str(error)) from error

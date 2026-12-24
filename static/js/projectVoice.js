@@ -1,7 +1,7 @@
 // static/js/projectVoice.js
 //
-// Talking with a project: the panel under the main chat, and the choice of a
-// voice. Hearing and speaking happen on the laptop, through /api/project-voice.
+// Talking with a project: the panel under the main chat, the choice of a voice,
+// and a microphone that writes down what is said in a field. Hearing and speaking happen on the laptop, through /api/project-voice.
 
 const API = `${window.location.origin}/api/project-voice`;
 const WORKLET = '/static/js/projectVoiceSound.js';
@@ -70,6 +70,25 @@ function microphoneProblem(error) {
   if (error.name === 'NotAllowedError') return new Error('The browser may not use the microphone. Allow it next to the address of this page.');
   if (error.name === 'NotFoundError') return new Error('No microphone found.');
   return error;
+}
+
+// Wait until the program that hears and speaks runs. It stops by itself when nobody talks.
+async function wake() {
+  let asked = false;
+  for (;;) {
+    const state = await api('');
+    if (state.status === 'running') return;
+    if (!state.companion) throw new Error('Odysseus Companion stopped on the laptop.');
+    if (asked && !state.waiting && state.status !== 'starting') {
+      if (state.error) throw new Error(state.error);
+      if (Date.now() - asked > 5000) throw new Error('Voice did not start on the laptop.');
+    }
+    if (!asked) {
+      asked = Date.now();
+      await api('', 'POST', { action: 'start' });
+    }
+    await wait(500);
+  }
 }
 
 // ── Sound in and out ──
@@ -170,6 +189,108 @@ class Sound {
   }
 }
 
+// ── Speech that becomes text in a field ──
+
+export class Dictation {
+  constructor(input, ui, isReady) {
+    this.input = input;
+    this.ui = ui;
+    this.isReady = isReady;
+    this.state = 'off';
+    this.button = ui.h('button', { type: 'button', class: 'projects-icon-btn voice-write', onclick: () => ui.attempt(() => this.toggle()) }, ui.icon('mic', 18));
+    this.show('off');
+  }
+
+  show(state) {
+    this.state = state;
+    const label = { off: 'Record what you say', starting: 'Starting the microphone', on: 'Stop recording', ending: 'Writing down the last words' }[state];
+    this.button.title = label;
+    this.button.setAttribute('aria-label', label);
+    this.button.setAttribute('aria-pressed', String(state === 'on'));
+    this.button.dataset.state = state;
+  }
+
+  async toggle() {
+    if (this.state === 'on') await this.finish();
+    else if (this.state === 'off') await this.start();
+  }
+
+  async start() {
+    this.show('starting');
+    const sound = new Sound(piece => {
+      if (this.sound !== sound || this.state !== 'on') return;
+      this.pieces.push(piece);
+      this.send();
+    });
+    this.sound = sound;
+    this.pieces = [];
+    this.id = '';
+    this.sending = null;
+    try {
+      if (!await this.isReady()) {
+        this.cancel(sound);
+        return;
+      }
+      await sound.open();
+      await wake();
+      if (this.sound !== sound) return;
+      this.id = (await api('/writing', 'POST')).id;
+      if (this.sound !== sound) return;
+      this.show('on');
+      this.input.focus();
+    } catch (error) {
+      this.cancel(sound);
+      throw error;
+    }
+  }
+
+  // One request at a time, so the words stay in their order.
+  send() {
+    if (this.sending) return;
+    const { sound } = this;
+    this.sending = this.take(false).catch(error => {
+      if (this.sound !== sound) return;
+      this.cancel(sound);
+      this.ui.attempt(async () => { throw error; });
+    }).finally(() => { this.sending = null; });
+  }
+
+  async take(last) {
+    const { sound } = this;
+    const { text, missed } = await (await request(`/writing/${this.id}/sound${last ? '?last=true' : ''}`, 'POST', joinPieces(this.pieces.splice(0)))).json();
+    if (this.sound !== sound) return;
+    if (missed) this.ui.attempt(async () => { throw new Error('A part was not understood. Please say it again.'); });
+    if (text) this.write(text);
+  }
+
+  write(text) {
+    const before = this.input.value.trimEnd();
+    this.input.value = `${before}${before && ' '}${text}`;
+    this.input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  // The words that were just said still come. Whoever sends the field waits for them.
+  async finish() {
+    if (this.state !== 'on') return;
+    const { sound } = this;
+    this.show('ending');
+    for (const track of sound.stream.getTracks()) track.stop();
+    try {
+      await this.sending;
+      if (this.sound === sound) await this.take(true);
+    } finally {
+      this.cancel(sound);
+    }
+  }
+
+  cancel(sound = this.sound) {
+    sound?.close();
+    if (sound !== this.sound) return;
+    this.sound = null;
+    this.show('off');
+  }
+}
+
 // ── The panel and the settings ──
 
 export class ProjectVoice {
@@ -185,6 +306,9 @@ export class ProjectVoice {
     this.talkButton = h('button', {
       type: 'button', class: 'projects-icon-btn', title: 'Talk', 'aria-label': 'Talk', onclick: () => ui.attempt(() => this.talk()),
     }, icon('voice', 18));
+    this.dictation = new Dictation(pane.input, ui, () => this.isReady());
+    pane.dictation = this.dictation;
+    this.composer.insertBefore(this.dictation.button, pane.sendButton);
     this.composer.insertBefore(this.talkButton, pane.sendButton);
     this.leave = () => this.endOnServer(true);
     window.addEventListener('pagehide', this.leave);
@@ -217,34 +341,24 @@ export class ProjectVoice {
   // Before a conversation
 
   async talk() {
-    if (this.panel || this.settings) return;
+    if (this.panel || this.settings || !await this.isReady(true)) return;
+    this.dictation.cancel();
+    await this.start();
+  }
+
+  // Without a microphone or the program that hears, the user gets the page to arrange it.
+  async isReady(first = false) {
+    if (this.panel) throw new Error('You are in a voice conversation. End it first.');
+    if (this.settings) return false;
     if (!window.isSecureContext) {
       await this.openSafeAddress();
-      return;
+      return false;
     }
     const state = await api('');
     if (!state.companion) throw new Error('Odysseus Companion is not running on the laptop. Start it from the Start menu of Windows.');
-    if (!state.voices.length || ['absent', 'installing'].includes(state.status)) this.openSettings(state, true);
-    else await this.start();
-  }
-
-  // Wait until the program that hears and speaks runs. It stops by itself when nobody talks.
-  async wake() {
-    let asked = false;
-    for (;;) {
-      const state = await api('');
-      if (state.status === 'running') return;
-      if (!state.companion) throw new Error('Odysseus Companion stopped on the laptop.');
-      if (asked && !state.waiting && state.status !== 'starting') {
-        if (state.error) throw new Error(state.error);
-        if (Date.now() - asked > 5000) throw new Error('Voice did not start on the laptop.');
-      }
-      if (!asked) {
-        asked = Date.now();
-        await api('', 'POST', { action: 'start' });
-      }
-      await wait(500);
-    }
+    if (state.voices.length && !['absent', 'installing'].includes(state.status)) return true;
+    this.openSettings(state, first);
+    return false;
   }
 
   // A conversation
@@ -258,7 +372,7 @@ export class ProjectVoice {
     this.sending = false;
     try {
       await sound.open();
-      await this.wake();
+      await wake();
       if (this.sound !== sound) return;
       const { id } = await api(`/projects/${this.projectId}`, 'POST');
       if (this.sound !== sound) {
@@ -407,7 +521,7 @@ export class ProjectVoice {
     if (!url) throw new Error(`The browser only gives the microphone to a page on localhost or on https. ${detail || ''}`.trim());
     if (this.closed || this.settings) return;
     const { h, icon, button } = this.ui;
-    const href = `${url}/?project=${encodeURIComponent(this.projectId)}`;
+    const href = url + (this.ui.address || `/?project=${encodeURIComponent(this.projectId)}`);
     const link = h('a', { class: 'projects-btn is-main', href }, icon('voice', 14), 'Open the safe address');
     const step = (title, text) => h('li', {}, h('strong', {}, title), h('span', { class: 'projects-muted' }, text));
     this.settings = h('div', { class: 'voice-settings' },
@@ -532,7 +646,7 @@ export class ProjectVoice {
   async sample(name, control) {
     control.disabled = true;
     await this.ui.attempt(async () => {
-      await this.wake();
+      await wake();
       const url = URL.createObjectURL(await (await request(`/voices/${name}`, 'POST')).blob());
       this.playing?.pause();
       this.playing = new Audio(url);
@@ -546,6 +660,7 @@ export class ProjectVoice {
     this.closed = true;
     window.removeEventListener('pagehide', this.leave);
     this.playing?.pause();
+    this.dictation.cancel();
     this.endOnServer();
     this.closeSettings();
     this.stop();
