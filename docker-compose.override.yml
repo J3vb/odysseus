@@ -133,6 +133,7 @@ services:
       - ./routes/dashboard_routes.py:/app/routes/dashboard_routes.py:ro
       - ./static/js/dashboard.js:/app/static/js/dashboard.js:ro
       - ./static/js/dashboardModules.js:/app/static/js/dashboardModules.js:ro
+      - ./static/js/dashboardClaude.js:/app/static/js/dashboardClaude.js:ro
       - ./static/js/dashboardChat.js:/app/static/js/dashboardChat.js:ro
       - ./static/css/dashboard.css:/app/static/css/dashboard.css:ro
       # Pictures of projects in the gallery.

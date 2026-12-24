@@ -796,7 +796,7 @@ app.include_router(setup_chatgpt_subscription_routes())
 
 # Claude Subscription, through Claude Code in its own container
 from routes.claude_subscription_routes import setup_claude_subscription_routes
-app.include_router(setup_claude_subscription_routes())
+app.include_router(setup_claude_subscription_routes(lambda: odysseus_updates.act("check")))
 
 # TTS
 from routes.tts_routes import setup_tts_routes

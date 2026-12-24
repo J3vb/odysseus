@@ -38,9 +38,75 @@ function _make(tag, className, text) {
   return node;
 }
 
+const _ASK_AGAIN_MS = 1500;
+const _BUSY = {
+  starting: { step: 'Starting...', text: 'Starting Claude Code. This can take a minute.', limit: 3 * 60 * 1000,
+    late: 'Claude Code did not start. Look in Settings, System, Updates for what went wrong.' },
+  installing: { step: 'Downloading...', text: 'Downloading Claude Code. This happens only once.', limit: 20 * 60 * 1000,
+    late: 'Claude Code is still downloading. Try again later.' },
+};
+
+/** Asks for the sign-in, and waits while Claude Code is still starting or downloading. Null when canceled. */
+async function _askLogin(place, again, onStep) {
+  const path = '/login?again=' + again;
+  let answer = await _post(path);
+  if (!answer.wait) return answer;
+
+  const panel = _make('div', 'adm-copilot-panel');
+  const row = _make('div', 'adm-copilot-coderow');
+  const text = _make('span', '');
+  text.style.cssText = 'flex:1;min-width:0;';
+  text.setAttribute('role', 'status');
+  const cancel = _make('button', 'admin-btn-sm', 'Cancel');
+  cancel.type = 'button';
+  row.append(text, cancel);
+  const bar = _make('div', 'adm-chatgpt-usage-bar');
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', 'Download of Claude Code');
+  const fill = _make('span', 'adm-chatgpt-usage-fill');
+  fill.style.background = 'var(--accent, var(--red))';
+  bar.append(fill);
+  bar.hidden = true;
+  panel.append(row, bar);
+  place.className = '';
+  place.replaceChildren(panel);
+  let canceled = false;
+  let wake = () => {};
+  cancel.addEventListener('click', () => { canceled = true; wake(); });
+
+  let busy = '';
+  let since = 0;
+  while (answer.wait) {
+    if (answer.wait !== busy) {
+      busy = answer.wait;
+      since = Date.now();
+      onStep(_BUSY[busy].step);
+    }
+    const percent = answer.progress;
+    const isKnown = Number.isFinite(percent);
+    text.textContent = _BUSY[busy].text + (isKnown ? ` ${percent}%` : '');
+    bar.hidden = !isKnown;
+    if (isKnown) {
+      fill.style.width = `${percent}%`;
+      bar.setAttribute('aria-valuenow', percent);
+    }
+    if (Date.now() - since > _BUSY[busy].limit) throw new Error(_BUSY[busy].late);
+    await new Promise(resolve => { wake = resolve; setTimeout(resolve, _ASK_AGAIN_MS); });
+    if (canceled) return null;
+    answer = await _post(path + '&waiting=true');
+  }
+  if (canceled) {
+    if (answer.url) _post('/login/cancel').catch(() => {});
+    return null;
+  }
+  return answer;
+}
+
 /** Shows the steps in `place`. Gives the same kind of result as runProviderDeviceFlow. */
-export async function signInToClaude(place, { again = false } = {}) {
-  const start = await _post('/login' + (again ? '?again=true' : ''));
+export async function signInToClaude(place, { again = false, onStep = () => {} } = {}) {
+  const start = await _askLogin(place, again, onStep);
+  if (!start) return { status: 'failed', error: 'canceled' };
+  onStep('Signing in...');
   if (start.endpoint) return { status: 'authorized', endpoint: start.endpoint };
 
   const panel = _make('div', 'adm-copilot-panel');
@@ -95,8 +161,71 @@ export function claudeControlsHtml(ep, esc) {
       <button type="button" class="admin-btn-sm" data-claude-again>Sign in again</button>
       <button type="button" class="admin-btn-sm" data-claude-out>Sign out</button>
     </div>
+    <div class="adm-chatgpt-controls" data-claude-version hidden>
+      <span class="adm-chatgpt-usage-status" role="status" style="flex:1;min-width:0;"></span>
+      <button type="button" class="admin-btn-sm"></button>
+    </div>
     <div class="adm-chatgpt-usage-host" data-claude-place hidden></div>
   </div>`;
+}
+
+/** The line about the version of Claude Code: what it says, and what the button is for. */
+export function versionLine({ version, newest, busy, progress, problem }) {
+  const name = version ? `Claude Code ${version}` : 'Claude Code';
+  if (busy) {
+    const text = Number.isFinite(progress) ? `Downloading a new version, ${progress}%` : 'Looking for a new version...';
+    return { text: `${name} · ${text}`, action: '' };
+  }
+  if (problem) return { text: `${name} · ${problem}`, action: 'Try again' };
+  if (newest && newest !== version) return { text: `${name} · Version ${newest} is available`, action: 'Update' };
+  return { text: newest ? `${name} · This is the newest version` : name, action: 'Check for update' };
+}
+
+async function _wireVersion(box, reload) {
+  const line = box.querySelector('[data-claude-version]');
+  const text = line.querySelector('span');
+  const button = line.querySelector('button');
+
+  async function show() {
+    const found = await _call('/version');
+    const { text: said, action } = versionLine(found);
+    text.textContent = said;
+    button.textContent = action || 'Updating...';
+    button.disabled = !action;
+    line.hidden = false;
+    return found;
+  }
+
+  async function follow(before) {
+    let found = await show();
+    while (found.busy) {
+      await new Promise(resolve => setTimeout(resolve, _ASK_AGAIN_MS));
+      if (!box.isConnected) return;
+      found = await show();
+    }
+    if (found.version === before) return;
+    // Signed out, there are no models to ask for. That comes with the next sign-in.
+    const isRefreshed = await _post('/models').then(() => true, () => false);
+    if (isRefreshed) await reload();
+  }
+
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const { version } = await _call('/version');
+      await _post('/update');
+      await follow(version);
+    } catch (error) {
+      text.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  try {
+    const { busy, version } = await show();
+    if (busy) await follow(version);
+  } catch (_) {
+    // Claude Code is not running. The other buttons say so.
+  }
 }
 
 export function wireClaudeControls(box, { esc, reload }) {
@@ -105,6 +234,7 @@ export function wireClaudeControls(box, { esc, reload }) {
   const out = box.querySelector('[data-claude-out]');
   const place = box.querySelector('[data-claude-place]');
   box.addEventListener('click', event => event.stopPropagation());
+  _wireVersion(box, reload);
 
   function say(text, isError = false) {
     place.hidden = false;

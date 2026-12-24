@@ -70,10 +70,13 @@ def _names(row, where: str) -> list[str]:
 def list_models(owner: str) -> list[dict]:
     """The models to choose from. With thinks, llm_core can switch the thinking of the model on and off."""
     from core.database import SessionLocal
+    from src.claude_code.client import is_claude_subscription, shown_names
     from src.llm_core import _supports_thinking
 
+    names = shown_names()
     with SessionLocal() as db:
         return [{"endpoint_id": row.id, "endpoint": row.name, "model": model, "where": where,
+                 "shown": names.get(model, model) if is_claude_subscription(row.base_url) else model,
                  "thinks": _supports_thinking(model) and is_local_endpoint(row.base_url)}
                 for row in _endpoints(db, owner) for where in (_where(row),) for model in _names(row, where)]
 

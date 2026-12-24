@@ -33,7 +33,9 @@ def log(**what):
         handle.write(json.dumps(what) + "\\n")
 def say(**what):
     print(json.dumps(what), flush=True)
-if args[:2] == ["auth", "status"]:
+if args == ["--version"]:
+    print("2.1.7 (Claude Code)")
+elif args[:2] == ["auth", "status"]:
     signed_in = os.path.exists(login)
     say(loggedIn=signed_in, email="me@example.com" if signed_in else None, subscriptionType="max")
 elif args[:2] == ["auth", "login"]:
@@ -45,12 +47,12 @@ elif args[:2] == ["auth", "login"]:
 elif args[:2] == ["auth", "logout"]:
     os.path.exists(login) and os.remove(login)
 else:
-    log(args=args, env=sorted(os.environ), pid=os.getpid(),
+    log(args=args, env=sorted(os.environ), pid=os.getpid(), remember=os.environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL"),
         system=open(args[args.index("--system-prompt-file") + 1]).read() if "--system-prompt-file" in args else "")
     for line in sys.stdin:
         asked = json.loads(line)
         if asked["type"] == "control_request":
-            answer = {{"initialize": {{"models": [{{"value": "default"}}, {{"value": "opus"}}, {{"value": "sonnet[1m]"}}, {{"value": "claude-old-1"}}]}},
+            answer = {{"initialize": {{"models": [{{"value": "default"}}, {{"value": "opus", "resolvedModel": "claude-opus-5-6"}}, {{"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-5-6[1m]"}}, {{"value": "claude-old-1", "resolvedModel": "claude-old-1"}}]}},
                        "get_usage": {{"subscription_type": "max", "rate_limits": {{"five_hour": {{"utilization": 42, "resets_at": "2026-12-24T18:00:00Z"}}, "seven_day": None}}}}}}
             say(type="control_response", response=dict(subtype="success", request_id=asked["request_id"], response=answer[asked["request"]["subtype"]]))
             continue
@@ -81,6 +83,7 @@ def claude(tmp_path_factory, monkeypatch):
     running.listen()
     threading.Thread(target=running.serve, daemon=True).start()
     monkeypatch.setattr(client, "SOCKET", running.address)
+    monkeypatch.setattr(client, "_names_file", lambda: str(folder / "names.json"))
     running.folder = folder
     running.log = lambda: [json.loads(line) for line in (folder / "log").read_text().splitlines()]
     yield running
@@ -187,10 +190,53 @@ def test_sign_out_and_usage(web, claude):
     assert web.get("/api/claude-subscription/usage").json()["reason"] == "reauth"
 
 
+def test_the_dashboard_does_not_start_claude_code_every_time(web, claude, monkeypatch):
+    sign_in(claude)
+    looks, look = [], server.Claude.usage
+    monkeypatch.setattr(server.Claude, "usage", lambda self: looks.append(True) or look(self))
+    recent = "/api/claude-subscription/usage?recent=true"
+    assert web.get(recent).json()["connected"] is False
+    web.post("/api/claude-subscription/login")
+    assert web.get(recent).json()["connected"] is True
+    assert len(looks) == 1
+    web.get("/api/claude-subscription/usage")
+    assert len(looks) == 2
+
+
 def test_without_the_container_there_is_a_clear_answer(web, monkeypatch, tmp_path):
     monkeypatch.setattr(client, "SOCKET", str(tmp_path / "nothing"))
     answer = web.get("/api/claude-subscription")
     assert answer.status_code == 503 and "not running" in answer.json()["detail"]
+    login = web.post("/api/claude-subscription/login")
+    assert login.status_code == 503 and "not running" in login.json()["detail"]
+
+
+def test_signing_in_starts_a_missing_container_once_and_waits(db, monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    from core.middleware import require_admin
+    from routes.claude_subscription_routes import setup_claude_subscription_routes
+
+    monkeypatch.setattr(client, "SOCKET", str(tmp_path / "nothing"))
+    asked, problem = [], []
+
+    def start():
+        asked.append(True)
+        if problem:
+            raise HTTPException(409, problem[0])
+
+    app = FastAPI()
+    app.include_router(setup_claude_subscription_routes(start))
+    app.dependency_overrides[require_admin] = lambda: None
+    page = TestClient(app)
+    assert page.post("/api/claude-subscription/login").json() == {"wait": "starting"}
+    assert page.post("/api/claude-subscription/login?waiting=true").json() == {"wait": "starting"}
+    assert len(asked) == 1
+    problem.append("Odysseus is already being updated or checked.")
+    assert page.post("/api/claude-subscription/login").json() == {"wait": "starting"}
+    problem[0] = "Odysseus Companion is not running on the laptop."
+    answer = page.post("/api/claude-subscription/login")
+    assert answer.status_code == 503 and "Companion is not running" in answer.json()["detail"]
 
 
 def test_a_model_cannot_use_these_routes(claude, db):
@@ -204,9 +250,58 @@ def test_a_model_cannot_use_these_routes(claude, db):
     assert answer.status_code == 403
 
 
+def test_the_models_show_their_version(web, claude, db):
+    from routes.model_routes import _endpoint_refresh_mode
+
+    sign_in(claude)
+    endpoint = web.post("/api/claude-subscription/models").json()["endpoint"]
+    assert endpoint["models"] == ["claude-opus", "claude-sonnet[1m]", "claude-old-1"]
+    assert client.shown_names() == {"claude-opus": "Claude Opus 5.6", "claude-sonnet[1m]": "Claude Sonnet 5.6 (1M)", "claude-old-1": "Claude Old 1"}
+    with db() as session:
+        row = session.get(database.ModelEndpoint, endpoint["id"])
+        row.model_refresh_mode = "manual"
+        assert _endpoint_refresh_mode(row) == "auto"
+
+
+def test_update_only_when_there_is_a_newer_version(web, claude, monkeypatch):
+    program, installed = claude.claude, []
+    sign_in(claude)
+    run, newest = program._run, ["2.1.7"]
+    monkeypatch.setattr(program, "_run", lambda command, seconds: json.dumps(newest[0]).encode() if command[0] == "npm" else run(command, seconds))
+
+    def install():
+        installed.append(newest[0])
+        program._version = newest[0]
+
+    monkeypatch.setattr(program, "install", install)
+
+    def update():
+        assert web.post("/api/claude-subscription/update").json() == {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            found = web.get("/api/claude-subscription/version").json()
+            if not found["busy"] and found["newest"] == newest[0]:
+                return found
+        pytest.fail("The update does not end")
+
+    assert update()["version"] == "2.1.7" and not installed
+    newest[0] = "2.1.8"
+    found = update()
+    assert (found["version"], found["problem"], installed) == ("2.1.8", "", ["2.1.8"])
+    assert program.account()["signed_in"]
+
+
 def test_a_missing_or_failed_install_is_told(claude, web):
     claude.claude._program = str(claude.folder / "gone")
-    assert "still being installed" in web.post("/api/claude-subscription/login").json()["detail"]
+    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing", "progress": None}
+    claude.claude.installing, claude.claude._expected_bytes = True, 1000
+    half = os.path.join(claude.claude.home, "app.new")
+    os.makedirs(half)
+    with open(os.path.join(half, "part"), "wb") as file:
+        file.write(b"x" * 420)
+    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing", "progress": 42}
+    claude.claude.installing = False
     claude.claude.problem = "no network"
     assert "no network" in web.post("/api/claude-subscription/login").json()["detail"]
 
@@ -298,6 +393,13 @@ def test_a_longer_conversation_keeps_its_beginning_the_same():
     assert [("cache_control" in part) for part in first["content"]] == [False, False, True, False]
 
 
+def test_all_parts_are_remembered_for_the_same_time(claude, key):
+    """The API refuses a request where a part of Odysseus has another ttl than those of Claude Code."""
+    assert "error" not in "".join(ask([*HELLO, {"role": "assistant", "content": "Hello"}, {"role": "user", "content": "Again"}], key))
+    started, asked = claude.log()[-2:]
+    assert [part["cache_control"]["ttl"] for part in asked["content"] if "cache_control" in part] == [started["remember"]]
+
+
 def test_pictures_go_along():
     picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     content = client.build_request("opus", [{"role": "user", "content": [{"type": "text", "text": "Look"}, picture]}])["content"]
@@ -339,3 +441,24 @@ def test_the_container_keeps_the_login_away_from_odysseus():
         assert has_login == (name == "claude-code")
     # Not in data/, so not in the backups, and going back to an older version leaves it alone.
     assert "claude-code-home" in settings["volumes"]
+
+
+# What Settings says about the version
+
+@pytest.mark.parametrize("found, text, action", [
+    ({"version": "2.1.8", "newest": "2.1.8"}, "Claude Code 2.1.8 · This is the newest version", "Check for update"),
+    ({"version": "2.1.7", "newest": "2.1.8"}, "Claude Code 2.1.7 · Version 2.1.8 is available", "Update"),
+    ({"version": "2.1.7", "newest": ""}, "Claude Code 2.1.7", "Check for update"),
+    ({"version": "2.1.7", "busy": True, "progress": 42}, "Claude Code 2.1.7 · Downloading a new version, 42%", ""),
+    ({"version": "2.1.7", "busy": True, "progress": None}, "Claude Code 2.1.7 · Looking for a new version...", ""),
+    ({"version": "2.1.7", "problem": "No network"}, "Claude Code 2.1.7 · No network", "Try again"),
+])  # fmt: skip
+def test_the_line_about_the_version(found, text, action):
+    from tests.test_project_voice_js import run
+
+    path = os.path.join(os.path.dirname(__file__), "..", "static", "js", "claudeSubscription.js")
+    with open(path, encoding="utf-8") as file:
+        source = file.read()
+    start = source.index("export function versionLine")
+    source = source[start:source.index("\n}\n", start) + 3].replace("export ", "")
+    assert run(f"{source}\nconsole.log(JSON.stringify(versionLine({json.dumps(found)})));") == {"text": text, "action": action}

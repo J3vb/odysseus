@@ -52,10 +52,12 @@ def read(*texts):
 
 # Which models there are
 
-def test_local_models_come_first_and_a_subscription_is_of_one_user(servers):
+def test_local_models_come_first_and_a_subscription_is_of_one_user(servers, monkeypatch):
     found = [(item["endpoint_id"], item["model"], item["where"]) for item in models.list_models("me")]
     assert found == [("laptop", "qwen4", "local"), ("claude", "claude-opus", "subscription"), ("open", "x/deepseek-v4", "api")]
     assert "claude" not in [item["endpoint_id"] for item in models.list_models("somebody else")]
+    monkeypatch.setattr(client, "shown_names", lambda: {"claude-opus": "Claude Opus 5.6"})
+    assert [item["shown"] for item in models.list_models("me")] == ["qwen4", "Claude Opus 5.6", "x/deepseek-v4"]
     with pytest.raises(models.ModelUnavailable):
         models.resolve("somebody else", "claude", "claude-opus")
     assert [models.is_cloud(name) for name in ("laptop", "claude", "open", "gone", "")] == [False, True, True, False, False]

@@ -30,6 +30,7 @@ CONTEXT_LENGTH = 200_000
 MODELS = ("claude-opus", "claude-sonnet", "claude-haiku", "claude-fable")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _SHORT_NAME = re.compile(r"(opus|sonnet|haiku|fable)(\[\w+\])?")
+_NUMBERED = re.compile(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?![\w])")
 _IMAGE = re.compile(r"data:(image/[\w.+-]+);base64,(.+)", re.DOTALL)
 _MAX_LINE = 16 * 1024**2
 _TAG_KEY = secrets.token_bytes(16)
@@ -79,6 +80,39 @@ def model_ids(found: list[dict]) -> list[str]:
     names = [str(row.get("value") or "") for row in found if isinstance(row, dict)]
     ids = [f"claude-{name}" if _SHORT_NAME.fullmatch(name) else name for name in names if name and name != "default"]
     return list(dict.fromkeys(ids)) or list(MODELS)
+
+
+def _names_file() -> str:
+    from src.constants import DATA_DIR
+
+    return os.path.join(DATA_DIR, "claude_models.json")
+
+
+def current_models() -> list[str]:
+    """Ask Claude Code which models it has now, and keep which version each name stands for."""
+    from core.atomic_io import atomic_write_json
+
+    found = ask_container("models").get("models") or []
+    names = {}
+    for row in found:
+        number = _NUMBERED.match(str(row.get("resolvedModel") or "")) if isinstance(row, dict) else None
+        if number:
+            name = f"Claude {number[1].capitalize()} {'.'.join(filter(None, number.groups()[1:]))}"
+            large = re.search(r"\[(\w+)\]", str(row.get("value")))
+            names[model_ids([row])[0]] = f"{name} ({large[1].upper()})" if large else name
+    if names:
+        atomic_write_json(_names_file(), names)
+    return model_ids(found)
+
+
+def shown_names() -> dict[str, str]:
+    """The names with their version, such as Claude Opus 5.6 for claude-opus."""
+    try:
+        with open(_names_file(), encoding="utf-8") as file:
+            names = json.load(file)
+    except (OSError, ValueError):
+        return {}
+    return names if isinstance(names, dict) else {}
 
 
 def claude_name(model: str) -> str:
@@ -164,11 +198,15 @@ def build_request(model: str, messages: list[dict], effort: str | None = None) -
 
 # Talking to the container
 
+class NotRunning(ClaudeProblem):
+    pass
+
+
 async def _open(request: dict):
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(SOCKET, limit=_MAX_LINE), 5)
     except (OSError, asyncio.TimeoutError) as exc:
-        raise ClaudeProblem("The container with Claude Code is not running.", 503) from exc
+        raise NotRunning("Claude Code is not running.", 503) from exc
     writer.write(json.dumps(request).encode() + b"\n")
     await writer.drain()
     return reader, writer
@@ -203,7 +241,7 @@ def ask_container(action: str, timeout: float = 90, **more) -> dict:
     except TimeoutError as exc:
         raise ClaudeProblem("Claude Code did not answer in time.", 504) from exc
     except (OSError, ValueError) as exc:
-        raise ClaudeProblem("The container with Claude Code is not running.", 503) from exc
+        raise NotRunning("Claude Code is not running.", 503) from exc
     if not isinstance(answer, dict):
         raise ClaudeProblem("Claude Code gave no answer.")
     if "error" in answer:

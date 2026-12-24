@@ -1157,7 +1157,7 @@ function renderModelLine() {
   if (line.dataset.state !== state) {
     line.dataset.state = state;
     line.replaceChildren(...[statusDot(model ? 'merged' : 'idle'),
-      h('span', { class: 'projects-muted' }, model ? [model, PLACES[findModel(_project.main_endpoint_id, model)?.where]?.short].filter(Boolean).join(', ') : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
+      h('span', { class: 'projects-muted' }, model ? [findModel(_project.main_endpoint_id, model)?.shown || model, PLACES[findModel(_project.main_endpoint_id, model)?.where]?.short].filter(Boolean).join(', ') : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
   }
   const inThread = _tab === 'thread' && _threadPane?.modeLine;
   if (inThread && inThread.dataset.state !== state) {
@@ -1430,7 +1430,7 @@ function modelSelect(endpointId, model, emptyLabel, props = {}) {
     Object.entries(PLACES).map(([where, { group }]) => {
       const items = _models.filter(item => item.where === where);
       return items.length > 0 && h('optgroup', { label: group },
-        items.map(item => option(JSON.stringify([item.endpoint_id, item.model]), `${item.model} (${item.endpoint})`)));
+        items.map(item => option(JSON.stringify([item.endpoint_id, item.model]), `${item.shown || item.model} (${item.endpoint})`)));
     }));
 }
 
