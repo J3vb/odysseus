@@ -131,6 +131,13 @@ services:
       - ./static/js/dashboardModules.js:/app/static/js/dashboardModules.js:ro
       - ./static/js/dashboardChat.js:/app/static/js/dashboardChat.js:ro
       - ./static/css/dashboard.css:/app/static/css/dashboard.css:ro
+      # Pictures of projects in the gallery.
+      - ./src/generated_images.py:/app/src/generated_images.py:ro
+      - ./src/tools/image.py:/app/src/tools/image.py:ro
+      - ./routes/admin_wipe/admin_wipe_routes.py:/app/routes/admin_wipe/admin_wipe_routes.py:ro
+      - ./routes/gallery/gallery_helpers.py:/app/routes/gallery/gallery_helpers.py:ro
+      - ./routes/gallery/gallery_routes.py:/app/routes/gallery/gallery_routes.py:ro
+      - ./routes/upload_routes.py:/app/routes/upload_routes.py:ro
 
   thread-commands:
     <<: *thread-commands

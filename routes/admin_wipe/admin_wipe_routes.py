@@ -31,6 +31,7 @@ from core.database import (
     CalendarEvent,
     CalendarCal,
 )
+from src.project_threads import gallery as project_gallery
 from src.constants import DATA_DIR, SKILLS_DIR, SKILLS_FILE, GALLERY_DIR, GALLERY_UPLOADS_DIR
 
 logger = logging.getLogger(__name__)
@@ -146,8 +147,11 @@ def setup_admin_wipe_routes(session_manager):
                 return {"status": "deleted", "kind": kind, "count": count}
 
             if kind == "gallery":
-                count = db.query(GalleryImage).count() + db.query(GalleryAlbum).count()
-                db.query(GalleryImage).delete()
+                project_gallery.bring_in()
+                count = (db.query(GalleryImage).filter(GalleryImage.is_active.is_(True)).count()
+                         + db.query(GalleryAlbum).count())
+                project_gallery.forget_all(db)
+                db.query(GalleryImage).filter(GalleryImage.project_file_id.is_(None)).delete()
                 db.query(GalleryAlbum).delete()
                 db.commit()
                 # Also drop the upload dir so disk doesn't keep orphans.
