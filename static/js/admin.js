@@ -1652,7 +1652,7 @@ function initEndpointForm() {
         _chatgptLabelMode = false;
         urlInput.value = '';
         urlInput.placeholder = deviceAuthProvider === 'claude-subscription'
-          ? 'Sign in with your Claude account'
+          ? 'Click Sign in to use your Claude subscription'
           : 'GitHub Copilot uses GitHub account sign-in';
         urlInput.readOnly = true;
         urlInput.removeAttribute('maxlength');
@@ -1668,9 +1668,10 @@ function initEndpointForm() {
         testBtn.style.cursor = 'not-allowed';
       }
       if (addBtn) {
-        addBtn.disabled = false;
-        addBtn.textContent = 'Add';
-        addBtn.style.width = '55px';
+        const isClaude = deviceAuthProvider === 'claude-subscription';
+        addBtn.disabled = isClaude && deviceAuthPolling;
+        addBtn.textContent = isClaude ? (deviceAuthPolling ? 'Starting...' : 'Sign in') : 'Add';
+        addBtn.style.width = isClaude ? 'auto' : '55px';
         addBtn.style.display = '';
       }
       if (kindSel) kindSel.value = 'api';
@@ -2030,7 +2031,7 @@ function initEndpointForm() {
         const label = (urlInput.value || '').trim();
         if (label) formData.append('label', label);
       }
-      const result = providerKey === 'claude-subscription' ? await signInToClaude(status) : await runProviderDeviceFlow(providerKey, {
+      const result = providerKey === 'claude-subscription' ? await signInToClaude(status, { onStep: (step) => { if (triggerEl) triggerEl.textContent = step; } }) : await runProviderDeviceFlow(providerKey, {
         openWindow: () => {},
         formData,
         onStart: ({ start, authUrl }) => {

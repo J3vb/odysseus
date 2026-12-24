@@ -191,6 +191,36 @@ def test_without_the_container_there_is_a_clear_answer(web, monkeypatch, tmp_pat
     monkeypatch.setattr(client, "SOCKET", str(tmp_path / "nothing"))
     answer = web.get("/api/claude-subscription")
     assert answer.status_code == 503 and "not running" in answer.json()["detail"]
+    login = web.post("/api/claude-subscription/login")
+    assert login.status_code == 503 and "not running" in login.json()["detail"]
+
+
+def test_signing_in_starts_a_missing_container_once_and_waits(db, monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    from core.middleware import require_admin
+    from routes.claude_subscription_routes import setup_claude_subscription_routes
+
+    monkeypatch.setattr(client, "SOCKET", str(tmp_path / "nothing"))
+    asked, problem = [], []
+
+    def start():
+        asked.append(True)
+        if problem:
+            raise HTTPException(409, problem[0])
+
+    app = FastAPI()
+    app.include_router(setup_claude_subscription_routes(start))
+    app.dependency_overrides[require_admin] = lambda: None
+    page = TestClient(app)
+    assert page.post("/api/claude-subscription/login").json() == {"wait": "starting"}
+    assert page.post("/api/claude-subscription/login?waiting=true").json() == {"wait": "starting"}
+    assert len(asked) == 1
+    problem.append("Odysseus is already being updated or checked.")
+    assert page.post("/api/claude-subscription/login").json() == {"wait": "starting"}
+    problem[0] = "Odysseus Companion is not running on the laptop."
+    answer = page.post("/api/claude-subscription/login")
+    assert answer.status_code == 503 and "Companion is not running" in answer.json()["detail"]
 
 
 def test_a_model_cannot_use_these_routes(claude, db):
@@ -206,7 +236,7 @@ def test_a_model_cannot_use_these_routes(claude, db):
 
 def test_a_missing_or_failed_install_is_told(claude, web):
     claude.claude._program = str(claude.folder / "gone")
-    assert "still being installed" in web.post("/api/claude-subscription/login").json()["detail"]
+    assert web.post("/api/claude-subscription/login").json() == {"wait": "installing"}
     claude.claude.problem = "no network"
     assert "no network" in web.post("/api/claude-subscription/login").json()["detail"]
 

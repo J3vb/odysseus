@@ -38,9 +38,61 @@ function _make(tag, className, text) {
   return node;
 }
 
+const _ASK_AGAIN_MS = 3000;
+const _BUSY = {
+  starting: { step: 'Starting...', text: 'Starting Claude Code. This can take a minute.', limit: 3 * 60 * 1000,
+    late: 'Claude Code did not start. Look in Settings, System, Updates for what went wrong.' },
+  installing: { step: 'Downloading...', text: 'Downloading Claude Code, about 300 MB. This happens only once.', limit: 20 * 60 * 1000,
+    late: 'Claude Code is still downloading. Try again later.' },
+};
+
+/** Asks for the sign-in, and waits while Claude Code is still starting or downloading. Null when canceled. */
+async function _askLogin(place, again, onStep) {
+  const path = '/login?again=' + again;
+  let answer = await _post(path);
+  if (!answer.wait) return answer;
+
+  const panel = _make('div', 'adm-copilot-panel');
+  const row = _make('div', 'adm-copilot-coderow');
+  const text = _make('span', '');
+  text.style.cssText = 'flex:1;min-width:0;';
+  text.setAttribute('role', 'status');
+  const cancel = _make('button', 'admin-btn-sm', 'Cancel');
+  cancel.type = 'button';
+  row.append(text, cancel);
+  panel.append(row);
+  place.className = '';
+  place.replaceChildren(panel);
+  let canceled = false;
+  let wake = () => {};
+  cancel.addEventListener('click', () => { canceled = true; wake(); });
+
+  let busy = '';
+  let since = 0;
+  while (answer.wait) {
+    if (answer.wait !== busy) {
+      busy = answer.wait;
+      since = Date.now();
+      text.textContent = _BUSY[busy].text;
+      onStep(_BUSY[busy].step);
+    }
+    if (Date.now() - since > _BUSY[busy].limit) throw new Error(_BUSY[busy].late);
+    await new Promise(resolve => { wake = resolve; setTimeout(resolve, _ASK_AGAIN_MS); });
+    if (canceled) return null;
+    answer = await _post(path + '&waiting=true');
+  }
+  if (canceled) {
+    if (answer.url) _post('/login/cancel').catch(() => {});
+    return null;
+  }
+  return answer;
+}
+
 /** Shows the steps in `place`. Gives the same kind of result as runProviderDeviceFlow. */
-export async function signInToClaude(place, { again = false } = {}) {
-  const start = await _post('/login' + (again ? '?again=true' : ''));
+export async function signInToClaude(place, { again = false, onStep = () => {} } = {}) {
+  const start = await _askLogin(place, again, onStep);
+  if (!start) return { status: 'failed', error: 'canceled' };
+  onStep('Signing in...');
   if (start.endpoint) return { status: 'authorized', endpoint: start.endpoint };
 
   const panel = _make('div', 'adm-copilot-panel');

@@ -5,6 +5,7 @@ Claude Code once and is not kept. The login itself stays in the container of Cla
 
 import json
 import uuid
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -65,7 +66,8 @@ def connect(owner: str | None) -> dict:
         return {"id": row.id, "name": row.name, "base_url": row.base_url, "models": models}
 
 
-def setup_claude_subscription_routes() -> APIRouter:
+def setup_claude_subscription_routes(start_container: Callable[[], None] | None = None) -> APIRouter:
+    """`start_container` asks Odysseus Companion to look at the containers, which starts one that is missing."""
     router = APIRouter(
         prefix="/api/claude-subscription",
         tags=["claude-subscription"],
@@ -75,19 +77,37 @@ def setup_claude_subscription_routes() -> APIRouter:
     def owner_of(request: Request) -> str | None:
         return effective_user(request) or None
 
+    def _start() -> None:
+        if start_container is None:
+            raise HTTPException(503, "Claude Code is not running.")
+        try:
+            start_container()
+        except HTTPException as problem:
+            # An update or a check that is already busy starts it too.
+            if "already" not in str(problem.detail):
+                raise HTTPException(503, f"Claude Code is not running. {problem.detail}") from problem
+
     @router.get("")
     def get_status() -> dict:
         return _ask("status")
 
     @router.post("/login")
-    def start_login(request: Request, again: bool = False) -> dict:
-        """The address of the page of Anthropic. When Claude Code is still signed in, connect at once."""
-        state = _ask("status")
+    def start_login(request: Request, again: bool = False, waiting: bool = False) -> dict:
+        """The address of the page of Anthropic. When Claude Code is still signed in, connect at once.
+
+        "wait" says what Claude Code is still busy with. The page then asks again, with `waiting`."""
+        try:
+            state = client.ask_container("status")
+        except client.NotRunning:
+            if not waiting:
+                _start()
+            return {"wait": "starting"}
+        except client.ClaudeProblem as problem:
+            raise HTTPException(502, str(problem)) from problem
         if not state["installed"]:
-            text = "Claude Code is still being installed. Try again in a minute."
             if state["problem"] and not state["installing"]:
-                text = f"Claude Code could not be installed: {state['problem']}"
-            raise HTTPException(503, text)
+                raise HTTPException(503, f"Claude Code could not be installed: {state['problem']}")
+            return {"wait": "installing"}
         if state["signed_in"] and not again:
             return {"endpoint": connect(owner_of(request))}
         url = _ask("start_login")["url"]

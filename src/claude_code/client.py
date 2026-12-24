@@ -164,11 +164,15 @@ def build_request(model: str, messages: list[dict], effort: str | None = None) -
 
 # Talking to the container
 
+class NotRunning(ClaudeProblem):
+    pass
+
+
 async def _open(request: dict):
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(SOCKET, limit=_MAX_LINE), 5)
     except (OSError, asyncio.TimeoutError) as exc:
-        raise ClaudeProblem("The container with Claude Code is not running.", 503) from exc
+        raise NotRunning("Claude Code is not running.", 503) from exc
     writer.write(json.dumps(request).encode() + b"\n")
     await writer.drain()
     return reader, writer
@@ -203,7 +207,7 @@ def ask_container(action: str, timeout: float = 90, **more) -> dict:
     except TimeoutError as exc:
         raise ClaudeProblem("Claude Code did not answer in time.", 504) from exc
     except (OSError, ValueError) as exc:
-        raise ClaudeProblem("The container with Claude Code is not running.", 503) from exc
+        raise NotRunning("Claude Code is not running.", 503) from exc
     if not isinstance(answer, dict):
         raise ClaudeProblem("Claude Code gave no answer.")
     if "error" in answer:
