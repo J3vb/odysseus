@@ -112,6 +112,11 @@ body.dashboard-open #session-list .active-session { background: transparent; }
 .dashboard-view .dash-go { display: block; margin-top: 12px; padding: 4px 0; border: 0; background: none; color: var(--dash-soft); font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .dashboard-view .dash-go:hover { color: var(--fg); }
 
+/* What is left of the Claude subscription, always at the bottom */
+.dash-claude { position: sticky; bottom: 0; margin: auto 22px 0; padding: 18px 0 24px; border-top: 1px solid var(--projects-line); background: inherit; }
+.dash-claude[hidden] { display: none; }
+.dashboard-view .dash-claude h2 { margin-bottom: 12px; color: var(--dash-soft); font-size: 15px; font-weight: 500; }
+
 /* What is behind a line of the column */
 .dash-details { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; gap: 24px; padding: 16px 22px 28px; background: var(--bg); overflow-y: auto; }
 .dash-details > header { display: flex; align-items: center; gap: 6px; margin-left: -10px; }
@@ -171,6 +176,12 @@ body.dashboard-open #session-list .active-session { background: transparent; }
   .dash-column .dash-row small { -webkit-line-clamp: 1; font-size: 12px; }
   .dash-column .dash-row strong { font-size: 14px; line-height: 1.3; }
   .dash-quiet { padding: 8px 0; }
+  .dash-claude { position: static; margin: 0; padding: 8px 16px 10px; }
+  .dashboard-view .dash-claude h2 { display: none; }
+  .dash-claude .dash-readings { flex-direction: row; gap: 20px; }
+  .dash-claude .dash-reading { flex: 1; min-width: 0; }
+  .dash-claude .dash-reading strong { font-size: 14px; }
+  .dash-claude .dash-reading .dash-muted { font-size: 12px; }
   .dash-pop { position: absolute; inset: 76px 12px auto; z-index: 3; margin: 0; }
   .dash-details { z-index: 4; }
   .dash-talk .projects-scroll { padding: 16px 14px 8px; }

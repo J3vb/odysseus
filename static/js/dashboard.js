@@ -7,6 +7,7 @@ import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openHom
 import { emblem } from './dashboardChat.js';
 import { Dictation } from './projectVoice.js';
 import { MODULES, REFRESH_MS, call, many, messageRow } from './dashboardModules.js';
+import { CLAUDE_SOURCE, claudeParts, readClaude } from './dashboardClaude.js';
 
 const BUTTONS = ['sidebar-dashboard-btn', 'rail-dashboard'];
 // A click on one of these shows something in the place of the dashboard.
@@ -19,6 +20,7 @@ const SOURCES = [
   { id: 'projects', load: () => call('/project-threads/dashboard/now'), every: 5000 },
   { id: 'messages', load: () => call('/dashboard/alerts') },
   ...MODULES.filter(module => module.load),
+  CLAUDE_SOURCE,
 ];
 const COUNTED = { question: ['question', 'questions'], approval: ['approval', 'approvals'], ready: ['thread is ready', 'threads are ready'], error: ['error', 'errors'] };
 
@@ -130,6 +132,13 @@ function drawColumn() {
   if (focused) part('column').querySelector(`[data-row="${focused}"]`)?.focus();
 }
 
+function drawClaude() {
+  const found = readClaude(_data.claude);
+  if (!changed('claude', found)) return;
+  part('claude').hidden = !found;
+  part('claude').replaceChildren(...(found ? claudeParts(found) : []));
+}
+
 function drawDetails() {
   const place = part('details');
   const shown = _details === 'messages' ? unreadMessages() : MODULES.filter(({ id }) => _read[id]);
@@ -231,6 +240,7 @@ function draw() {
   if (!_view) return;
   _read = Object.fromEntries(MODULES.map(module => [module.id, module.read(_data)]).filter(([, found]) => found));
   drawColumn();
+  drawClaude();
   drawDetails();
   drawQuestion();
 }
@@ -306,6 +316,7 @@ function openDashboard() {
     h('aside', { class: 'dash-side', 'aria-label': 'What happens in your projects' },
       h('div', { class: 'dash-pop', 'data-part': 'pop', role: 'region', 'aria-label': 'A project needs you', 'aria-live': 'polite', hidden: true }),
       h('div', { class: 'dash-column', 'data-part': 'column' }),
+      h('section', { class: 'dash-claude', 'data-part': 'claude', 'aria-label': 'Claude subscription', hidden: true }),
       h('div', { class: 'dash-details', 'data-part': 'details', hidden: true })));
   document.getElementById('chat-container').after(_view);
   document.body.classList.add('dashboard-open');

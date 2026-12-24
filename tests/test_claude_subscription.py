@@ -187,6 +187,19 @@ def test_sign_out_and_usage(web, claude):
     assert web.get("/api/claude-subscription/usage").json()["reason"] == "reauth"
 
 
+def test_the_dashboard_does_not_start_claude_code_every_time(web, claude, monkeypatch):
+    sign_in(claude)
+    looks, look = [], server.Claude.usage
+    monkeypatch.setattr(server.Claude, "usage", lambda self: looks.append(True) or look(self))
+    recent = "/api/claude-subscription/usage?recent=true"
+    assert web.get(recent).json()["connected"] is False
+    web.post("/api/claude-subscription/login")
+    assert web.get(recent).json()["connected"] is True
+    assert len(looks) == 1
+    web.get("/api/claude-subscription/usage")
+    assert len(looks) == 2
+
+
 def test_without_the_container_there_is_a_clear_answer(web, monkeypatch, tmp_path):
     monkeypatch.setattr(client, "SOCKET", str(tmp_path / "nothing"))
     answer = web.get("/api/claude-subscription")

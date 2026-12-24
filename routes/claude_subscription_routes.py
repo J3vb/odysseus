@@ -4,6 +4,8 @@ Claude Code does the signing in, on the page of Anthropic. The code of that page
 Claude Code once and is not kept. The login itself stays in the container of Claude Code."""
 
 import json
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from urllib.parse import urlsplit
@@ -17,6 +19,7 @@ from routes.odysseus_update_routes import require_person
 from src.auth_helpers import effective_user
 from src.claude_code import client
 
+RECENT_SECONDS = 4 * 60
 _SIGN_IN_HOSTS = ("claude.ai", "claude.com", "anthropic.com")
 
 
@@ -73,6 +76,9 @@ def setup_claude_subscription_routes(start_container: Callable[[], None] | None 
         tags=["claude-subscription"],
         dependencies=[Depends(require_admin), Depends(require_person)],
     )
+
+    seen: dict = {}
+    looking = threading.Lock()
 
     def owner_of(request: Request) -> str | None:
         return effective_user(request) or None
@@ -131,8 +137,19 @@ def setup_claude_subscription_routes(start_container: Callable[[], None] | None 
         return _ask("sign_out")
 
     @router.get("/usage")
-    def get_usage() -> dict:
-        """The same shape as the usage of a ChatGPT subscription."""
+    def get_usage(request: Request, recent: bool = False) -> dict:
+        """The same shape as the usage of a ChatGPT subscription.
+
+        Every look starts Claude Code for a moment. With `recent` the last answer is good enough for a while."""
+        with looking:
+            age = time.monotonic() - seen.get("at", float("-inf"))
+            if not recent or age > RECENT_SECONDS:
+                seen.update(usage=_usage(), at=time.monotonic())
+            usage = seen["usage"]
+        with SessionLocal() as db:
+            return {**usage, "connected": _own_endpoint(db, owner_of(request)) is not None}
+
+    def _usage() -> dict:
         state = _ask("status")
         account = {"auth_id": "claude", "name": state["email"], "login_expires_at": state["login_expires_at"]}
         if not state["signed_in"]:
