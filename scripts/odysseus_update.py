@@ -58,7 +58,7 @@ UNFINISHED = ("running", "recovery_needed")
 # that is not named here, so a name that ever was in this list has to stay in it.
 LEFT_OUT = (
     "huggingface", "local", "odysseus-update*", "laptop-meter.json*", "laptop-models", "laptop-voice",
-    "laptop-pictures", "laptop-projects-companion.json*",
+    "laptop-pictures", "laptop-projects-companion.json*", "laptop-programs.json*",
 )  # fmt: skip
 OUR_DATA = "find . -mindepth 1 -maxdepth 1" + "".join(f" ! -name '{name}'" for name in LEFT_OUT)
 DATA_SIZE = (

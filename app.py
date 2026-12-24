@@ -884,6 +884,9 @@ app.include_router(setup_hwfit_routes())
 from routes.laptop_meter_routes import setup_laptop_meter_routes
 app.include_router(setup_laptop_meter_routes())
 
+from routes.laptop_programs_routes import setup_laptop_programs_routes
+app.include_router(setup_laptop_programs_routes())
+
 from routes.laptop_models_routes import setup_laptop_models_routes
 app.include_router(setup_laptop_models_routes())
 

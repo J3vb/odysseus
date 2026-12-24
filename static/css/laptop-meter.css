@@ -119,3 +119,23 @@
 .laptop-meter-detail.full .laptop-meter-track > div { background: var(--color-warning); }
 .laptop-meter-note { font-size: 11px; color: color-mix(in srgb, var(--fg) 72%, transparent); }
 .laptop-meter-detail.full .laptop-meter-note { color: var(--color-warning); }
+
+.laptop-meter-download { display: flex; flex-direction: column; gap: 7px; margin-bottom: 4px; }
+.laptop-meter-download > span:first-child { display: flex; justify-content: space-between; gap: 8px; }
+.laptop-meter-download strong { color: inherit; font-weight: 600; }
+:is(.laptop-meter-download, .laptop-meter-stack)[hidden] { display: none; }
+.laptop-meter-progress { display: block; height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 16%, transparent); overflow: hidden; }
+.laptop-meter-progress > span { display: block; height: 100%; border-radius: 3px; background: var(--red); }
+.laptop-meter-stack .laptop-meter-progress { width: 30px; height: 4px; margin-top: 2px; }
+.laptop-meter-details .laptop-meter-programs {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.laptop-meter-details .laptop-meter-programs:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.laptop-meter-details .laptop-meter-programs:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }

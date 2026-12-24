@@ -147,3 +147,31 @@ body.usage-open #session-list .active-session { background: transparent; }
   #usage-storage-btn .grow { left: 0; }
   #usage-storage-btn { padding: 12px 10px !important; min-height: 48px !important; }
 }
+
+.laptop-bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 18px 36px; }
+.laptop-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 14px; margin-bottom: 9px; }
+.laptop-line strong { color: inherit; font-weight: 600; overflow-wrap: anywhere; }
+.laptop-parts, .laptop-track { background: color-mix(in srgb, var(--fg) 12%, transparent); }
+.laptop-parts span { min-width: 2px; }
+.usage-legend li > span.laptop-mark, .laptop-mark { width: 12px; height: 12px; flex-shrink: 0; border-radius: 3px; }
+.laptop-download { padding: 13px 0; border-top: 1px solid var(--projects-line); }
+.laptop-download:last-child { border-bottom: 1px solid var(--projects-line); }
+.laptop-track { height: 8px; border-radius: 4px; overflow: hidden; }
+.laptop-track span { display: block; height: 100%; }
+.laptop-track .is-done { background: var(--red); }
+.laptop-track.is-steps { display: flex; gap: 3px; background: none; }
+.laptop-track.is-steps span { flex: 1; }
+.laptop-track.is-steps span:not(.is-done) { background: color-mix(in srgb, var(--fg) 12%, transparent); }
+.usage-table.is-programs :is(th, td):not(:first-child) { width: 13%; }
+.usage-table.is-programs tbody :is(th, td) { padding-top: 7px; padding-bottom: 7px; border-top: 0; font-weight: 400; }
+.usage-table.is-programs .laptop-group :is(th, td) { padding-top: 13px; border-top: 1px solid var(--projects-line); font-weight: 600; }
+.usage-table.is-programs .is-none { opacity: 0.6; }
+.laptop-name { display: flex; align-items: center; gap: 9px; }
+.laptop-program, .laptop-rest { padding-left: 21px; font-weight: 400; }
+.laptop-program.is-fold { padding-left: 0; margin-left: -1px; }
+.laptop-program .usage-fold { gap: 7px; font-weight: 400; }
+
+@media (max-width: 768px) {
+  .usage-table.is-programs :is(th, td):nth-child(n + 4) { display: none; }
+  .usage-table.is-programs :is(th, td):not(:first-child) { width: 24%; }
+}

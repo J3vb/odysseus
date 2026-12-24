@@ -49,7 +49,12 @@ Klaar: je ziet het icoontje naast de klok verschijnen.
   valt hij niet in slaap. Het scherm mag wel uit. Doe je de laptop dicht, dan
   slaapt hij toch.
 
-Beide zet je aan of uit in Odysseus, bij Settings, System, Laptop.
+- **Wat draait er**: klik in Odysseus op de meter en dan op "See what is running".
+  Je ziet per programma het geheugen, GPU-geheugen, de processor en de GPU, en wie een
+  programma gestart heeft als dat nog te zien is. Ook lopende downloads staan er, met een
+  balk. Alleen namen en cijfers gaan naar Odysseus, nooit de opdrachtregel van een programma.
+
+Meldingen en wakker houden zet je aan of uit in Odysseus, bij Settings, System, Laptop.
 
 De meter meet door totdat je hem stopt. Er is maar één exemplar tegelijk actief;
 een tweede start stopt zichzelf.
