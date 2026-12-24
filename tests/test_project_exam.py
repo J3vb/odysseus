@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from src.project_threads import basis, exam, exam_runner, models
+from src.project_threads import basis, exam, exam_runner, exam_view, models
 from src.project_threads.exam_runner import Exam
 from src.project_threads.laptop import LaptopNews
 from src.project_threads.tools import ToolError
@@ -480,3 +480,93 @@ def test_own_tasks_are_complete():
 
 def test_both_bases_are_known():
     assert exam_runner.BASES == {"old": basis.OLD, "new": basis.NEW} and basis.NOW in exam_runner.BASES.values()
+
+
+# The screen: Second brain, Progress
+
+@pytest.fixture
+def screen(school, monkeypatch):
+    import routes.project_thread_routes as routes
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    monkeypatch.setattr(routes, "require_user", lambda request: request.headers.get("x-user", "me"))
+    monkeypatch.setattr(routes, "owner_is_admin_or_single_user", lambda owner: owner == "me")
+    monkeypatch.setattr(models, "list_models", lambda owner: [
+        {"endpoint_id": "e0", "model": "Qwen4-35B-A3B-long", "where": "local"}, {"endpoint_id": "e1", "model": "Qwen4-35B-A3B", "where": "local"},
+        {"endpoint_id": "e2", "model": "gpt", "where": "api"}])
+    own = school(only_new_repairs)
+    monkeypatch.setattr(routes, "Exam", lambda *arguments: own)
+    app = FastAPI()
+    app.include_router(routes.setup_project_thread_routes(runner=school.runner))
+    return own, AsyncClient(transport=ASGITransport(app), base_url="http://test/api/project-threads")
+
+
+async def test_screen_starts_the_exam_and_shows_every_run(screen):
+    own, client = screen
+    empty = (await client.get("/exam")).json()
+    assert empty["exam"] is None and empty["basis"] == "old" and empty["model"] == "Qwen4-35B-A3B"
+    assert empty["models"] == ["Qwen4-35B-A3B-long", "Qwen4-35B-A3B"]
+    assert (await client.post("/exam", json={"do": "start", "rounds": 1, "model": "Qwen4-35B-A3B"})).status_code == 200
+    assert (await client.get("/exam")).json()["exam"]["status"] == "running"
+    await asyncio.wait_for(asyncio.shield(own._task), 60)
+    assert own.state()["chosen"]["endpoint_id"] == "e1", "the model with exactly this name, not the first one that has it in its name"
+    shown = (await client.get("/exam")).json()["exam"]
+    assert (shown["status"], shown["done"], shown["total"], shown["seconds_left"], shown["now"]) == ("finished", 4, 4, None, None)
+    assert shown["tasks"][0] == {"id": "add", "title": "Repair add", "runs": {"old": [False], "new": [True]}}
+    assert shown["numbers"]["old"]["said_done"] == 2 and shown["result"]["better"] == ""
+    run = (await client.get("/exam/runs/add/new/1")).json()
+    assert run["result"]["passed"] and "+    return a + b" in run["changes"] and "1 passed" in run["tests"] and "add() gives the wrong" in run["task"]
+    assert run["steps"] == [{"text": "", "did": [{"tool": "edit_file", "on": "app.py"}]}, {"text": "Done, all tests pass.", "did": []}]
+    for path in ("add/new/2", "add/other/1", "..%2F..%2Fstate/new/1"):
+        assert (await client.get(f"/exam/runs/{path}")).status_code == 404
+    await client.post("/exam", json={"do": "start", "rounds": 2})
+    await asyncio.wait_for(asyncio.shield(own._task), 60)
+    assert (await client.get("/exam")).json()["exam"]["done"] == 8
+
+
+async def test_screen_stops_the_exam_and_goes_on(screen):
+    own, client = screen
+    await client.post("/exam", json={"do": "start", "rounds": 2})
+    await client.post("/exam", json={"do": "stop"})
+    shown = (await client.get("/exam")).json()["exam"]
+    assert not own.is_running and shown["status"] == "stopped" and shown["why"] == "You stopped it."
+    await client.post("/exam", json={"do": "start", "rounds": shown["rounds"]})
+    await asyncio.wait_for(asyncio.shield(own._task), 60)
+    assert (await client.get("/exam")).json()["exam"]["done"] == 8
+
+
+async def test_screen_is_closed_for_others_and_for_nonsense(screen):
+    _, client = screen
+    other = {"x-user": "guest"}
+    assert (await client.get("/exam", headers=other)).status_code == 403
+    assert (await client.post("/exam", json={"do": "start"}, headers=other)).status_code == 403
+    assert (await client.put("/exam/basis", json={"basis": "new"}, headers=other)).status_code == 403
+    assert (await client.get("/exam/runs/add/new/1", headers=other)).status_code == 403
+    assert (await client.post("/exam", json={"do": "start", "rounds": 0})).status_code == 422
+    assert (await client.put("/exam/basis", json={"basis": "x"})).status_code == 422
+
+
+async def test_user_chooses_the_new_way_for_all_threads(screen, school):
+    _, client = screen
+    runner = school.runner
+    thread, main = {"kind": "thread"}, {"kind": "main"}
+    assert type(runner).basis_of(runner, thread) is basis.OLD
+    assert (await client.put("/exam/basis", json={"basis": "new"})).json() == {"basis": "new"}
+    assert type(runner).basis_of(runner, thread) is basis.NEW and type(runner).basis_of(runner, main) is basis.OLD
+    assert (await client.get("/exam")).json()["basis"] == "new"
+    await client.put("/exam/basis", json={"basis": "old"})
+    assert type(runner).basis_of(runner, thread) is basis.OLD
+
+
+def test_screen_shows_an_exam_in_every_state():
+    assert exam_view.shown({}, 0) is None
+    assert exam_view.shown({"status": "stopped", "why": "No model"}, 0) == {"status": "failed", "why": "No model"}
+    state = made_up([(0, 1)] * 6, status="running")
+    state.update(rounds=2, now={"task": "0", "basis": "new", "round": 2, "activity": "thinking", "at": 1000})
+    state["tasks"]["x"] = {"title": "Broken", "problem": "no tests"}
+    shown = exam_view.shown(state, 1600)
+    assert (shown["done"], shown["total"], shown["seconds_left"], shown["now"]["still"]) == (12, 24, 12 * 5400, 600)
+    assert shown["tasks"][0]["runs"] == {"old": [False, None], "new": [True, None]} and shown["left_out"] == [{"title": "Broken", "why": "no tests"}]
+    beginning = {**state, "runs": [], "tasks": {}, "now": {"activity": "getting the code of the tasks", "at": 1000}}
+    assert exam_view.shown(beginning, 1600)["now"]["still"] == 0 and exam_view.shown(beginning, 1600)["total"] == 0
+    assert exam_view.shown(made_up([(0, 1)] * 6), 0)["result"]["better"] == "new"

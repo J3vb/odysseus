@@ -6,7 +6,8 @@ body.second-brain-open #session-list .active-session { background: transparent; 
 #second-brain-btn .grow { position: relative; left: -2px; }
 #second-brain-btn.active { box-shadow: inset 2px 0 0 var(--red); }
 
-.projects-view.brain-view { overflow: hidden; font-size: 15px; }
+.projects-view.brain-view { flex-direction: column; overflow: hidden; font-size: 15px; }
+.brain-pages { display: flex; }
 .brain-view :is(h1, h2, h3, p) { margin: 0; }
 .brain-view h3 { font-size: 14px; font-weight: 600; opacity: 0.75; }
 .brain-muted { font-size: 13px; opacity: 0.75; }
@@ -51,7 +52,7 @@ body.second-brain-open #session-list .active-session { background: transparent; 
 .brain-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 20px 12px 40px; }
 .brain-readers { display: inline-flex; align-items: center; gap: 10px; margin-right: auto; font-size: 14px; }
 .brain-readers select { width: auto; min-width: 0; max-width: 230px; }
-.brain-back, .brain-close-list { display: none; }
+.brain-back { display: none; }
 
 .brain-page { display: grid; gap: 32px 40px; padding: 4px 40px 56px; }
 .brain-page > article { min-width: 0; max-width: 720px; }
@@ -117,14 +118,16 @@ button.brain-node:hover::before { inset: 3px; background: var(--fg); }
 .brain-old-page { margin-top: 18px; }
 .brain-restore { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 12px; }
 
+@media (max-width: 768px) {
+  .brain-view .projects-head { flex-wrap: nowrap; padding-left: 8px; padding-right: 48px; }
+}
 @media (max-width: 767px) {
   .brain-list { flex: 1; padding-top: 10px; border-right: 0; }
-  .brain-list-head { padding-right: 52px; }
   .brain-side { display: none; }
   .brain-view.has-page .brain-list { display: none; }
   .brain-view.has-page .brain-side { display: block; }
-  .brain-back, .brain-close-list { display: inline-grid; }
-  .brain-bar { padding: 10px 52px 10px 12px; flex-wrap: wrap; }
+  .brain-back { display: inline-grid; }
+  .brain-bar { padding: 10px 12px; flex-wrap: wrap; }
   .brain-page, .brain-form, .brain-history { padding-left: 18px; padding-right: 18px; }
   .brain-form-row { grid-template-columns: 1fr; }
 }

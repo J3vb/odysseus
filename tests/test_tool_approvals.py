@@ -9,7 +9,10 @@ from tests.runtime_evidence_helpers import server_authorized_executor
 
 @pytest.fixture(autouse=True)
 def standalone_dispatch_authority(monkeypatch):
+    from core.database import Base, engine
     from src import tool_execution
+    # Threads of earlier tests can push this thread's in-memory database out of the pool.
+    Base.metadata.create_all(bind=engine)
     monkeypatch.setattr(tool_execution, "execute_tool_block",
                         server_authorized_executor(tool_execution.execute_tool_block))
 

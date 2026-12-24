@@ -1,0 +1,83 @@
+/* Progress in the second brain, see static/js/brainProgress.js */
+.brain-view .brain-tabpanel { flex: 1; min-height: 0; }
+.brain-progress { overflow-y: auto; container-type: inline-size; font-variant-numeric: tabular-nums; }
+.progress-page { display: flex; flex-direction: column; gap: 12px; max-width: 1220px; margin: 0 auto; padding: 24px 32px 56px; box-sizing: border-box; }
+.progress-page h1 { font-size: 24px; font-weight: 600; line-height: 1.3; }
+.progress-page p { max-width: 100ch; overflow-wrap: anywhere; }
+.progress-muted { font-size: 13.5px; opacity: 0.75; }
+.progress-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.progress-form { display: grid; grid-template-columns: minmax(0, 420px) 120px; gap: 14px; }
+
+.progress-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.progress-top .progress-buttons { margin-left: auto; }
+.progress-status { display: flex; align-items: center; gap: 8px; opacity: 0.85; }
+.progress-status::before { content: ''; flex: none; width: 9px; height: 9px; border-radius: 50%; background: color-mix(in srgb, var(--fg) 55%, var(--bg)); }
+.progress-status.is-running::before { background: var(--color-warning, #f0ad4e); }
+.progress-status.is-finished::before { background: var(--color-success); }
+.progress-count { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.progress-count strong { color: inherit; font-size: 28px; font-weight: 600; line-height: 1.3; }
+.progress-count span { font-size: 16px; opacity: 0.75; }
+.progress-bar { height: 10px; border-radius: 5px; overflow: hidden; background: color-mix(in srgb, var(--fg) 14%, var(--bg)); }
+.progress-bar i { display: block; height: 100%; border-radius: 5px; background: var(--red); }
+.progress-bar.is-stopped i { background: color-mix(in srgb, var(--fg) 60%, var(--bg)); }
+
+.progress-two { display: grid; gap: 32px 56px; margin-top: 12px; }
+.progress-two > section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+@container (min-width: 900px) {
+  .progress-two { grid-template-columns: minmax(0, 1fr) minmax(320px, 420px); }
+}
+
+.progress-tasks, .progress-numbers { width: 100%; border-collapse: collapse; }
+.progress-page table :is(th, td) { padding: 8px 0; border: 0; border-top: 1px solid var(--projects-line); background: none; text-align: left; font-weight: 400; overflow-wrap: anywhere; }
+.progress-page thead :is(th, td) { border-top: 0; font-size: 13.5px; opacity: 0.75; }
+.progress-page .progress-tasks tbody .is-now > * { background: var(--projects-raise); }
+.progress-page .progress-tasks :is(th, td):not(:first-child) { width: 1%; padding-left: 22px; white-space: nowrap; }
+.progress-page .progress-numbers :is(th, td):not(:first-child) { width: 27%; text-align: right; }
+
+.progress-marks { display: flex; flex-wrap: wrap; gap: 8px; min-width: 70px; max-width: 122px; }
+.progress-mark {
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  box-sizing: border-box;
+  border: 2px solid color-mix(in srgb, var(--fg) 28%, var(--bg));
+  border-radius: 50%;
+  background: none;
+}
+.progress-mark.is-busy { border: 2px dashed var(--color-warning, #f0ad4e); }
+button.progress-mark { border: 0; cursor: pointer; }
+button.progress-mark::before { content: ''; position: absolute; inset: -4px; }
+button.progress-mark:hover { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }
+.progress-mark.is-right { background: var(--color-success); }
+.progress-mark.is-wrong { background: var(--color-error); }
+.progress-mark.is-right::after { content: ''; position: absolute; left: 5px; top: 5px; width: 8px; height: 4px; box-sizing: content-box; border: solid var(--bg); border-width: 0 0 2px 2px; transform: rotate(-45deg); transform-origin: 40% 60%; }
+.progress-mark.is-wrong::after { content: ''; position: absolute; inset: 5px; background: linear-gradient(45deg, transparent 38%, var(--bg) 38% 62%, transparent 62%), linear-gradient(-45deg, transparent 38%, var(--bg) 38% 62%, transparent 62%); }
+
+.progress-compare { display: grid; grid-template-columns: 72px minmax(0, 1fr) 76px; align-items: center; gap: 12px; }
+.progress-compare div { height: 14px; border-radius: 4px; overflow: hidden; background: color-mix(in srgb, var(--fg) 14%, var(--bg)); }
+.progress-compare i { display: block; height: 100%; border-radius: 4px; background: color-mix(in srgb, var(--fg) 65%, var(--bg)); }
+.progress-compare.is-new i { background: var(--red); }
+.progress-compare strong { color: inherit; font-weight: 600; text-align: right; }
+.progress-verdict { display: grid; gap: 6px; justify-items: start; padding: 14px 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--projects-raise); }
+.progress-verdict strong { color: inherit; font-weight: 600; }
+.progress-verdict .projects-btn { margin-top: 6px; }
+.progress-in-use { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+
+.progress-run { max-width: 860px; }
+.progress-outcome { font-weight: 600; }
+.progress-outcome.is-right { color: var(--color-success); }
+.progress-outcome.is-wrong { color: var(--color-error-light); }
+.progress-run details > :is(p, .projects-text) { padding: 10px 12px; }
+.progress-steps { display: grid; gap: 12px; margin: 0; padding-left: 28px; }
+.progress-steps code { font: 13.5px 'Fira Code', monospace; }
+.progress-steps li { overflow-wrap: anywhere; }
+.progress-steps ul { margin: 4px 0 0; padding: 0; list-style: none; opacity: 0.8; }
+
+@media (max-width: 767px) {
+  .progress-page { padding: 18px 16px 40px; }
+  .progress-form { grid-template-columns: minmax(0, 1fr) 90px; }
+  .progress-page .progress-tasks :is(th, td):not(:first-child) { padding-left: 12px; }
+}

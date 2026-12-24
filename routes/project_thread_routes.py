@@ -7,6 +7,7 @@ import binascii
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Callable, Literal, Optional
@@ -18,7 +19,8 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import code_folders, commands, home, library, memory, models, normal_chat, schedules
+from src.project_threads import basis, code_folders, commands, exam_view, home, library, memory, models, normal_chat, schedules
+from src.project_threads.exam import MAX_ROUNDS, ROUNDS
 from src.project_threads.exam_runner import Exam
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.github import Github, GithubError, clean_repo
@@ -124,6 +126,17 @@ class WithoutPictures(BaseModel):
 class CommandAnswer(BaseModel):
     id: str = Field(max_length=64)
     answer: Literal["once", "always", "no"]
+
+
+class ExamOrder(BaseModel):
+    do: Literal["start", "stop"]
+    rounds: int = Field(default=ROUNDS, ge=1, le=MAX_ROUNDS)
+    model: str = Field(default="", max_length=300)
+    again: bool = False
+
+
+class BasisChoice(BaseModel):
+    basis: Literal["old", "new"]
 
 
 class SettingAnswer(BaseModel):
@@ -1210,6 +1223,43 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(409, f"Nothing was merged. The same lines changed in {', '.join(exc.files)}.") from exc
         except (Busy, GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
+
+    # The exam on own tasks, on the screen under Second brain, Progress
+
+    @router.get("/exam")
+    async def get_exam(request: Request):
+        owner = user(request)
+        store = await asyncio.to_thread(used_store)
+        state = await asyncio.to_thread(exam.state)
+        local = [item["model"] for item in await asyncio.to_thread(models.list_models, owner) if item["where"] == models.LOCAL]
+        used = [project["thread_model"] for project in store.all_projects()] if store else []
+        last = (state.get("about") or {}).get("model")
+        return {"exam": exam_view.shown(state, time.time()), "basis": basis.in_use(store.folder).name if store else basis.NOW.name,
+                "models": list(dict.fromkeys(local)), "model": next((name for name in (last, *used, *local) if name in local), ""),
+                "rounds": ROUNDS, "max_rounds": MAX_ROUNDS, "has_projects": bool(used)}
+
+    @router.post("/exam")
+    async def change_exam(request: Request, body: ExamOrder):
+        user(request)
+        await exam.do(body.do, body.rounds, body.model, body.again)
+        return {"ok": True}
+
+    @router.put("/exam/basis")
+    async def choose_basis(request: Request, body: BasisChoice):
+        user(request)
+        store = await asyncio.to_thread(used_store)
+        if store is None:
+            raise HTTPException(409, "Make a project in Projects first")
+        await asyncio.to_thread(basis.use, store.folder, body.basis)
+        return {"basis": body.basis}
+
+    @router.get("/exam/runs/{task}/{name}/{number}")
+    async def get_exam_run(request: Request, task: str, name: str, number: int):
+        user(request)
+        kept = await asyncio.to_thread(exam.kept, task, name, number)
+        if kept is None:
+            raise HTTPException(404, "There is nothing to read about this run")
+        return exam_view.run_shown(kept)
 
     async def stop_running_work() -> None:
         await exam.stop(8)
