@@ -91,7 +91,10 @@ class ProjectMessages:
             if other["id"] in [item["project"] for item in self._owed(self._store.get_chat(chat["id"]))]:
                 raise ToolError("Do not send this. Your final answer goes back to that project by itself.")
             # Two projects that always may write to each other would never stop, so a reaction to a message asks again.
-            if other["id"] not in json.loads(project["messages_always"]) or self._is_reaction(chat["id"]):
+            allowed = other["id"] in json.loads(project["messages_always"]) and not self._is_reaction(chat["id"])
+            if project["is_dashboard"] and self._runner.question(self._store.main_chat(other["id"])["id"]):
+                raise ToolError("The main chat of this project first waits for an answer of the user. Look with list_projects what it asks.")
+            if not allowed and not self._runner.dashboard.may_send(project, chat):
                 self._ask(chat, call["id"], other, text)
         self._deliver(other["id"], text, project, is_answer=False)
         self._store.log(project["id"], chat["id"], KIND, text=f"Sent to {other['name']}: {text}"[:2_000])
@@ -126,6 +129,8 @@ class ProjectMessages:
             return
         main = self._store.main_chat(other_id)
         meta = {"from": KIND, "project": {"id": sender["id"], "name": sender["name"]}, "answer": is_answer}
+        if sender["is_dashboard"]:
+            meta["project"]["is_dashboard"] = True
         inbox = json.loads(main["inbox"])
         if not is_answer and len(inbox) >= MAX_WAITING:
             raise ToolError(f"There are already {len(inbox)} messages waiting in {other['name']}. Try again later.")
@@ -149,6 +154,10 @@ class ProjectMessages:
         owed = self._owed(self._store.get_chat(chat_id))
         owed += [{"project": item, "handed": False} for item in dict.fromkeys(project_ids) if item not in [old["project"] for old in owed]]
         self._store.mark_chat(chat_id, answer_for=json.dumps(owed))
+
+    def owe(self, chat_id: str, project_id: str) -> None:
+        """The next answer of this chat also goes to the project."""
+        self._owe(chat_id, [project_id])
 
     def received(self, chat_id: str, meta: dict) -> None:
         if is_from_project(meta) and not meta["answer"]:
@@ -179,7 +188,9 @@ class ProjectMessages:
             if chat["head_commit"] != chat["base_commit"]:
                 text += "\n\nIts changes are not merged yet."
         for item in owed:
-            if item["handed"]:
+            other = self._store.get_project(item["project"])
+            # The dashboard also hears what the main chat says itself, such as that it started a thread.
+            if item["handed"] and not (other and other["is_dashboard"]):
                 continue
             try:
                 self._deliver(item["project"], text[:MAX_CHARS], project, is_answer=True, start=start)

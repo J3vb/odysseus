@@ -16,6 +16,7 @@ from typing import AsyncIterator, Callable, Iterable, Optional
 from . import code_folders, code_rules, context, git_view, library, memory, models, recap, threads_view
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
+from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
@@ -48,6 +49,8 @@ MAX_RESTARTS = 3
 # How long a thread waits for a model server that is away, for example because the laptop starts up.
 MODEL_WAIT_S = 30 * 60
 MODEL_RETRY_S = (5, 10, 20, 30, 60)
+# How long one step of a thread lets an answer on the dashboard go first, when both use the same model server.
+GIVE_WAY_S = 120
 _CUT_OFF = ("Network error", "Upstream protocol error")
 _ROUNDS_WITHOUT_PLAN = 3
 _ROUNDS_WITH_OLD_PLAN = 6
@@ -164,6 +167,7 @@ class Runner:
         self.schedules = Schedules(self)
         self.settings = OwnSettings(self)
         self.news = ThreadNews(self)
+        self.dashboard = Dashboard(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -241,7 +245,9 @@ class Runner:
         return {**(meta or {}), **({"pictures": kept} if kept else {})}
 
     def _add_message(self, chat: dict, text: str, meta: dict) -> dict:
-        threads = threads_view.in_message(self, chat["project_id"]) if chat["kind"] == "main" else ""
+        project = self.store.get_project(chat["project_id"])
+        threads = "" if chat["kind"] != "main" else \
+            self.dashboard.in_message(project["owner"]) if project["is_dashboard"] else threads_view.in_message(self, project["id"])
         message = self.store.add_message(chat["id"], "user", text, {**meta, "threads": threads} if threads else meta)
         if chat["restarts"]:
             self.store.update_chat(chat["id"], restarts=0)
@@ -287,12 +293,8 @@ class Runner:
 
     def question(self, chat_id: str) -> Optional[dict]:
         """The question that still waits for an answer of the user."""
-        for message in reversed(self.store.list_messages(chat_id)):
-            if message["role"] == "user":
-                return None
-            if message["meta"].get("ask"):
-                return {"message_id": message["id"], **message["meta"]["ask"]}
-        return None
+        message = self.store.open_question(chat_id)
+        return {"message_id": message["id"], **message["meta"]["ask"]} if message and message["meta"].get("ask") else None
 
     def answer(self, chat_id: str, message_id: int, option: int) -> dict:
         """The user chose one of the buttons."""
@@ -553,7 +555,10 @@ class Runner:
         project = self.store.code_of(chat)
         try:
             if chat["kind"] == "main":
-                await self._work(project, chat)
+                try:
+                    await self._work(project, chat)
+                finally:
+                    self.dashboard.first.pop(chat_id, None)
                 self._finish(chat, "idle")
             else:
                 slot = self._slots.setdefault(project["id"], asyncio.Semaphore(THREADS_AT_ONCE))
@@ -686,8 +691,10 @@ class Runner:
         await asyncio.sleep(MODEL_RETRY_S[min(tries, len(MODEL_RETRY_S) - 1)])
 
     async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
-        kind, chat_id = chat["kind"], chat["id"]
+        kind, chat_id, on_dashboard = chat["kind"], chat["id"], bool(project["is_dashboard"])
         target = await asyncio.to_thread(self._target, project, chat)
+        if on_dashboard:
+            self.dashboard.first[chat_id] = target.url
         self.store.known_secrets = await asyncio.to_thread(self.known_secrets)
         root = await self._prepare_clone(project, chat) if kind == "thread" else project["repo_path"]
         folders = self.store.code_folders(project)
@@ -698,8 +705,8 @@ class Runner:
             files = FileTools(root, self.git, writable=kind == "thread")
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
-        can_run = await self.commands.available(project)
-        schemas = READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
+        can_run = not on_dashboard and await self.commands.available(project)
+        schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
             [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         window, answer_tokens, budget = await self._sizes(target)
@@ -729,7 +736,7 @@ class Runner:
                     last_step = step - 1 + MAX_ROUNDS[kind]
                     seen.clear()
                 skills = await asyncio.to_thread(memory.active_skills, project)
-                extra = [settings_prompt(kind), *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
+                extra = [None if on_dashboard else settings_prompt(kind), *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
                 extra += [rules, earlier]
                 if documents:
@@ -742,7 +749,7 @@ class Runner:
                 others = self.messages.others(project) if kind == "main" else []
                 if others:
                     extra.append(self.messages.prompt(others))
-                tools = schemas + ([MESSAGE_PROJECT] if others else []) + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
+                tools = schemas + ([MESSAGE_PROJECT] if others and not on_dashboard else []) + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
                     self.pictures.schemas(kind))
                 offer = await asyncio.to_thread(self.connections.offer, chat_id) if kind == "thread" else None
                 if offer:
@@ -750,8 +757,9 @@ class Runner:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
                     tools = [*tools, *offer.schemas]
                     extra.append(offer.prompt())
-                system = {"role": "system", "content": self._steady_prompt(
-                    chat_id, context.system_prompt(project, kind, can_run, filter(None, extra)))}
+                prompt = context.dashboard_prompt(DASHBOARD_PROMPT, project, filter(None, extra)) if on_dashboard else \
+                    context.system_prompt(project, kind, can_run, filter(None, extra))
+                system = {"role": "system", "content": self._steady_prompt(chat_id, prompt)}
                 stored = self.store.list_messages(chat_id)
                 seen_by_model, summary = stored, []
                 if kind == "main":
@@ -767,7 +775,7 @@ class Runner:
                                           room - len(pictures) * context.PICTURE_TOKENS, len(older))
                     if note:
                         history = context.with_note(history, note)
-                    asked_by = self._last_from_user(chat_id)["meta"].get("from")
+                    asked_by = self.last_from_user(chat_id)["meta"].get("from")
                     request = ({**project, "main_thinking": "off"} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
                         text, calls = await self._ask(*request)
@@ -877,11 +885,20 @@ class Runner:
             logger.warning("Could not read the model keys for the log filter", exc_info=True)
             return self.store.known_secrets
 
+    async def _give_way(self, chat: dict, target: models.ModelTarget) -> None:
+        """The user waits for an answer on the dashboard. A thread that needs the same model server lets that go first."""
+        until = time.monotonic() + GIVE_WAY_S
+        while target.url in self.dashboard.first.values() and time.monotonic() < until:
+            self.live[chat["id"]].update(activity="waiting, because the dashboard goes first", text="")
+            await asyncio.sleep(0.3)
+
     async def _ask(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict],
                    schemas: list[dict], answer_tokens: int, step: int, again: bool = False) -> tuple[str, list[dict]]:
         stream = self._stream
         if stream is None:
             from src.llm_core import stream_llm as stream
+        if chat["kind"] == "thread":
+            await self._give_way(chat, target)
         live = self.live[chat["id"]]
         live.update(activity="trying again, the model repeated itself" if again else "waiting for the model",
                     text="", since=time.time())
@@ -942,9 +959,15 @@ class Runner:
         started = time.monotonic()
         try:
             arguments = parse_arguments(function["arguments"])
+            on_dashboard = bool(project["is_dashboard"])
             if chat["kind"] == "main":
-                self.news.check(name, self._last_from_user(chat["id"]))
-            if name in files.names:
+                self.news.check(name, self.last_from_user(chat["id"]))
+            if on_dashboard and name not in self.dashboard.offered | added.names | self.pictures.names | {"read_skill"}:
+                raise ToolError(f"Tool {name} does not exist here")
+            if on_dashboard and name in self.dashboard.names:
+                result, shown = self.dashboard.call(project, chat, name, arguments)
+                about.update(shown)
+            elif name in files.names:
                 result = await asyncio.to_thread(files.call, name, arguments)
             elif name in added.names:
                 result = await asyncio.to_thread(added.call, name, arguments)
@@ -1007,13 +1030,13 @@ class Runner:
             raise ToolError("This thread does not exist in this project")
         return chat
 
-    def _last_from_user(self, chat_id: str, before: Optional[int] = None) -> Optional[dict]:
+    def last_from_user(self, chat_id: str, before: Optional[int] = None) -> Optional[dict]:
         return next((message for message in reversed(self.store.list_messages(chat_id))
                      if message["role"] == "user" and (before is None or message["id"] < before)), None)
 
-    def _pictures_of_user(self, project: dict, before: Optional[int] = None) -> list[tuple[str, bytes]]:
+    def pictures_of_user(self, project: dict, before: Optional[int] = None) -> list[tuple[str, bytes]]:
         """The pictures of the last message of the user in the main chat, for a thread that starts because of it."""
-        asked = self._last_from_user(self.store.main_chat(project["id"])["id"], before)
+        asked = self.last_from_user(self.store.main_chat(project["id"])["id"], before)
         return [(picture["name"], content) for picture in (asked["meta"].get("pictures", []) if asked else [])
                 if (content := self._picture(picture["id"]))]
 
@@ -1032,8 +1055,8 @@ class Runner:
         chosen = [item for place, item in enumerate(suggested) if index in (None, place) and not item["chat_id"]]
         if not chosen:
             raise Busy("This is already started")
-        pictures = self._pictures_of_user(project, message_id)
-        cause = self._last_from_user(main, message_id)
+        pictures = self.pictures_of_user(project, message_id)
+        cause = self.last_from_user(main, message_id)
         started = 0
         try:
             for item in chosen:
@@ -1059,10 +1082,10 @@ class Runner:
             return suggestions_text(self._suggestions(project, arguments))
         main = self.store.main_chat(project["id"])["id"]
         if name == "start_thread":
-            if self._last_from_user(main)["meta"].get("from") == "start":
+            if self.last_from_user(main)["meta"].get("from") == "start":
                 raise ToolError("The user has not agreed to anything yet. Propose this with suggest_threads.")
             folder = code_folders.pick(self.store.code_folders(project), arguments.get("folder"))["folder"]
-            pictures = self._pictures_of_user(project)
+            pictures = self.pictures_of_user(project)
             chat = self.start_thread(project, text("title"), text("task"), pictures=pictures, folder=folder)
             self.messages.hand_over(main, chat["id"])
             return (f"Thread started with id {chat['id']}. It reports back when it stops."

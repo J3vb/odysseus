@@ -194,6 +194,7 @@ _ADDED_COLUMNS = (
     ("projects", "thread_thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("projects", "messages_on", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "messages_always", "TEXT NOT NULL DEFAULT '[]'"),
+    ("projects", "is_dashboard", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "thinking", "TEXT NOT NULL DEFAULT 'on'"),
     ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
@@ -364,6 +365,12 @@ class Store:
                 (uuid.uuid4().hex, project_id, "main", "Main chat", now, now))
         return self.get_project(project_id, owner)
 
+    def dashboard_of(self, owner: str) -> Optional[dict]:
+        """The hidden project behind the chat on the dashboard, see dashboard.py."""
+        with self._db() as db:
+            row = db.execute("SELECT * FROM projects WHERE owner = ? AND is_dashboard = 1", (owner,)).fetchone()
+        return dict(row) if row else None
+
     def list_projects(self, owner: str) -> list[dict]:
         """Projects of one user, in the order that they chose, with the number of busy and finished chats.
 
@@ -375,7 +382,7 @@ class Store:
                 "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
                 "COALESCE(SUM((c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')) AND c.resolved_at = 0), 0) AS ready "
-                "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? GROUP BY p.id "
+                "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? AND p.is_dashboard = 0 GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
                 (owner,)).fetchall()
         return [dict(row) for row in rows]
@@ -686,6 +693,14 @@ class Store:
         with self._db() as db:
             db.execute("UPDATE messages SET content = ?, meta = ? WHERE id = ?", (content, json.dumps(meta), message_id))
 
+    def open_question(self, chat_id: str) -> Optional[dict]:
+        """The last message with a question to the user, when the user wrote nothing after it."""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM messages WHERE chat_id = :chat AND role = 'tool' AND meta LIKE '%\"ask\": %' AND id > COALESCE("
+                "(SELECT MAX(id) FROM messages WHERE chat_id = :chat AND role = 'user'), 0) ORDER BY id DESC LIMIT 1", {"chat": chat_id}).fetchone()
+        return {**dict(row), "meta": json.loads(row["meta"])} if row else None
+
     def list_messages(self, chat_id: str, after: int = 0) -> list[dict]:
         with self._db() as db:
             rows = db.execute(
@@ -717,7 +732,7 @@ class Store:
                 "WHERE p.owner = :owner AND c.kind = 'thread' AND c.title LIKE :found ESCAPE '\\') ORDER BY at DESC LIMIT :names",
                 {"owner": owner, "found": found, "names": limit // 2}).fetchall()
             rows += db.execute(
-                "SELECT CASE WHEN m.role = 'user' THEN 'user' WHEN c.kind = 'main' THEN 'main' ELSE 'assistant' END AS kind, "
+                "SELECT p.is_dashboard, CASE WHEN m.role = 'user' THEN 'user' WHEN c.kind = 'main' THEN 'main' ELSE 'assistant' END AS kind, "
                 "p.id AS project_id, p.name AS project, CASE c.kind WHEN 'main' THEN '' ELSE c.id END AS chat_id, "
                 "m.content AS text, m.created_at AS at FROM messages m JOIN chats c ON c.id = m.chat_id "
                 "JOIN projects p ON p.id = c.project_id WHERE p.owner = :owner AND m.role IN ('user', 'assistant') "
