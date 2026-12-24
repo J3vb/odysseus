@@ -102,6 +102,23 @@
 .ody-update-box strong { display: block; font-weight: 600; }
 .ody-update-box span { color: color-mix(in srgb, var(--fg) 75%, transparent); }
 
+.ody-update-choices { display: flex; flex-direction: column; gap: 10px; }
+.ody-update-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--fg) 30%, transparent);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ody-update-choice:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.ody-update-choice:has(:checked) { border-color: var(--accent-primary, var(--red)); }
+.ody-update-choice:has(:focus-visible) { outline: 2px solid var(--fg); outline-offset: 2px; }
+.ody-update-choice input { flex-shrink: 0; margin: 3px 0 0; accent-color: var(--accent-primary, var(--red)); }
+.ody-update-choice strong { display: block; font-weight: 600; }
+.ody-update-choice span { color: color-mix(in srgb, var(--fg) 75%, transparent); }
+
 .ody-update-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .ody-update-button {
   height: 36px;

@@ -128,7 +128,7 @@ function readyView() {
 function progressView() {
   const run = state.run?.status === 'running' ? state.run : null;
   const step = run ? run.step : -1;
-  const back = (run?.action ?? state.waiting) === 'rollback';
+  const back = (run?.action ?? state.waiting ?? '').startsWith('rollback');
   const names = back ? STEPS.with(0, 'Get the previous version') : STEPS;
   const rows = names.map((name, index) => {
     const now = index === Math.max(step, 0);
@@ -145,7 +145,7 @@ function doneView() {
   const run = state.run;
   if (run?.action === 'rollback') {
     return heading(ICONS.done, 'You are back on the previous version')
-      + '<p>Your data stayed as it was.</p>' + buttons(button('Close', 'close', true));
+      + `<p>${run.restore ? 'Your data is back to how it was just before the update.' : 'Your data stayed as it was.'}</p>` + buttons(button('Close', 'close', true));
   }
   const count = run?.count ?? 0;
   return heading(ICONS.done, 'Odysseus is up to date')
@@ -171,10 +171,20 @@ function failedView() {
     + buttons(button('Show log', 'log'), button('Close', 'close', true));
 }
 
-const goBackView = () => heading(ICONS.update, 'Go back to the previous version?')
-  + `<p>Odysseus restarts. Your data stays as it is now.</p>`
-  + (describeWorking(state.working) ? `<div class="ody-update-box">${ICONS.warning}<div><strong>${describeWorking(state.working)}</strong><span>They stop when you go back. You can continue them afterwards.</span></div></div>` : '')
-  + buttons(button('Cancel', 'close'), button('Go back', 'rollback', true));
+const choice = (value, title, text, checked) => `<label class="ody-update-choice"><input type="radio" name="ody-update-data" value="${value}"${checked ? ' checked' : ''}><div><strong>${title}</strong><span>${text}</span></div></label>`;
+
+function goBackView() {
+  const working = describeWorking(state.working);
+  return heading(ICONS.update, 'Go back to the previous version?')
+    + (state.can_go_back_data
+      ? `<div class="ody-update-choices" role="radiogroup" aria-labelledby="ody-update-title">${
+        choice('rollback', 'Keep my data', 'Everything stays as it is now. If the newer version changed how data is stored, the previous version may not start. Then you stay on the version you have now.', true)}${
+        choice('rollback_data', 'Put my data back too', `Your data goes back to ${describeTime(state.previous_at)}, just before the update. Chats, projects and settings from after that are gone.`)}</div>`
+        + dim('A backup of how it is now is made first.')
+      : '<p>Odysseus restarts. Your data stays as it is now.</p>')
+    + (working ? `<div class="ody-update-box">${ICONS.warning}<div><strong>${working}</strong><span>They stop when you go back. You can continue them afterwards.</span></div></div>` : '')
+    + buttons(button('Cancel', 'close'), button('Go back', 'rollback', true));
+}
 
 const VIEWS = { ready: readyView, progress: progressView, done: doneView, failed: failedView, goback: goBackView };
 
@@ -270,7 +280,7 @@ function renderCard() {
     + warnings.map((text) => `<p class="ody-update-problem">${safe(text)}</p>`).join('')
     + updateRow
     + row('Install updates by itself', 'Only when no chat or thread is working. Off by default.', `<label class="admin-switch"><input type="checkbox" data-action="auto" aria-label="Install updates by itself"${state.auto ? ' checked' : ''}><span class="admin-slider"></span></label>`)
-    + row('Previous version', state.can_go_back ? 'Go back if something is wrong. Your data stays as it is now.' : 'There is no previous version to go back to.', smallButton('Go back', 'goback', { off: off || !state.can_go_back })));
+    + row('Previous version', state.can_go_back ? 'Go back if something is wrong.' : 'There is no previous version to go back to.', smallButton('Go back', 'goback', { off: off || !state.can_go_back })));
 }
 
 function render() {
@@ -304,7 +314,7 @@ async function act(action) {
   problem = '';
   try {
     await send('POST', '', { action });
-    if (action === 'install' || action === 'rollback') openView('progress');
+    if (['install', 'rollback', 'rollback_data'].includes(action)) openView('progress');
     if (action === 'install_when_idle' || action === 'cancel') closeView();
   } catch (error) {
     problem = error instanceof TypeError ? 'Odysseus did not answer. Try again.' : error.message;
@@ -325,6 +335,7 @@ function onClick(event) {
       render();
     });
   } else if (action in VIEWS) openView(action);
+  else if (action === 'rollback') act(dialog.querySelector('[name="ody-update-data"]:checked')?.value ?? action);
   else act(action);
 }
 
