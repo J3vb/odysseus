@@ -81,6 +81,7 @@ class ExamRunner(Runner):
         self._stream = self._politely
         self.dashboard.first = real.dashboard.first
         self.brain = NoBrain(self)
+        self.done_check.works_alone = False  # the exam compares two ways of working, without the lock
         self.bases: dict[str, basis.Basis] = {}
         self.waited: dict[str, float] = {}
         self.away: set[str] = set()

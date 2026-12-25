@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from routes.project_thread_routes import setup_project_thread_routes
 from src.project_threads import done_check, models
 from src.project_threads.commands import OFFLINE, Boxes
-from src.project_threads.done_check import ACCEPT, AGAIN, OFF, clean_points, clean_review, is_proven, read_json, show, state_of
+from src.project_threads.done_check import NoChecker, ACCEPT, AGAIN, OFF, clean_points, clean_review, is_proven, read_json, show, state_of
 from src.project_threads.git_ops import Git
 from src.project_threads.runner import Runner
 from src.project_threads.store import ASKING, Store
@@ -228,12 +228,136 @@ def test_a_new_instruction_changes_the_list_and_a_question_costs_no_check(work):
     assert state_of(runner.store.get_chat(chat["id"]))["points"][0]["proof"]["ok"]
 
 
-def test_without_a_checker_nothing_changes(work):
+def alone(work):
     runner, project, fake = work
     runner.store.update_project(project["id"], checker_model=OFF)
+    return runner, runner.store.get_project(project["id"]), fake
+
+
+def test_without_a_checker_the_tests_decide(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps(POINTS)}, {"delta": "All done"}, *WORK, {"delta": "Ready"}]
+    chat = run(runner, project)
+    state, seen = state_of(chat), show(chat)
+    assert chat["status"] == "done", chat["error"]
+    assert not fake.of("claude-opus") and not fake.worker
+    assert all(is_proven(point) for point in state["points"]) and state["checked"] == chat["head_commit"]
+    assert (seen["alone"], seen["by"], seen["proven"], seen["rounds"]) == (True, "qwen", 2, [])
+    assert "Nobody else looks" in fake.of("qwen")[1][0]["content"]
+    told = [message["content"] for message in runner.store.list_messages(chat["id"]) if message["meta"].get("from") == "check"]
+    assert len(told) == 1 and "there is no proof yet" in told[0]
+    assert not runner.done_check.is_waiting(project, chat)
+
+
+def test_the_same_without_a_subscription(work):
+    runner, project, fake = work
+    runner.find_checker = lambda owner: ("", "")
+    fake.worker = [{"delta": json.dumps(POINTS)}, *WORK, {"delta": "Ready"}]
+    chat = run(runner, project)
+    assert chat["status"] == "done" and show(chat)["alone"] and show(chat)["proven"] == 2
+
+
+def test_a_point_that_nobody_read_does_not_count_as_proven(work):
+    runner, project, fake = alone(work)
+    points = {"points": [*POINTS["points"], {"text": "The words are friendly", "how": "read"}]}
+    fake.worker = [{"delta": json.dumps(points)}, *WORK, {"delta": "Ready"}]
+    chat = run(runner, project)
+    assert chat["status"] == "done" and [point["ok"] for point in show(chat)["points"]] == [True, True, False]
+
+
+def test_changed_code_needs_a_test_when_nobody_reads_it(work):
+    runner, project, fake = alone(work)
+    points = {"points": [{"text": "The page shows the hours", "how": "read"}]}
+    fake.worker = [{"delta": json.dumps(points)}, WORK[0], {"delta": "All done"}, WORK[1], prove(2, "bash check.sh", "check.sh"), {"delta": "Ready"}]
+    chat = run(runner, project)
+    seen = show(chat)
+    assert chat["status"] == "done" and not fake.worker, chat["error"]
+    assert [(point["how"], point["ok"]) for point in seen["points"]] == [("read", False), ("test", True)]
+
+
+def test_an_answer_without_changes_needs_no_test(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps({"points": [{"text": "It names the file", "how": "read"}]})}, {"delta": "It is app.py"}]
+    chat = run(runner, project)
+    assert chat["status"] == "done" and len(show(chat)["points"]) == 1
+
+
+def test_changed_code_needs_a_test_when_the_checker_is_switched_off_halfway(work, monkeypatch):
+    runner, project, fake = work
+    fake.checker = [{"points": [{"text": "The page shows the hours", "how": "read"}]}]
+    fake.worker = [WORK[0], {"delta": "All done"}, WORK[1], prove(2, "bash check.sh", "check.sh"), {"delta": "Ready"}]
+
+    async def switched_off(*_):
+        runner.store.update_project(project["id"], checker_model="off")
+        raise NoChecker
+    monkeypatch.setattr(runner.done_check, "_review", switched_off)
+    chat = run(runner, project)
+    assert chat["status"] == "done" and not fake.worker, chat["error"]
+    assert [point["how"] for point in show(chat)["points"]] == ["read", "test"]
+
+
+def test_not_done_when_commands_do_not_work(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps(POINTS)}, WORK[0], {"delta": "Ready"}]
+
+    async def available(project):
+        return False
+    runner.commands.available = available
+    chat = run(runner, project)
+    assert chat["status"] == ASKING and "nothing is proven" in runner.question(chat["id"])["question"]
+
+
+@pytest.mark.parametrize("command", ["test -e hours.py", "test -s hours.py", "ls hours.py", "python3 -c 'import hours'"])
+def test_a_test_that_only_looks_if_a_file_exists_proves_nothing(work, command):
+    runner, project, fake = work
+    fake.checker = [POINTS, GOOD]
+    fake.worker = [write("hours.py", "def hours():\n    return 9\n"), prove(1, command),
+                   prove(1, "python3 -c 'import hours; assert hours.hours() == 9'"), WORK[3], {"delta": "Ready"}]
+    chat = run(runner, project)
+    proofs = [message for message in runner.store.list_messages(chat["id"]) if message["meta"].get("name") == "prove_point"]
+    assert [proof["meta"]["ok"] for proof in proofs] == [False, True, True], [proof["content"] for proof in proofs]
+    assert "only looks if they exist" in proofs[0]["content"] and chat["status"] == "done"
+
+
+def test_a_command_that_needs_no_code_does_not_prove_what_worked(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [POINTS, GOOD], [*WORK[:3], prove(2, "true"), WORK[3], {"delta": "Ready"}]
+    chat = run(runner, project)
+    proofs = [message for message in runner.store.list_messages(chat["id"]) if message["meta"].get("name") == "prove_point"]
+    assert [proof["meta"]["ok"] for proof in proofs] == [True, False, True] and "without any code" in proofs[1]["content"]
+
+
+def test_without_a_checker_the_user_hears_what_is_not_proven(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps(POINTS)}, *[{"delta": f"Ready {number}"} for number in range(done_check.MAX_REPAIRS + 1)]]
+    chat = run(runner, project)
+    assert chat["status"] == ASKING
+    assert [(option["label"], option["recommended"]) for option in runner.question(chat["id"])["options"]] == [(AGAIN, True), (ACCEPT, False)]
+
+
+def test_without_commands_or_a_checker_there_is_no_list(work):
+    runner, project, fake = alone(work)
+    runner.store.update_project(project["id"], commands_on=0)
     fake.worker = [{"delta": "Ready"}]
     chat = run(runner, runner.store.get_project(project["id"]))
-    assert chat["status"] == "done" and not chat["done_check"] and "prove_point" not in fake.asked[0][2]
+    assert chat["status"] == "done" and not chat["done_check"] and not runner.done_check.is_waiting(project, chat)
+
+
+@pytest.mark.parametrize("answers", [[], [POINTS]])
+def test_switching_the_checker_off_while_it_is_away_goes_on(work, monkeypatch, answers):
+    runner, project, fake = work
+    fake.checker = [*answers, {"error": "limit reached", "status": 429}]
+    fake.worker = [*([] if answers else [{"delta": json.dumps(POINTS)}]), *WORK, {"delta": "Ready"}]
+    sleep = asyncio.sleep
+
+    async def switch_off(seconds):
+        if not fake.checker:
+            runner.store.update_project(project["id"], checker_model=OFF)
+        await sleep(0)
+    monkeypatch.setattr(done_check.asyncio, "sleep", switch_off)
+    chat = run(runner, project)
+    assert chat["status"] == "done", chat["error"]
+    assert show(chat)["alone"] and show(chat)["proven"] == 2 and not fake.worker
 
 
 def test_the_old_code_never_touches_what_a_link_points_to(work, tmp_path):
@@ -277,8 +401,7 @@ def test_a_thread_waits_when_its_checker_is_gone(work, monkeypatch):
             raise models.ModelUnavailable("gone")
         return known(owner, endpoint, model)
     runner._resolve_model = resolve
-    answers = iter([CLAUDE] * 3)
-    runner.find_checker = lambda owner: next(answers, ("", ""))
+    runner.find_checker = lambda owner: CLAUDE if fake.checker else ("", "")
     fake.checker, fake.worker = [POINTS], [*WORK, {"delta": "Ready"}]
     chat = run(runner, project)
     assert chat["status"] == "error" and "nobody checked" in chat["error"]
@@ -333,3 +456,8 @@ def test_the_words_on_the_screen():
     why = "it also passes on the code from before your work, so it proves nothing. Test more"
     assert words(f"pointText({{how: 'test', why: '{why}'}}, {{by: 'Claude'}}, 'Qwen4', true)") == \
         "Not proven: it also passes on the code from before the work, so it proves nothing. Qwen4 goes on by itself."
+
+
+def test_the_words_when_nobody_checks():
+    assert words("pointText({how: 'read'}, {by: 'Qwen4', alone: true, checked: 'x'}, 'Qwen4')") == "Not read by anyone else."
+    assert words("pointText({how: 'test', ok: true}, {by: 'Qwen4', alone: true}, 'Qwen4')") == "Test fails on the old code, passes now."

@@ -118,6 +118,7 @@ def world(tmp_path, monkeypatch):
     store = Store(str(tmp_path / "data"))
     runner = Runner(store, Git(store.folder), stream=fake, context_window=lambda target: 32_000, connect=github.connect,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    runner.done_check.works_alone = False  # tests/test_project_done_check.py looks at the list
     # The tests look at GitHub when they want to.
     monkeypatch.setattr(runner.pulls, "wake", lambda: None)
     store.save_github_login("me", "me", "enc:" + KEY)

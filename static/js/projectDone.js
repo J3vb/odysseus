@@ -24,9 +24,9 @@ export function roundLines({ rounds, by, stuck, wrong, points }, worker) {
   return [back, { state: 'failed', text: open || !count ? 'Still not proven' : `Still not right after ${count} ${count > 1 ? 'rounds' : 'round'}`, notes: wrong }].filter(Boolean);
 }
 
-export function pointText({ how, ok, why, refused }, { by, checked, finishing }, worker, busy) {
+export function pointText({ how, ok, why, refused }, { by, checked, finishing, alone }, worker, busy) {
   if (refused) return `Not right yet, says ${by}.`;
-  if (how === 'read') return ok ? `Read by ${by} in the changes.` : finishing ? 'Not read by anyone else.' : checked ? '' : `${by} reads this at the end.`;
+  if (how === 'read') return ok ? `Read by ${by} in the changes.` : finishing || alone ? 'Not read by anyone else.' : checked ? '' : `${by} reads this at the end.`;
   if (ok) return how === 'kept' ? 'The tests that were there pass now.' : 'Test fails on the old code, passes now.';
   if (!why) return 'Not run yet.';
   const reason = why.split('. ')[0].replace('your work', 'the work').replace('your code', 'the code of now');
@@ -73,13 +73,14 @@ export function doneParts({ h, icon, button, api, attempt, answer }) {
     const { question } = chat;
     const lines = roundLines(done, worker);
     if (done.accepted) lines.push({ state: 'open', text: 'You took it as it is', notes: done.wrong });
+    if (done.alone && done.checked) lines.push({ state: 'open', text: 'Only the tests looked at this', small: `${worker} wrote the list itself. Nobody compared the result with your task.` });
     if (done.finishing) lines.push({ state: 'open', text: `${done.by} ${busy ? 'finishes' : 'finished'} it itself`, small: 'Nobody else checked that part.' });
     const buttons = !readOnly && done.stuck && question?.check && h('div', { class: 'projects-pull-actions' }, question.options.map((option, index) =>
       button(option.label, () => answer(chat.id, question.message_id, index), { kind: option.recommended ? 'is-main' : '', title: option.detail })));
     const sections = [
       h('section', {}, h('small', {}, `Written by ${done.by} before the work began.`),
         h('ul', {}, done.points.map((point, index) => pointRow(chat, point, index + 1, worker, busy)))),
-      lines.length > 0 && h('section', {}, h('h3', {}, `Checked by ${done.by}`), h('ul', {}, lines.map(roundRow)), buttons),
+      lines.length > 0 && h('section', {}, h('h3', {}, done.alone ? (done.checked ? 'Checked by nobody' : 'Proof') : `Checked by ${done.by}`), h('ul', {}, lines.map(roundRow)), buttons),
     ];
     return h('details', { class: 'projects-done', open: open || Boolean(buttons) },
       h('summary', { onclick: event => onToggle(!event.currentTarget.parentElement.open) }, h('strong', {}, 'Done when'), h('span', { class: 'projects-muted' }, countText(done))),
@@ -94,8 +95,8 @@ export function doneParts({ h, icon, button, api, attempt, answer }) {
     const note = h('small', { role: 'status' });
     const look = () => {
       const isOff = select.value === off;
-      note.textContent = isOff ? 'A thread is done as soon as it says so itself.'
-        : !select.value && !found ? 'Threads are not checked now. Connect your Claude subscription in the settings of Odysseus, under the models.'
+      note.textContent = isOff ? 'Then only tests decide. The thread writes the list itself and proves each point. Nobody compares the result with your task.'
+        : !select.value && !found ? 'Now only tests decide. For someone who also reads the result, connect your Claude subscription in the settings of Odysseus, under the models.'
           : `${select.value ? 'This model' : found} reads the task, the changes and the test results. When it is not available, the thread waits and says so.`;
     };
     select.addEventListener('change', () => attempt(async () => {
@@ -105,7 +106,7 @@ export function doneParts({ h, icon, button, api, attempt, answer }) {
     }));
     look();
     section.replaceChildren(h('h2', {}, 'Finished work'),
-      h('div', { class: 'projects-field' }, 'A thread is only done when every point is proven and checked.'),
+      h('div', { class: 'projects-field' }, 'A thread is only done when every point is proven.'),
       h('label', { class: 'projects-field' }, 'Checked by', select), note);
   }
 

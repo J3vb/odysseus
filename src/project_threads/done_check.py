@@ -4,6 +4,9 @@ A stronger model, the checker, writes down before the work what has to be true a
 with a test, and Odysseus runs that test itself: it has to fail on the code of before and pass on the code of now. At the
 end the checker compares the task with the changes and the tests. What is wrong goes back to the thread by itself, and
 only when that does not help the user hears about it.
+
+Without a checker the thread writes the list itself, and the tests alone decide. Nobody then compares the task with the work,
+and the page says so.
 """
 from __future__ import annotations
 
@@ -26,11 +29,13 @@ FROM = "check"
 TOOL = "prove_point"
 TEST, KEPT, READ = HOWS = ("test", "kept", "read")
 MAX_POINTS = 8
+ANY_TEST = "A test shows that the change does what the task asks"
 MAX_ROUNDS = 3
 MAX_REPAIRS = 4  # how often in a row a thread may stop with points that are not proven
 AGAIN, ACCEPT = f"Try {MAX_ROUNDS} more rounds", "Take it as it is"
-OFF = "off"  # the user wants no checker
+OFF = "off"  # the user wants no checker, so only the tests decide
 _FOLDER = "proof"
+_OLD, _EMPTY_FILES, _NO_CODE = "old", "empty files", "no code"  # what a test has to fail on
 _WAIT_S = (10, 30, 60, 120, 300)
 _PATIENCE_S = 2 * 3600
 _TEXT_CHARS, _OUTPUT_CHARS = 600, 3_000
@@ -70,8 +75,17 @@ Otherwise answer with JSON only, in the language of the task: {"points": [{"numb
 PROMPT = """# Done when
 Your work is only done when every point here is proven. You cannot change this list.
 {points}
-Make a real test for each point marked "test" that does what the user does, and prove it with prove_point. A point marked "kept" needs a command too, for the tests that existed already. A point marked "read" is read by the checker.
-When you say that you are done, a stronger model compares the task with your work. Say honestly what you did not do."""
+Make a real test for each point marked "test" that does what the user does, and prove it with prove_point. A point marked "kept" needs a command too, for the tests that existed already. {read}
+{end}"""
+_CHECKED_END = "When you say that you are done, a stronger model compares the task with your work. Say honestly what you did not do."
+
+_ALONE_LIST = """
+Nobody reads the work at the end, so only a test counts. Use "read" only for what no test can show."""
+_ALONE_END = "Nobody else looks at your work, so a point that is wrong stays wrong. Say honestly what you did not do."
+
+
+class NoChecker(Exception):
+    """The user switched the checker off while it was asked."""
 
 
 def read_json(text: str) -> dict:
@@ -134,12 +148,12 @@ def show(chat: dict) -> Optional[dict]:
     points = []
     for point in state["points"]:
         proof = point["proof"]
-        ok = bool(state["checked"]) or "refused" in point if point["how"] == READ else bool(proof and proof["ok"])
+        ok = not state.get("alone") and (bool(state["checked"]) or "refused" in point) if point["how"] == READ else bool(proof and proof["ok"])
         points.append({"text": point["text"], "how": point["how"], "ok": ok and not point.get("refused"), "refused": bool(point.get("refused")),
                        "why": proof["why"] if proof else ""})
     return {"by": name_of(state["by"]), "points": points, "proven": sum(point["ok"] for point in points), "rounds": state["rounds"],
             "checked": bool(state["checked"]), "stuck": state["stuck"], "accepted": state["accepted"], "finishing": state["finishing"],
-            "wrong": state.get("wrong", [])}
+            "wrong": state.get("wrong", []), "alone": bool(state.get("alone"))}
 
 
 def proof_of(chat: dict, number: int) -> Optional[dict]:
@@ -161,6 +175,7 @@ class DoneCheck:
         self._runner = runner
         self._store = runner.store
         self._place = os.path.join(runner.store.folder, "threads", _FOLDER)
+        self.works_alone = True  # also without a checker
 
     def clean_up(self) -> None:
         """Remove what a restart left behind."""
@@ -175,15 +190,25 @@ class DoneCheck:
             return project["checker_endpoint_id"], project["checker_model"]
         return self._runner.find_checker(project["owner"])
 
-    def is_on(self, project: dict, chat: dict) -> bool:
-        """Not for a thread that the checker does itself: it would check its own work."""
-        if chat["kind"] != "thread":
-            return False
-        project, state = self._store.fresh(project), state_of(self._store.get_chat(chat["id"]))
+    def _state_of(self, chat: dict) -> dict:
+        return state_of(self._store.get_chat(chat["id"]))
+
+    def has_checker(self, project: dict, chat: dict) -> bool:
+        """If another model checks this thread. A thread does not check its own work."""
+        project, state = self._store.fresh(project), self._state_of(chat)
         checker = self.checker_of(project)[1]
-        if not checker and project["checker_model"] != OFF and not state.get("finishing"):
+        if not checker and project["checker_model"] != OFF and not state.get("finishing") and not state.get("alone"):
             checker = state.get("by", "")  # it began with a checker, so it waits until that is back
         return bool(checker) and name_of(checker) != name_of(chat["model"] or project["thread_model"])
+
+    def is_on(self, project: dict, chat: dict) -> bool:
+        """Not for a thread that Claude does, or that the checker finishes itself."""
+        if chat["kind"] != "thread":
+            return False
+        if self.has_checker(project, chat):
+            return True
+        worker = name_of(chat["model"] or self._store.fresh(project)["thread_model"])
+        return self.works_alone and worker != "Claude" and not self._state_of(chat).get("finishing")
 
     def _save(self, chat_id: str, state: dict) -> None:
         self._store.mark_chat(chat_id, done_check=json.dumps(state))
@@ -202,28 +227,33 @@ class DoneCheck:
 
     # Asking the checker
 
-    async def _ask(self, project: dict, chat: dict, messages: list[dict], read) -> object:
-        """Ask until there is an answer that can be read. A checker that is away is waited for."""
+    async def _ask(self, project: dict, chat: dict, messages: list[dict], read, alone: bool = False) -> object:
+        """Ask until there is an answer that can be read. A checker that is away is waited for. Alone, the thread is asked itself."""
         from .models import ModelUnavailable
         from .runner import ModelAway, RunFailed
 
         since, tries, unreadable = time.monotonic(), 0, 0
         while True:
             project = self._store.fresh(project)
+            if not alone and project["checker_model"] == OFF:
+                raise NoChecker
             try:
-                target: ModelTarget = await asyncio.to_thread(
-                    self._runner._resolve_model, project["owner"], *self.checker_of(project))
+                target: ModelTarget = await (asyncio.to_thread(self._runner._target, project, chat) if alone else asyncio.to_thread(
+                    self._runner._resolve_model, project["owner"], *self.checker_of(project)))
                 text = await self._runner.ask_once(project, chat, target, messages, f"check-{chat['id']}", _ANSWER_TOKENS)
                 return read(read_json(text))
             except ValueError as exc:
                 unreadable += 1
                 if unreadable > 2:
-                    raise RunFailed(f"{exc}. The work is kept, but nobody checked it. Send \"continue\" to try again.") from exc
+                    raise RunFailed(f"{exc}. The work is kept, but {'there is no list to prove' if alone else 'nobody checked it'}. "
+                                    "Send \"continue\" to try again.") from exc
             except (ModelAway, ModelUnavailable, RunFailed) as exc:
                 if time.monotonic() - since > _PATIENCE_S:
+                    if alone:
+                        raise
                     raise RunFailed(f"The checker is not available, so nobody checked this work. It is kept. "
                                     f"Send \"continue\" to try again. ({exc})") from exc
-                self._runner.live[chat["id"]].update(activity=f"waiting for the checker: {str(exc)[:120]}", text="", since=time.time())
+                self._runner.live[chat["id"]].update(activity=f"waiting for the {'model' if alone else 'checker'}: {str(exc)[:120]}", text="", since=time.time())
                 await asyncio.sleep(_WAIT_S[min(tries, len(_WAIT_S) - 1)])
                 tries += 1
 
@@ -249,14 +279,25 @@ class DoneCheck:
                 self._store.update_chat(chat["id"], endpoint_id=endpoint_id, model=model)
             self._save(chat["id"], state)
             return
+        alone, by = not self.has_checker(project, chat), self.checker_of(self._store.fresh(project))[1] or state.get("by", "")
+        if alone and not self._store.fresh(project)["commands_on"]:
+            return  # the user wants no commands and no checker, so nothing could ever be proven
         self._runner.live[chat["id"]].update(activity="writing down when it is done", text="", since=time.time())
         about = "\n\n".join(filter(None, [
             project["overview"] and f"# The project\n{project['overview']}", project["instructions"] and f"# Rules of the user\n{project['instructions']}",
             f"# The task\n{self._task(asked)}",
             state.get("points") and "# The list so far\nKeep what still counts, word for word.\n" + json.dumps(
                 [{key: point[key] for key in ("text", "how")} for point in state["points"]], ensure_ascii=False)]))
-        points, is_question = await self._ask(project, chat, [{"role": "system", "content": _LIST.format(most=MAX_POINTS)}, {"role": "user", "content": about}],
-                                              lambda answer: (clean_points(answer), answer.get("question") is True))
+        def ask(alone: bool):
+            rules = _LIST.format(most=MAX_POINTS) + (_ALONE_LIST if alone else "")
+            return self._ask(project, chat, [{"role": "system", "content": rules}, {"role": "user", "content": about}],
+                             lambda answer: (clean_points(answer), answer.get("question") is True), alone)
+
+        try:
+            points, is_question = await ask(alone)
+        except NoChecker:
+            alone = True
+            points, is_question = await ask(alone)
         if is_question and state.get("points"):
             state.update(until=last["id"], stuck=False, rounds_left=MAX_ROUNDS, repairs=0)
             self._save(chat["id"], state)
@@ -265,12 +306,17 @@ class DoneCheck:
         for point in points:
             point["proof"] = known.get(point["text"])
         self._save(chat["id"], {"points": points, "rounds": [], "rounds_left": MAX_ROUNDS, "repairs": 0, "until": last["id"],
-                                "by": self.checker_of(self._store.fresh(project))[1], "checked": "", "skip": "", "stuck": False, "accepted": False,
+                                "by": chat["model"] or self._store.fresh(project)["thread_model"] if alone else by,
+                                "alone": alone, "checked": "", "skip": "", "stuck": False, "accepted": False,
                                 "finishing": False})
 
     def prompt(self, chat_id: str) -> str:
-        points = state_of(self._store.get_chat(chat_id)).get("points", [])
-        return PROMPT.format(points="\n".join(f"{number}. [{point['how']}] {point['text']}" for number, point in enumerate(points, 1))) if points else ""
+        state = state_of(self._store.get_chat(chat_id))
+        points, alone = state.get("points", []), state.get("alone")
+        return PROMPT.format(
+            points="\n".join(f"{number}. [{point['how']}] {point['text']}" for number, point in enumerate(points, 1)),
+            read='A point marked "read" cannot be tested, so be extra careful there.' if alone else 'A point marked "read" is read by the checker.',
+            end=_ALONE_END if alone else _CHECKED_END) if points else ""
 
     # The proof
 
@@ -281,7 +327,7 @@ class DoneCheck:
             raise ToolError(f"point must be a number from 1 to {len(points)}")
         point = points[number - 1]
         if point["how"] == READ:
-            raise ToolError("The checker reads this point itself, it needs no test")
+            raise ToolError("This point needs no test")
         tests = arguments.get("test_files", [])
         if not isinstance(tests, list) or not all(isinstance(name, str) and name for name in tests):
             raise ToolError("test_files must be a list of paths")
@@ -301,32 +347,52 @@ class DoneCheck:
         if not passes:
             return {**result, "why": "it does not pass on your code"}
         if how == KEPT:
+            _, passed = await self._run_before(project, chat, about, _NO_CODE)
+            if passed:
+                return {**result, "why": "it also passes without any code, so it proves nothing. Name the tests that were there already"}
             return {**result, "ok": True, "why": "it passes on your code"}
-        before, passed = await self._run_before(project, chat, about)
+        before, passed = await self._run_before(project, chat, about, _OLD)
         result["before"] = _tail(before)
         if passed:
             return {**result, "why": "it also passes on the code from before your work, so it proves nothing. "
                                      "Test what is different now, and name every test file you changed in test_files"}
         if passed is None:
             return {**result, "why": "it could not run on the code from before your work"}
+        if await asyncio.to_thread(self._new_files, chat, about["tests"]):
+            text, passed = await self._run_before(project, chat, about, _EMPTY_FILES)
+            if passed:
+                return {**result, "before": _tail(text), "why": "it also passes when your new files are empty, so it only looks if they exist. "
+                                                                "Test what they do"}
         return {**result, "ok": True, "why": "it fails on the code from before your work and passes on your code"}
 
-    async def _run_before(self, project: dict, chat: dict, about: dict) -> tuple[str, Optional[bool]]:
-        """Run it on the code of the start with only the tests of now. The copy keeps what git does not know, such as installed packages."""
+    def _changed(self, chat: dict) -> tuple[list[str], set[str]]:
+        """The files that this thread touched, and all files that were there before it."""
+        git, clone, current = self._runner.git, self._runner.clone_path(chat), self._store.get_chat(chat["id"])
+        there = set(git.out(clone, "ls-tree", "-r", "--name-only", "-z", current["base_commit"]).split("\0"))
+        return [name for name in git.changed_names(clone, current["base_commit"], current["head_commit"]) if name], there
+
+    def _new_files(self, chat: dict, tests: list[str]) -> list[str]:
+        files = FileTools(self._runner.clone_path(chat), self._runner.git, writable=False)
+        (changed, there), kept = self._changed(chat), {files.name_of(name) for name in tests}
+        return [name for name in changed if name not in there and name not in kept]
+
+    async def _run_before(self, project: dict, chat: dict, about: dict, code: str) -> tuple[str, Optional[bool]]:
+        """Run it on other code: that of the start with only the tests of now, the same with the new files there but empty,
+        or no code at all. The copy keeps what git does not know, such as installed packages."""
         place = f"{_FOLDER}/{uuid.uuid4().hex}"
         folder = os.path.join(self._store.folder, "threads", place, "repo")
         self._runner.live[chat["id"]].update(activity="running the test on the old code", since=time.time())
         try:
-            await asyncio.to_thread(self._make_before, folder, chat, about["tests"])
+            await asyncio.to_thread(self._make_before, folder, chat, about["tests"], code)
             return await self._runner.commands.run_at(project, chat, about, place)
         finally:
             await asyncio.to_thread(remove_folder, os.path.dirname(folder))
 
-    def _make_before(self, folder: str, chat: dict, tests: list[str]) -> None:
+    def _make_before(self, folder: str, chat: dict, tests: list[str], code: str) -> None:
         self._runner.check_space()
         git, clone, current = self._runner.git, self._runner.clone_path(chat), self._store.get_chat(chat["id"])
         files = FileTools(clone, git, writable=False)
-        changed = [item["path"] for item in git.changed_files(clone, current["base_commit"], current["head_commit"])]
+        changed, there = self._changed(chat)
         kept = {files.name_of(name) for name in tests}
         if kept - set(changed):
             raise ToolError(f"You did not make or change {', '.join(sorted(kept - set(changed)))}")
@@ -338,13 +404,20 @@ class DoneCheck:
                 shutil.copytree(os.path.join(own, "home"), os.path.join(place, "home"), symlinks=True, ignore=shutil.ignore_patterns("tmp"))
         except (OSError, shutil.Error) as exc:
             raise ToolError("Your copy of the code could not be copied to test the old code") from exc
-        for name in changed:
+        gone = {name for name in changed if name not in kept}
+        if code == _NO_CODE:
+            gone = set(git.out(clone, "ls-tree", "-r", "--name-only", "-z", current["head_commit"]).split("\0")) - {""}
+        for name in gone:
             path = os.path.join(folder, name)
             # A link that the thread made can point outside this copy.
             is_inside = f"{os.path.realpath(os.path.dirname(path))}/".startswith(f"{os.path.realpath(folder)}/")
-            if name not in kept and is_inside and os.path.lexists(path):
+            if is_inside and os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path)):
                 os.remove(path)
-        there = set(git.out(clone, "ls-tree", "-r", "--name-only", "-z", current["base_commit"]).split("\0"))
+                if code == _EMPTY_FILES and name not in there:
+                    with open(path, "x", encoding="utf-8") as file:
+                        file.write("\n")
+        if code == _NO_CODE:
+            return
         old = [name for name in changed if name in there and name not in kept]
         if old:
             index = f"{folder}.index"
@@ -361,6 +434,8 @@ class DoneCheck:
     def is_waiting(self, project: dict, chat: dict) -> bool:
         """If the last answer of a thread was not checked yet, so a restart may not take it as done."""
         state = state_of(chat)
+        if not state.get("points") and not self.has_checker(project, chat):
+            return False  # there was never a list
         return self.is_on(project, chat) and not state.get("stuck") and chat["head_commit"] not in (state.get("checked"), state.get("skip"))
 
     # At the end
@@ -371,8 +446,15 @@ class DoneCheck:
         state, head = state_of(current), current["head_commit"]
         if not state.get("points") or head in (state["checked"], state["skip"]):
             return ""
-        state["checked"] = ""
+        state["checked"], state["alone"] = "", not self.has_checker(project, chat)
         can_run = await self._runner.commands.available(project)
+        if state["alone"]:
+            is_changed = head != current["base_commit"]
+            if not can_run and (is_changed or any(point["how"] != READ for point in state["points"])):
+                return self._stuck(chat, state, ["Commands cannot run now, so nothing is proven."])
+            # Nobody reads the work, so code that changed needs at least one real test.
+            if is_changed and not any(point["how"] == TEST for point in state["points"]):
+                state["points"].append({"text": ANY_TEST, "how": TEST, "proof": None})
         if can_run:
             await self._prove_again(project, chat, state, head)
             missing = [f"Point {number}, {point['text']}: {point['proof']['why'] if point['proof'] else 'there is no proof yet'}"
@@ -383,9 +465,14 @@ class DoneCheck:
                     return self._stuck(chat, state, missing)
                 self._save(chat["id"], state)
                 return "These points of the list are not proven yet. Finish them and prove them with prove_point.\n" + "\n".join(f"- {item}" for item in missing)
+        if state["alone"]:
+            return self._done_alone(chat, state, head)
         self._runner.live[chat["id"]].update(activity="being checked", text="", since=time.time())
         began = time.time()
-        wrong = await self._review(project, chat, state, head, said, can_run)
+        try:
+            wrong = await self._review(project, chat, state, head, said, can_run)
+        except NoChecker:
+            return await self.remarks(project, chat, said)  # now without a checker, so with its rules
         state["rounds"].append({"began": began, "at": time.time(), "wrong": wrong})
         for number, point in enumerate(state["points"], 1):
             point["refused"] = any(item.startswith(f"Point {number}: ") for item in wrong)
@@ -401,6 +488,14 @@ class DoneCheck:
         self._save(chat["id"], state)
         return ("A stronger model compared the task with your work. This is not right yet:\n" + "\n".join(f"- {item}" for item in wrong) +
                 "\nFind out why, solve it, and change or add the test so that it would have caught this. Then prove the points again.")
+
+    def _done_alone(self, chat: dict, state: dict, head: str) -> str:
+        """Every test passed, and nobody else looks."""
+        for point in state["points"]:
+            point.pop("refused", None)
+        state.update(checked=head, alone=True, repairs=0, rounds_left=MAX_ROUNDS)
+        self._save(chat["id"], state)
+        return ""
 
     async def _prove_again(self, project: dict, chat: dict, state: dict, head: str) -> None:
         """A proof counts for the code it ran on. After a change Odysseus runs it again by itself."""
@@ -476,9 +571,10 @@ class DoneCheck:
         state.update(stuck=True, wrong=wrong)
         self._save(chat["id"], state)
         call = f"check-{uuid.uuid4().hex}"
+        finish = [] if state["alone"] else [
+            {"label": _finish(state["by"]), "detail": "It goes on with the work itself, so nobody checks it after that.", "recommended": True}]
         ask = {"question": f"This is still not right. {wrong[0]}{f' And {len(wrong) - 1} more.' if len(wrong) > 1 else ''}", "check": True, "options": [
-            {"label": _finish(state["by"]), "detail": "It goes on with the work itself, so nobody checks it after that.", "recommended": True},
-            {"label": AGAIN, "detail": "The same model goes on with what is wrong.", "recommended": False},
+            *finish, {"label": AGAIN, "detail": "The same model goes on with what is wrong.", "recommended": not finish},
             {"label": ACCEPT, "detail": "The work counts as done with these mistakes.", "recommended": False}]}
         text = "Still not right:\n" + "\n".join(f"- {item}" for item in wrong)
         self._store.add_message(chat["id"], "assistant", text, {"tool_calls": [
