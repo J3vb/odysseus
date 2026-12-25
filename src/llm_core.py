@@ -3819,6 +3819,11 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                                             _usage_data["gen_tps"] = round(_tm["predicted_per_second"], 2)
                                         if _tm.get("prompt_per_second"):
                                             _usage_data["prefill_tps"] = round(_tm["prompt_per_second"], 2)
+                                        # What was read now, and what was still in the cache of the server.
+                                        for _name, _key in (("read_tokens", "prompt_n"), ("reused_tokens", "cache_n"),
+                                                            ("read_ms", "prompt_ms"), ("write_ms", "predicted_ms")):
+                                            if isinstance(_tm.get(_key), (int, float)):
+                                                _usage_data[_name] = _tm[_key]
                                     if _actual_model:
                                         _usage_data["model"] = _actual_model
                                         if not _same_model_identity(_actual_model, model):

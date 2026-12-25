@@ -136,6 +136,15 @@ def test_stream_llm_passes_through_llamacpp_timings(monkeypatch):
     assert usage["prefill_tps"] == 512.34
 
 
+def test_stream_llm_says_what_was_read_and_what_was_still_in_the_cache(monkeypatch):
+    usage = _usage_event(monkeypatch, [
+        'data: ' + json.dumps({"choices": [{"index": 0, "delta": {"content": "Hi"}}]}),
+        'data: ' + json.dumps({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 42},
+                               "timings": {"cache_n": 800, "prompt_n": 100, "prompt_ms": 120.5, "predicted_n": 42, "predicted_ms": 700}}),
+        "data: [DONE]"])
+    assert (usage["read_tokens"], usage["reused_tokens"], usage["read_ms"], usage["write_ms"]) == (100, 800, 120.5, 700)
+
+
 def test_stream_llm_omits_tps_when_backend_has_no_timings(monkeypatch):
     # A backend (e.g. a cloud API) that reports usage but no `timings` block must
     # not invent gen_tps/prefill_tps — the caller then falls back to wall-clock.

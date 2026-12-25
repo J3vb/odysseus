@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import basis, code_folders, commands, done_check, exam_view, home, library, memory, models, normal_chat, schedules
+from src.project_threads import basis, code_folders, commands, done_check, exam_view, home, library, memory, models, normal_chat, schedules, timing
 from src.project_threads.exam import MAX_ROUNDS, ROUNDS
 from src.project_threads.exam_runner import Exam
 from src.project_threads.git_ops import Git, GitError, MergeConflict
@@ -1215,6 +1215,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         chat_for(request, chat_id)
         await service().stop(chat_id)
         return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/chats/{chat_id}/timing")
+    def get_timing(request: Request, chat_id: str):
+        return timing.summary(service().store.timing(chat_for(request, chat_id)[1]["id"]))
 
     @router.get("/chats/{chat_id}/proof/{number}")
     async def get_proof(request: Request, chat_id: str, number: int):
