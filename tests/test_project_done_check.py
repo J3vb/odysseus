@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from routes.project_thread_routes import setup_project_thread_routes
 from src.project_threads import done_check, models
 from src.project_threads.commands import OFFLINE, Boxes
-from src.project_threads.done_check import NoChecker, ACCEPT, AGAIN, OFF, clean_points, clean_review, is_proven, read_json, show, state_of
+from src.project_threads.done_check import NoChecker, ACCEPT, AGAIN, OFF, clean_points, clean_review, is_only_looking, is_proven, read_json, show, state_of
 from src.project_threads.git_ops import Git
 from src.project_threads.runner import Runner
 from src.project_threads.store import ASKING, Store
@@ -95,11 +95,15 @@ def run(runner, project, task="Show the hours"):
 
 WORK = [write("app.py", "one\nhours\nthree\n"), write("check.sh", "grep -q hours app.py\n"),
         prove(1, "bash check.sh", "check.sh"), prove(2, "grep one app.py")]
+KEPT_WORKS = prove(2, "python3 -c \"assert 'one' in open('app.py').read()\"")
+ALONE_WORK = [*WORK[:3], KEPT_WORKS]
 
 
 def test_the_answers_of_the_checker():
     assert read_json('Here it is:\n```json\n{"points": []}\n```') == {"points": []}
-    for bad in ("", "no", "[1]", "{x}"):
+    assert read_json('I looked at {file} and {}:\n{"points": [{"number": 1}]}\nThat is all {ok}') == {"points": [{"number": 1}]}
+    assert read_json('{"read": ["a"]} no, {"points": []}') == {"points": []}
+    for bad in ("", "no", "[1]", "{x}", '{"a": 1}', '{"points": [{"number": 1}'):
         with pytest.raises(ValueError):
             read_json(bad)
     assert [point["how"] for point in clean_points({"points": [{"text": " a  b ", "how": "test"}, {"text": "c", "how": "x"}, {"text": ""}, 3]})] == ["test", "read"]
@@ -236,7 +240,7 @@ def alone(work):
 
 def test_without_a_checker_the_tests_decide(work):
     runner, project, fake = alone(work)
-    fake.worker = [{"delta": json.dumps(POINTS)}, {"delta": "All done"}, *WORK, {"delta": "Ready"}]
+    fake.worker = [{"delta": json.dumps(POINTS)}, {"delta": "All done"}, *ALONE_WORK, {"delta": "Ready"}]
     chat = run(runner, project)
     state, seen = state_of(chat), show(chat)
     assert chat["status"] == "done", chat["error"]
@@ -249,10 +253,61 @@ def test_without_a_checker_the_tests_decide(work):
     assert not runner.done_check.is_waiting(project, chat)
 
 
+@pytest.mark.parametrize("command,looks", [
+    ("grep -q hours app.py", True), ("ls app.py && cat app.py | head -1", True), ("test -f app.py", True), ("cd web && npm test", False),
+    ("bash check.sh", False), ("pytest tests/test_a.py | tail -3", False), ("python -c 'import app'", False)])
+def test_what_only_looks_at_files(command, looks):
+    assert is_only_looking(command) == looks
+
+
+def test_looking_for_a_word_proves_nothing_when_nobody_checks(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps(POINTS)}, *WORK[:2], prove(1, "grep -q hours app.py", "check.sh"), prove(1, "bash check.sh"),
+                   prove(1, "bash check.sh", "check.sh"), prove(2, "ls app.py"), KEPT_WORKS, {"delta": "Ready"}]
+    chat = run(runner, project)
+    proofs = [message for message in runner.store.list_messages(chat["id"]) if message["meta"].get("name") == "prove_point"]
+    assert [proof["meta"]["ok"] for proof in proofs] == [False, False, True, False, True] and chat["status"] == "done"
+    assert "runs nothing" in proofs[0]["content"] and "names no test file" in proofs[1]["content"] and "runs nothing" in proofs[3]["content"]
+
+
+def test_a_weak_proof_falls_when_the_checker_is_switched_off(work, monkeypatch):
+    runner, project, fake = work
+    fake.checker = [POINTS]
+    fake.worker = [*WORK, {"delta": "Ready"}, KEPT_WORKS, {"delta": "Ready"}]
+
+    async def switched_off(*_):
+        runner.store.update_project(project["id"], checker_model="off")
+        raise NoChecker
+    monkeypatch.setattr(runner.done_check, "_review", switched_off)
+    chat = run(runner, project)
+    assert chat["status"] == "done" and not fake.worker, chat["error"]
+
+
+def test_the_checker_knows_what_came_from_github(work):
+    runner, project, fake = work
+    fake.checker = [POINTS, GOOD, GOOD, BAD, GOOD]
+    fake.worker = [*WORK, {"delta": "Ready"}, write("app.py", "one\nhours\nthree\nblue\n"), {"delta": "Now it is blue"},
+                   {"delta": "Solved"}, write("app.py", "one\nhours\nthree\nred\n"), {"delta": "Now it is solved"}]
+
+    async def go():
+        chat = runner.start_thread(project, "Hours", "Show the hours")
+        await settle(runner)
+        assert "came from GitHub" not in fake.of("claude-opus")[-1][1]["content"]
+        for text, title in (("Make it blue", "Comment on GitHub by me"), ("1 failed", "Tests on GitHub are red: ci")):
+            runner.send(chat["id"], text, {"from": "github", "title": title})
+            await settle(runner)
+        return runner.store.get_chat(chat["id"])
+    chat = asyncio.run(go())
+    reviews = [messages[1]["content"] for messages in fake.of("claude-opus")[1:]]
+    # "Solved" without a change is checked too, because the tests on GitHub were red.
+    assert len(reviews) == 4 and "Make it blue" in reviews[1] and "1 failed" not in reviews[1] and "1 failed" in reviews[2]
+    assert chat["status"] == "done" and not fake.worker and not runner.done_check.is_waiting(project, chat)
+
+
 def test_the_same_without_a_subscription(work):
     runner, project, fake = work
     runner.find_checker = lambda owner: ("", "")
-    fake.worker = [{"delta": json.dumps(POINTS)}, *WORK, {"delta": "Ready"}]
+    fake.worker = [{"delta": json.dumps(POINTS)}, *ALONE_WORK, {"delta": "Ready"}]
     chat = run(runner, project)
     assert chat["status"] == "done" and show(chat)["alone"] and show(chat)["proven"] == 2
 
@@ -260,7 +315,7 @@ def test_the_same_without_a_subscription(work):
 def test_a_point_that_nobody_read_does_not_count_as_proven(work):
     runner, project, fake = alone(work)
     points = {"points": [*POINTS["points"], {"text": "The words are friendly", "how": "read"}]}
-    fake.worker = [{"delta": json.dumps(points)}, *WORK, {"delta": "Ready"}]
+    fake.worker = [{"delta": json.dumps(points)}, *ALONE_WORK, {"delta": "Ready"}]
     chat = run(runner, project)
     assert chat["status"] == "done" and [point["ok"] for point in show(chat)["points"]] == [True, True, False]
 
@@ -347,7 +402,7 @@ def test_without_commands_or_a_checker_there_is_no_list(work):
 def test_switching_the_checker_off_while_it_is_away_goes_on(work, monkeypatch, answers):
     runner, project, fake = work
     fake.checker = [*answers, {"error": "limit reached", "status": 429}]
-    fake.worker = [*([] if answers else [{"delta": json.dumps(POINTS)}]), *WORK, {"delta": "Ready"}]
+    fake.worker = [*([] if answers else [{"delta": json.dumps(POINTS)}]), *ALONE_WORK, {"delta": "Ready"}]
     sleep = asyncio.sleep
 
     async def switch_off(seconds):

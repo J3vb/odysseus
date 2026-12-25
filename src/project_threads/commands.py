@@ -37,7 +37,7 @@ ASK, APPROVE, FULL = MODES = ("ask", "approve", "full")
 MODE_NUMBERS = {ASK: 1, APPROVE: 0, FULL: 2}
 
 # Looking around in its own copy is something a thread may always do.
-_LOOKING = frozenset({"cd", "ls", "cat", "head", "tail", "grep", "wc", "pwd", "echo", "true"})
+LOOKING = frozenset({"cd", "ls", "cat", "head", "tail", "grep", "wc", "pwd", "echo", "true"})
 _BETWEEN = frozenset({"&&", "||", ";", "|"})
 _RUNNERS = {"npm": 2, "pnpm": 2, "yarn": 2, "npx": 2, "git": 2, "cargo": 2, "go": 2, "make": 2, "dotnet": 2,
             "pytest": 1, "ruff": 1, "mypy": 1}
@@ -68,7 +68,7 @@ class WaitForUser(Exception):
 
 # The rules
 
-def _parts(command: str) -> Optional[list[list[str]]]:
+def split_command(command: str) -> Optional[list[list[str]]]:
     """The programs that a line starts, or None when it does more than that."""
     if any(mark in command for mark in "`$\n\0"):
         return None
@@ -96,10 +96,10 @@ def _starts_with(words: list[str], rule: str) -> bool:
 
 
 def _unknown(command: str, always: list[str]) -> Optional[list[list[str]]]:
-    parts = _parts(command)
+    parts = split_command(command)
     return None if parts is None else [
         words for words in parts
-        if words[0] not in _LOOKING and not any(_starts_with(words, rule) for rule in always)]
+        if words[0] not in LOOKING and not any(_starts_with(words, rule) for rule in always)]
 
 
 def is_refused(command: str, never: list[str]) -> str:
@@ -135,7 +135,7 @@ def clean_rules(rules: list[str]) -> list[str]:
             continue
         if len(rule) > 200:
             raise ValueError("A command in the list can have 200 characters at most")
-        parts = _parts(rule)
+        parts = split_command(rule)
         if parts is None or len(parts) != 1 or parts[0] != rule.split():
             raise ValueError(f"Use one plain command, without quotes or signs such as | and &&: {rule}")
         result.append(rule)

@@ -528,12 +528,51 @@ class _DegenerateStreamGuard:
         if not reason:
             return None
 
-        logger.warning("[degenerate-stream] aborting model=%s reason=%s", self.model, reason)
-        message = (
-            f"Stopped generation: {self.model} started repeating tokens "
-            f"({reason}). Try a different model or lower temperature."
-        )
-        return f'event: error\ndata: {json.dumps({"status": 502, "text": message, "error": message, "fallback_eligible": False})}\n\n'
+        return _repeating_error(self.model, reason)
+
+
+def _repeating_error(model: str, reason: str) -> str:
+    logger.warning("[degenerate-stream] aborting model=%s reason=%s", model, reason)
+    message = (
+        f"Stopped generation: {model} started repeating tokens "
+        f"({reason}). Try a different model or lower temperature."
+    )
+    return f'event: error\ndata: {json.dumps({"status": 502, "text": message, "error": message, "fallback_eligible": False})}\n\n'
+
+
+class _RepeatingArgumentsGuard:
+    """Detect a tool call that writes the same block over and over, such as in the content of a file.
+
+    Code, tables and test data repeat a lot by nature, so this only fires on
+    many exact copies in a row that are long together.
+    """
+
+    COPIES = 8
+    LEAST_CHARS = 2_000
+    LONGEST_BLOCK = 2_000
+    _ANCHOR = 64
+    _CHECK_EVERY = 256
+
+    def __init__(self, model: str):
+        self.model = model or "model"
+        self.tail = ""
+        self._unchecked = 0
+
+    def check(self, text: str) -> Optional[str]:
+        self.tail = (self.tail + text)[-self.COPIES * self.LONGEST_BLOCK:]
+        self._unchecked += len(text)
+        if self._unchecked < self._CHECK_EVERY or len(self.tail) < self.LEAST_CHARS:
+            return None
+        self._unchecked = 0
+        start = len(self.tail) - self._ANCHOR
+        earlier = self.tail.rfind(self.tail[start:], 0, len(self.tail) - 1)
+        if earlier < 0:
+            return None
+        block = start - earlier
+        needed = max(self.COPIES * block, self.LEAST_CHARS)
+        if len(self.tail) < needed or self.tail[-needed:-block] != self.tail[-needed + block:]:
+            return None
+        return _repeating_error(self.model, f"the same {block} characters {needed // block} times in a tool call")
 
 
 def _model_activity_key(url: str, model: str) -> str:
@@ -3539,6 +3578,7 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
     # ── OpenAI-compatible streaming ──
     # Accumulate native tool_calls across streaming chunks
     _tc_acc: Dict[int, Dict] = {}  # index -> {id, name, arguments}
+    _tc_guards: Dict[int, _RepeatingArgumentsGuard] = {}
     _tc_last_idx = [-1]  # most-recently-touched slot, for providers that omit `index`
     # For thinking models: prepend <think> to first content delta so frontend
     # can detect thinking-in-progress (some models output </think> but no <think>)
@@ -3932,6 +3972,11 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                                                 # silently dropping the rest of the chunk. Matches the
                                                 # Anthropic accumulator (`partial = ... or ""`) above.
                                                 _tc_acc[idx]["arguments"] += func["arguments"] or ""
+                                                _degenerate = _tc_guards.setdefault(
+                                                    idx, _RepeatingArgumentsGuard(model)).check(func["arguments"] or "")
+                                                if _degenerate:
+                                                    yield _degenerate
+                                                    return
                                                 # Stream tool arg deltas for doc tools
                                                 if func["arguments"] and _tc_acc[idx].get("name") in ("create_document", "update_document", "edit_document"):
                                                     yield f'data: {json.dumps({"type": "tool_call_delta", "index": idx, "name": _tc_acc[idx]["name"], "arg_delta": func["arguments"]})}\n\n'
