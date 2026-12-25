@@ -14,6 +14,8 @@ OVERHEAD_BYTES = 3 * GB // 2
 # One value in the q8_0 cache takes 34 bytes per 32 values.
 CACHE_BYTES = 34 / 32
 CONTEXTS = (262144, 196608, 131072, 98304, 65536, 49152, 32768, 16384, 8192)
+# The ones to choose from. Shorter ones are too short for the work of Odysseus.
+OFFERED = (262144, 131072, 65536, 32768)
 MAX_ITEMS = 5_000_000
 NUMBERS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?"}
 NUMBERS |= {10: "<Q", 11: "<q", 12: "<d"}
@@ -117,9 +119,21 @@ def needs(files):
     }
 
 
-def context_size(need, extra, room):
-    """Choose the longest conversation that fits in the room that is left."""
+def context_choices(need, extra, room):
+    """Return the lengths a person can choose, with the memory of each and whether it fits."""
     longest = need["longest"] or CONTEXTS[-1]
+    left = room - need["resident"] - extra - overhead(need["resident"])
+    offered = OFFERED if longest >= OFFERED[-2] else CONTEXTS
+    return [
+        {"size": size, "bytes": size * need["per_token"], "fits": size * need["per_token"] <= left}
+        for size in offered
+        if size <= longest
+    ]
+
+
+def context_size(need, extra, room, most=0):
+    """Choose the longest conversation that fits in the room that is left, up to what was chosen."""
+    longest = min(need["longest"] or CONTEXTS[-1], most or CONTEXTS[0])
     left = room - need["resident"] - extra - overhead(need["resident"])
     for size in CONTEXTS:
         if size <= longest and size * need["per_token"] <= left:
