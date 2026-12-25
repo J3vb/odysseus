@@ -38,6 +38,7 @@ class El {
   get textContent() { return this._text + this.children.map(kid => (typeof kid === 'string' ? kid : kid.textContent)).join(''); }
   setAttribute(name, value) { this._attrs[name] = String(value); }
   contains() { return false; }
+  focus() { document.activeElement = this; }
   querySelector(selector) {
     const key = selector.match(/\\[data-key="([^"]+)"\\]/)[1];
     const visit = node => {
@@ -193,3 +194,200 @@ def test_what_it_does_now():
     assert progress(f"nowText({{ task: '11', basis: 'old', round: 2, activity: 'thinking', steps: 14, seconds: 720 }}, {tasks})") == [
         "Make the backup work, old way, round 2.", "Step 14, 12 min, thinking."]
     assert progress(f"nowText({{ activity: 'checking task 3 of 13' }}, {tasks})") == ["", "Checking task 3 of 13."]
+
+
+# One open run in the exam table: click a mark, then walk with Previous and Next as a user does.
+# The nulls are runs that are not done: they must be skipped. asked holds the runs the tab asked for, in order.
+RUN_SCREEN = """
+function markdown(text) { return String(text ?? ''); }
+function diffNode(text) { return String(text ?? ''); }
+const CSS = { escape: value => value };  // back() uses CSS.escape to find the mark again
+const asked = [];
+const broken = new Set();  // runs the server does not answer for, to test a walk that fails
+const fetch = async url => {
+  const key = url.slice(url.lastIndexOf('/runs/') + 6);
+  asked.push(key);
+  if (broken.has(key)) return { ok: false, status: 503, json: async () => ({ detail: 'The server did not answer' }) };
+  return { ok: true, json: async () => ({
+    result: { passed: true, ended: true, tests: 'ok', count: 3, seconds: 300, steps: 5, questions: 0, why: '' },
+    task: 'Repair add',
+    steps: [{ text: 'I looked around first', did: [{ tool: 'read_file', on: 'app.py' }] }],
+    tests: '3 passed',
+    changes: '',
+  }) };
+};
+const wait = () => new Promise(done => setTimeout(done, 0));
+const exam = {
+  status: 'finished', why: '', model: 'Qwen4', rounds: 3, can_add_rounds: false, done: 7, total: 12,
+  seconds_left: null, now: null, left_out: [],
+  tasks: [
+    { id: '11', title: 'Repair add', runs: { old: [true, null, false], new: [null, true, false] } },
+    { id: '12', title: 'Fix login', runs: { old: [false, false, null], new: [null, null, true] } },
+  ],
+  numbers: { old: null, new: null },
+  result: { old: 0, new: 0, count: 0, better: '', often: '', is_done: true },
+};
+const body = new El('div');
+const tab = new ProgressTab(body);
+tab.isOpen = true;
+tab.data = { exam, models: ['Qwen4'], model: 'Qwen4', rounds: 3, max_rounds: 5, has_projects: true, basis: 'old' };
+tab.draw();
+const find = key => body.querySelector(`[data-key="${key}"]`);
+const disabled = key => (find(key) === null ? 'missing' : find(key)._attrs.disabled !== undefined);
+const press = async key => { find(key).fire('click'); await wait(); };
+const state = step => ({ ask: asked[asked.length - 1], first: disabled('Previous'), last: disabled('Next'),
+                         focus: document.activeElement && document.activeElement.textContent, top: body.scrollTop });
+const screen = [];
+body.scrollTop = 123;
+await press('11/old/1');
+screen.push(state());
+const labels = ['Back to the exam', 'Previous', 'Next'].map(key => find(key).textContent);
+for (let n = 0; n < 6; n += 1) {
+  await press('Next');
+  screen.push(state());
+}
+await press('Previous');
+screen.push(state());
+// load() replaces the data every few seconds: the tables of the screen then hold objects from before. draw() with
+// equal content does not redraw, exactly as on the real page when the exam stood still for those seconds.
+const after = {};
+tab.data = JSON.parse(JSON.stringify(tab.data));
+body.scrollTop = 400;  // the reader scrolled the open run down
+await press('Next');   // from 12/old/2 to 12/new/3, while this.data is new
+after.walked = state();
+await press('Back to the exam');
+after.back = { onExam: find('Previous') === null, top: body.scrollTop };  // back to the overview at the scroll from before
+// A run opened while the table still holds the objects from before the refresh.
+tab.data = JSON.parse(JSON.stringify(tab.data));
+tab.draw();
+await press('12/old/1');
+after.opened = state();
+await press('Next');   // to 12/old/2, not stuck and not jumping back to the first run
+after.walked_on = state();
+// A walk to another run that fails: the run on the screen must stay, and a new try must still land Back
+// on the overview at the scroll it had.
+broken.add('12/new/3');
+body.scrollTop = 300;  // the reader scrolled the open run down
+await press('Next');
+after.failed = { onRun: !!find('Previous') };
+broken.delete('12/new/3');
+await press('Next');
+after.retried = state();
+await press('Back to the exam');
+after.back_again = { onExam: find('Previous') === null, top: body.scrollTop };
+// Data that changed while a failed walk left a run open: load() may redraw then, but the reader must stay in the run.
+await press('11/old/1');
+broken.add('11/old/3');
+await press('Next');
+tab.data = JSON.parse(JSON.stringify(tab.data));
+tab.data.exam.done += 1;  // changed content, so draw() would redraw the overview if it did not hold the run
+tab.draw();
+after.kept = { onRun: !!find('Previous') };
+// Two quick clicks in the overview, and the second one fails: nothing was opened, so the overview must stay alive.
+const refresh = () => {
+  tab.data = JSON.parse(JSON.stringify(tab.data));
+  tab.data.exam.done += 1;
+  tab.draw();
+};
+broken.clear();
+await press('Back to the exam');
+broken.add('12/old/1');
+find('11/old/1').fire('click');
+find('12/old/1').fire('click');
+await wait();
+refresh();
+after.overview = { onExam: find('Previous') === null, fresh: body.textContent.includes(`${tab.data.exam.done} of 12 runs`) };
+await press('Begin again');
+after.overview.form = find('Cancel') !== null;
+if (after.overview.form) await press('Cancel');
+// The tab is closed while the next run loads: the run on the screen is still there when it opens again.
+broken.clear();
+await press('11/old/1');
+find('Next').fire('click');
+tab.isOpen = false;
+await wait();
+tab.isOpen = true;
+refresh();
+after.reopened = { onRun: !!find('Previous') };
+console.log(JSON.stringify({ screen, asked, labels, after }));
+"""
+
+
+def run_screen():
+    lines = SOURCE.read_text(encoding="utf-8").replace("export ", "").splitlines()
+    source = "\n".join(line for line in lines if not line.startswith("import "))
+    return run(f"const window = {{ location: {{ origin: '' }} }};\n{DOM}\n{source}\n{RUN_SCREEN}")
+
+
+def test_the_open_run_has_previous_and_next_buttons_next_to_back():
+    assert run_screen()["labels"] == ["Back to the exam", "Previous", "Next"]
+
+
+def test_previous_and_next_walk_the_finished_runs_in_the_order_of_the_table():
+    result = run_screen()
+    # Per task, all rounds of the old way and then all rounds of the new way; the nulls (11/old/2, 11/new/1, 12/old/3, 12/new/1, 12/new/2) are skipped.
+    assert [step["ask"] for step in result["screen"]] == [
+        "11/old/1", "11/old/3", "11/new/2", "11/new/3", "12/old/1", "12/old/2", "12/new/3", "12/old/2"]
+
+
+def test_only_finished_runs_count_so_the_walk_never_asks_for_a_null_run():
+    assert not {"11/old/2", "11/new/1", "12/old/3", "12/new/1", "12/new/2"} & set(run_screen()["asked"])
+
+
+def test_the_first_run_cannot_go_back_and_the_last_run_cannot_go_further():
+    screen = run_screen()["screen"]
+    assert screen[0]["first"] is True and screen[0]["last"] is False  # at 11/old/1: no Previous, Next works
+    assert screen[1]["first"] is False and screen[1]["last"] is False  # somewhere in the middle: both work
+    assert screen[-2]["first"] is False and screen[-2]["last"] is True  # at 12/new/3: no Next, Previous works
+
+
+def test_each_run_opens_the_same_way_as_the_first_one():
+    for step in run_screen()["screen"]:
+        assert step["top"] == 0  # scrolled to the top, also after navigating
+        assert step["focus"] == "Back to the exam"  # focus lands on the back button, as when a mark is clicked
+
+
+# load() replaces the data every few seconds, so the task objects on the screen are from before. The walk and the
+# buttons must still work then, and "Back to the exam" must land on the overview at the scroll it had.
+def test_a_refresh_of_the_data_does_not_stop_the_walk():
+    after = run_screen()["after"]
+    assert after["walked"]["ask"] == "12/new/3"  # Next still goes to the run after the open one
+    assert after["walked"]["first"] is False and after["walked"]["last"] is True  # not stuck: at the last run only Next is off
+
+
+def test_back_after_navigating_lands_on_the_overview_where_it_was():
+    after = run_screen()["after"]
+    assert after["back"]["onExam"] is True  # the exam overview is back
+    assert after["back"]["top"] == 123  # the scroll of the overview from before the run was opened, not of the run page
+
+
+def test_a_run_opened_after_a_refresh_can_walk_both_ways():
+    after = run_screen()["after"]
+    assert after["opened"]["ask"] == "12/old/1"
+    # 12/old/1 is the fifth finished run: neither button is off, and the walk goes on in the table order.
+    assert after["opened"]["first"] is False and after["opened"]["last"] is False
+    assert after["walked_on"]["ask"] == "12/old/2"  # Next goes on, and does not jump back to the first run
+
+
+def test_a_walk_that_fails_keeps_the_run_on_the_screen():
+    assert run_screen()["after"]["failed"]["onRun"] is True
+
+
+def test_a_new_try_after_a_failed_walk_still_goes_back_to_where_the_overview_was():
+    after = run_screen()["after"]
+    assert after["retried"]["ask"] == "12/new/3"
+    assert after["retried"]["first"] is False and after["retried"]["last"] is True  # at the last run only Next is off
+    assert after["back_again"]["onExam"] is True
+    assert after["back_again"]["top"] == 123  # the scroll of the overview, not the 300 of the run page
+
+
+def test_changed_data_during_an_open_run_does_not_throw_the_reader_out():
+    assert run_screen()["after"]["kept"]["onRun"] is True  # the run is still on the screen after a redraw
+
+
+def test_the_overview_goes_on_when_the_second_of_two_quick_clicks_fails():
+    assert run_screen()["after"]["overview"] == {"onExam": True, "fresh": True, "form": True}
+
+
+def test_closing_the_tab_while_the_next_run_loads_keeps_the_open_run():
+    assert run_screen()["after"]["reopened"]["onRun"] is True
