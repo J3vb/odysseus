@@ -24,6 +24,13 @@ def test_says_only_that_a_way_is_better_when_it_is_clear():
     assert progress(f"verdictText({result % ('', 'false')})")[0] == "Too early to say which one is better"
 
 
+def test_the_new_way_can_be_chosen_early_but_not_when_it_is_worse():
+    exam = "{ status: '%s', result: { better: '%s' } }"
+    offered = [("stopped", ""), ("finished", ""), ("running", "new"), ("running", ""), ("stopped", "old")]
+    assert progress(f"[{', '.join(f'canUseNew({exam % one}, `old`)' for one in offered)}]") == [True, True, True, False, False]
+    assert progress(f"canUseNew({exam % ('stopped', 'new')}, 'new')") is False
+
+
 def test_what_it_does_now():
     tasks = "[{ id: '11', title: 'Make the backup work' }]"
     assert progress(f"nowText({{ task: '11', basis: 'old', round: 2, activity: 'thinking', steps: 14, seconds: 720 }}, {tasks})") == [

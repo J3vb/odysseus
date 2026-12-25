@@ -28,6 +28,11 @@ export function verdictText(result) {
   return ['Too early to say which one is better', 'Odysseus says it here as soon as luck is unlikely.'];
 }
 
+// The user may choose before the difference is clear, once the exam no longer runs.
+export function canUseNew(exam, basis) {
+  return basis === 'old' && (exam.result.better === 'new' || (exam.status !== 'running' && !exam.result.better));
+}
+
 export function nowText(now, tasks) {
   const task = tasks.find(item => item.id === now.task);
   const place = task ? `${task.title}, ${WAY_NAMES[now.basis].toLowerCase()}, round ${now.round}.` : '';
@@ -233,11 +238,11 @@ export class ProgressTab {
       ['Average time', own => duration(own.seconds)], ['Average steps', own => own.steps], ['Said done, but tests fail', own => own.said_done],
       ['Did not finish', own => own.unfinished], ['Questions', own => own.questions],
     ];
-    const canUse = result.better === 'new' && this.data.basis === 'old';
+    const canUse = canUseNew(exam, this.data.basis);
     return h('section', {}, h('h2', {}, 'Right the first time'), WAYS.map(([way]) => bar(way)),
       h('p', { class: 'progress-muted' }, 'Counts the rounds that both ways did.'),
       h('div', { class: 'progress-verdict' }, h('strong', {}, title), h('p', {}, text),
-        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: 'is-main' }), h('p', { class: 'progress-muted' }, 'For all your threads with a local model.')]),
+        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: result.better ? 'is-main' : '' }), h('p', { class: 'progress-muted' }, 'For all your threads with a local model.')]),
       this.data.basis === 'new' && this.wayInUse(),
       h('table', { class: 'progress-numbers' },
         h('thead', {}, h('tr', {}, h('td', {}), WAYS.map(([, name]) => h('th', { scope: 'col' }, name)))),
