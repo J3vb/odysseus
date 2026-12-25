@@ -472,6 +472,7 @@ async def test_without_a_box_there_is_no_tool(places, repo, monkeypatch):  # noq
     store, fake = Store(places), FakeModel()
     runner = Runner(store, Git(places), stream=fake, context_window=lambda target: 32_000,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    runner.done_check.works_alone = False  # tests/test_project_done_check.py looks at the list
     project = store.create_project("me", "Test", str(repo), "custom")
     fake.script["thread"] = [[{"delta": "Done"}]]
     chat = runner.start_thread(project, "None", "do it")

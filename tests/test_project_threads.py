@@ -80,6 +80,7 @@ def setup(tmp_path, repo, monkeypatch):
     store, fake = Store(str(tmp_path / "data")), FakeModel()
     runner = Runner(store, Git(store.folder), stream=fake, context_window=lambda target: 32_000,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    runner.done_check.works_alone = False  # tests/test_project_done_check.py looks at the list
     project = store.create_project("me", "Test", str(repo), "custom")
     return runner, project, fake
 
@@ -1057,6 +1058,7 @@ async def test_the_main_chat_waits_for_the_model_with_a_scheduled_task(setup, mo
 def after_restart(runner, fake):
     """A new Odysseus on the same data."""
     new = Runner(runner.store, runner.git, stream=fake, context_window=runner._context_window, resolve_model=runner._resolve_model)
+    new.done_check.works_alone = runner.done_check.works_alone
     new.recover()
     return new
 
