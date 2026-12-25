@@ -333,6 +333,7 @@ def thread(places, repo, monkeypatch, box):  # noqa: F811
     store, fake = Store(places), FakeModel()
     runner = Runner(store, Git(places), stream=fake, context_window=lambda target: 32_000,
                     resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    runner.done_check.works_alone = False  # tests/test_project_done_check.py looks at the list
     return runner, store.create_project("me", "Test", str(repo), "custom"), fake
 
 
