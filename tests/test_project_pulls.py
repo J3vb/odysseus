@@ -248,7 +248,8 @@ async def test_a_thread_that_repairs_nothing_asks_the_user(world):
 
 @pytest.mark.parametrize("step,why", [
     (call("delete_file", path="old.txt"), "deletes old.txt"),
-    (call("write_file", path=".github/workflows/ci.yml", content="x"), "tests that run on GitHub")])
+    (call("write_file", path=".github/workflows/ci.yml", content="x"), "tests that run on GitHub"),
+    (call("write_file", path="conftest.py", content="x"), "how tests run, in conftest.py")])
 async def test_some_changes_always_wait_for_the_user(world, step, why):
     runner, *_ = world
     project = await linked(world)

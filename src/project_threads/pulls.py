@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Callable, Optional
 
-from . import code_age
+from . import code_age, guarded
 from .git_ops import GitError, MergeConflict, OutOfStep
 from .github import Github, GithubError, shorten_log
 from .store import OPEN_STATUSES, find_secret, redact
@@ -381,14 +381,8 @@ class PullRequests:
 
     async def _hold(self, chat: dict) -> str:
         """Things that the user looks at first, also when the tests are green."""
-        clone = self._runner.clone_path(chat)
-        spec = (clone, chat["base_commit"], chat["head_commit"])
-        deleted = await asyncio.to_thread(self._git.deleted_files, *spec)
-        if deleted:
-            return "It deletes " + ", ".join(deleted[:5]) + (f" and {len(deleted) - 5} more" if len(deleted) > 5 else "")
-        changed = await asyncio.to_thread(self._git.changed_files, *spec)
-        return "It changes the tests that run on GitHub" \
-            if any(item["path"].startswith(".github/") for item in changed) else ""
+        return await asyncio.to_thread(
+            guarded.why_wait, self._git, self._runner.clone_path(chat), chat["base_commit"], chat["head_commit"])
 
     async def _red(self, project: dict, chat: dict, github: Github, red: list[dict]) -> None:
         if chat["pr_state"] == "failed":

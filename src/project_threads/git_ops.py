@@ -355,6 +355,15 @@ class Git:
         return self.out(clone, "diff", "--no-ext-diff", "-M", "--diff-filter=D", "--name-only",
                         base_commit, head).splitlines()
 
+    def changed_names(self, clone: str, base_commit: str, head: str) -> list[str]:
+        """Every path that differs, with the old and the new name of a file that moved."""
+        return self.out(clone, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base_commit, head).strip("\0").split("\0")
+
+    def removed_counts(self, clone: str, base_commit: str, head: str) -> dict[str, str]:
+        """How many lines are gone from each file that was there already. A dash when it is not text."""
+        lines = self.out(clone, "diff", "--no-ext-diff", "--no-renames", "--diff-filter=a", "--numstat", "-z", base_commit, head).split("\0")
+        return {name: removed for _, removed, name in (line.split("\t", 2) for line in lines if line)}
+
     def added_lines(self, clone: str, base_commit: str, head: str) -> dict[str, str]:
         """The new lines of every changed file."""
         result: dict[str, list[str]] = {}
