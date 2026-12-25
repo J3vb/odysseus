@@ -29,7 +29,7 @@ def test_the_time_text_follows_the_rounds():
 # A small stand-in for the browser, enough for h() and ProgressTab to build the form.
 DOM = """
 class El {
-  constructor(tag) { this.tagName = tag; this.children = []; this._listeners = {}; this._text = ''; this._attrs = {}; }
+  constructor(tag) { this.tagName = tag; this.children = []; this._listeners = {}; this._text = ''; this._attrs = {}; this.style = {}; }
   addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
   fire(type) { (this._listeners[type] || []).forEach(fn => fn({ target: this })); }
   append(...kids) { kids.flat().forEach(kid => this.children.push(kid)); }
@@ -110,6 +110,50 @@ def test_the_new_way_can_be_chosen_early_but_not_when_it_is_worse():
     offered = [("stopped", ""), ("finished", ""), ("running", "new"), ("running", ""), ("stopped", "old")]
     assert progress(f"[{', '.join(f'canUseNew({exam % one}, `old`)' for one in offered)}]") == [True, True, True, False, False]
     assert progress(f"canUseNew({exam % ('stopped', 'new')}, 'new')") is False
+
+
+# A finished exam, drawn so the table "Right the first time" is on screen. new_numbers can be null: a way without runs.
+NUMBERS_SCREEN = """
+const exam = {
+  status: 'finished', why: '', model: 'Qwen4', rounds: 1, can_add_rounds: false, done: 2, total: 2,
+  seconds_left: null, now: null, left_out: [],
+  tasks: [{ id: '11', title: 'Repair add', runs: { old: [true], new: [false] } }],
+  numbers: { old: { seconds: 600, total_seconds: 5400, steps: 20, said_done: 1, unfinished: 0, questions: 0 }, new: %s },
+  result: { old: 0, new: 1, count: 1, better: '', often: '', is_done: false },
+};
+const body = new El('div');
+const tab = new ProgressTab(body);
+tab.data = { exam, models: ['Qwen4'], model: 'Qwen4', rounds: 1, max_rounds: 5, has_projects: true, basis: 'old' };
+tab.draw();
+const findAll = (node, cls, out = []) => {
+  if (typeof node !== 'string' && node.className === cls) out.push(node);
+  (node.children || []).forEach(kid => findAll(kid, cls, out));
+  return out;
+};
+const table = findAll(body, 'progress-numbers')[0];
+const rows = table.children.find(part => part.tagName === 'tbody').children
+  .map(tr => [tr.children[0].textContent, tr.children[1].textContent, tr.children[2].textContent]);
+console.log(JSON.stringify(rows));
+"""
+
+
+def numbers_screen(new_numbers):
+    lines = SOURCE.read_text(encoding="utf-8").replace("export ", "").splitlines()
+    source = "\n".join(line for line in lines if not line.startswith("import "))
+    return run(f"const window = {{ location: {{ origin: '' }} }};\n{DOM}\n{source}\n{NUMBERS_SCREEN % new_numbers}")
+
+
+def test_the_table_shows_the_total_time_of_all_runs_per_way():
+    rows = numbers_screen("{ seconds: 300, total_seconds: 900, steps: 10, said_done: 0, unfinished: 0, questions: 0 }")
+    assert ["Average time", "10 min", "5 min"] in rows
+    assert ["Total time", "1 h 30 min", "15 min"] in rows
+    assert [name for name, _, _ in rows].index("Total time") > [name for name, _, _ in rows].index("Average time")
+
+
+def test_a_way_without_runs_gets_a_dash_for_the_total_time():
+    rows = numbers_screen("null")
+    assert ["Average time", "10 min", "-"] in rows
+    assert ["Total time", "1 h 30 min", "-"] in rows
 
 
 def test_what_it_does_now():

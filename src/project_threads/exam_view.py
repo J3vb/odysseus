@@ -18,7 +18,8 @@ def _average(runs: list[dict], key: str) -> float:
 def _numbers(runs: list[dict]) -> Optional[dict]:
     if not runs:
         return None
-    return {"seconds": _average(runs, "seconds"), "steps": round(_average(runs, "steps")),
+    return {"seconds": _average(runs, "seconds"), "total_seconds": sum(run["seconds"] for run in runs),
+            "steps": round(_average(runs, "steps")),
             "said_done": sum(run["ended"] and not run["tests"] for run in runs), "unfinished": sum(not run["ended"] for run in runs),
             "questions": sum(run["questions"] for run in runs)}
 
