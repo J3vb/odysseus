@@ -315,6 +315,14 @@ class PullRequests:
         chat = self._set(chat, pr_checks=json.dumps(
             [{"name": check["name"], "state": check["state"], "note": check["note"],
               "counts": check["name"] not in ignored} for check in checks]))
+        # GitHub starts no tests for a pull request with a conflict, so this comes before waiting for them.
+        if pull.get("mergeable") is False:
+            if chat["pr_state"] != "conflict":
+                self._set(chat, pr_state="conflict", pr_turn=0,
+                          pr_note=f"The same lines changed in {project['base_branch']}")
+            return
+        if pull.get("mergeable") is None and chat["pr_state"] == "conflict":
+            return  # GitHub is finding out again, until then it stays a conflict
         waiting = [check for check in counted if check["state"] == "wait"]
         red = [check for check in counted if check["state"] == "red"]
         age = time.time() - chat["pr_since"]
@@ -332,10 +340,6 @@ class PullRequests:
             return
         if red:
             await self._red(project, chat, github, red)
-            return
-        if pull.get("mergeable") is False:
-            self._set(chat, pr_state="conflict", pr_turn=0,
-                      pr_note=f"The same lines changed in {project['base_branch']}")
             return
         if pull.get("mergeable") is None:
             return  # GitHub is still finding out
