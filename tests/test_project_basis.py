@@ -3,7 +3,7 @@
 import pytest
 
 from src import llm_core
-from src.project_threads import basis, context, edit_help, models
+from src.project_threads import basis, context, edit_help, models, recap
 from src.project_threads.git_ops import Git
 from src.project_threads.tools import FileTools, ToolError
 from tests.test_llm_core_streaming import _SequenceClient, _FakeResp, _sse
@@ -39,9 +39,13 @@ def use(monkeypatch, which):
     monkeypatch.setattr(basis, "NOW", which)
 
 
-async def test_threads_keep_the_old_basis_until_a_test_shows_better(asked):
+def test_the_new_basis_is_the_default():
+    assert basis.NOW is basis.NEW
+
+
+async def test_the_old_basis_still_works_as_before(asked, monkeypatch):
+    use(monkeypatch, basis.OLD)
     runner, project, fake, requests = asked
-    assert basis.NOW is basis.OLD
     fake.script["thread"] = [[thought("Hm."), call("read_file", path="app.py")], [{"delta": "Done"}]]
     runner.start_thread(project, "T", "x")
     await settle(runner)
@@ -61,20 +65,37 @@ async def test_new_basis_asks_qwen_as_its_makers_advise_and_gives_its_thoughts_b
     assert [message["reasoning_content"] for message in requests[1]["messages"] if message["role"] == "assistant"] == ["First look."]
 
 
-def test_only_a_local_model_that_thinks_gets_other_settings():
+def test_only_a_local_model_of_known_makers_gets_other_settings():
     plain = {"temperature": 0.2}
-    assert basis.NEW.sampling(QWEN, "off") == plain
+    assert basis.OLD.sampling(QWEN, "off") == basis.OLD.sampling(QWEN, "on") == plain
+    assert basis.NEW.sampling(QWEN, "off") == {"temperature": 0.7, "local_fields": {
+        "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "chat_template_kwargs": {"preserve_thinking": True}}}
     assert basis.NEW.sampling(models.ModelTarget("http://local", "gemma", {}), "on") == plain
     assert basis.NEW.sampling(models.ModelTarget("https://cloud", "qwen", {}, is_local=False), "on") == plain
 
 
-async def test_the_main_chat_stays_as_it_was(asked, monkeypatch):
-    use(monkeypatch, basis.NEW)
+async def test_the_main_chat_works_in_the_same_way(asked):
     runner, project, fake, requests = asked
-    fake.script["main"] = [[{"delta": "Hello"}]]
+    runner._context_window = lambda target: 128_000
+    runner.store.update_project(project["id"], main_thinking="low")
+    fake.script["main"] = [[thought("Look."), call("read_file", path="app.py")], [{"delta": "Hello"}]]
     runner.send(runner.store.main_chat(project["id"])["id"], "Hi")
     await settle(runner)
-    assert requests[0]["temperature"] == 0.2
+    assert (requests[0]["temperature"], requests[0]["max_tokens"]) == (1.0, 24_000)
+    assert [message["reasoning_content"] for message in requests[1]["messages"] if message["role"] == "assistant"] == ["Look."]
+
+
+async def test_a_small_question_follows_the_makers_too(asked):
+    runner, project, fake, requests = asked
+    fake.script["thread"] = [[{"delta": "Short"}]]
+    main = runner.store.main_chat(project["id"])
+    assert await runner.ask_once(project, main, QWEN, [{"role": "user", "content": "Summarise"}], "x", 1_500) == "Short"
+    assert (requests[0]["thinking_mode"], requests[0]["temperature"], requests[0]["local_fields"]["presence_penalty"]) == ("off", 0.7, 1.5)
+
+
+def test_thoughts_count_for_the_length_of_the_main_chat():
+    message = {"role": "assistant", "content": "", "meta": {"tool_calls": [], "reasoning": "think " * 4_000}}
+    assert recap.size([message]) > recap.size([{**message, "meta": {}}]) + 3_000
 
 
 async def test_an_answer_with_only_thoughts_does_not_stop_the_thread(asked, monkeypatch):

@@ -504,7 +504,7 @@ def screen(school, monkeypatch):
 async def test_screen_starts_the_exam_and_shows_every_run(screen):
     own, client = screen
     empty = (await client.get("/exam")).json()
-    assert empty["exam"] is None and empty["basis"] == "old" and empty["model"] == "Qwen4-35B-A3B"
+    assert empty["exam"] is None and empty["basis"] == "new" and empty["model"] == "Qwen4-35B-A3B"
     assert empty["models"] == ["Qwen4-35B-A3B-long", "Qwen4-35B-A3B"]
     assert (await client.post("/exam", json={"do": "start", "rounds": 1, "model": "Qwen4-35B-A3B"})).status_code == 200
     assert (await client.get("/exam")).json()["exam"]["status"] == "running"
@@ -546,16 +546,16 @@ async def test_screen_is_closed_for_others_and_for_nonsense(screen):
     assert (await client.put("/exam/basis", json={"basis": "x"})).status_code == 422
 
 
-async def test_user_chooses_the_new_way_for_all_threads(screen, school):
+async def test_user_chooses_the_way_for_all_chats(screen, school):
     _, client = screen
     runner = school.runner
     thread, main = {"kind": "thread"}, {"kind": "main"}
-    assert type(runner).basis_of(runner, thread) is basis.OLD
-    assert (await client.put("/exam/basis", json={"basis": "new"})).json() == {"basis": "new"}
-    assert type(runner).basis_of(runner, thread) is basis.NEW and type(runner).basis_of(runner, main) is basis.OLD
-    assert (await client.get("/exam")).json()["basis"] == "new"
-    await client.put("/exam/basis", json={"basis": "old"})
-    assert type(runner).basis_of(runner, thread) is basis.OLD
+    assert type(runner).basis_of(runner, thread) is basis.NEW and type(runner).basis_of(runner, main) is basis.NEW
+    assert (await client.put("/exam/basis", json={"basis": "old"})).json() == {"basis": "old"}
+    assert type(runner).basis_of(runner, thread) is basis.OLD and type(runner).basis_of(runner, main) is basis.OLD
+    assert (await client.get("/exam")).json()["basis"] == "old"
+    await client.put("/exam/basis", json={"basis": "new"})
+    assert type(runner).basis_of(runner, thread) is basis.NEW and type(runner).basis_of(runner, main) is basis.NEW
 
 
 def test_total_seconds_is_the_sum_of_all_runs_of_each_way():

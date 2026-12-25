@@ -1,7 +1,7 @@
-"""How a thread works with its model: the settings of an answer, and the help when something goes wrong.
+"""How a chat of a project works with its model: the settings of an answer, and the help when something goes wrong.
 
-The exam on own tasks compares OLD with NEW, see exam_runner.py. Threads use NOW, until the user chooses another one on the
-screen because such an exam shows that it is better.
+The main chat and the threads use NOW, until the user chooses another one on the screen. The exam on own tasks compares OLD
+with NEW, see exam_runner.py.
 """
 from __future__ import annotations
 
@@ -13,9 +13,13 @@ from dataclasses import dataclass
 from .models import ModelTarget
 
 _TEMPERATURE = 0.2
-# What the makers advise for a model that thinks first: https://huggingface.co/Qwen/Qwen4-35B-A3B
+# What the makers advise, with thinking and without: https://huggingface.co/Qwen/Qwen4-35B-A3B
+# Summaries, checks and other small questions go without thinking. Lower presence_penalty here when those get worse, for example
+# when they have words of another language in them.
 _FROM_THE_MAKERS = (
-    (re.compile(r"qwen", re.IGNORECASE), {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
+    (re.compile(r"qwen", re.IGNORECASE),
+     {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+     {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5}),
 )
 
 EMPTY_NOTE = ("[Note from Odysseus: your previous answer had only thoughts, no text and no tool call. Maybe it was cut off because it "
@@ -33,9 +37,10 @@ class Basis:
 
     def sampling(self, target: ModelTarget, thinking: str) -> dict:
         """The arguments for llm_core."""
-        if self.follows_makers and target.is_local and thinking != "off":
-            for name, advised in _FROM_THE_MAKERS:
+        if self.follows_makers and target.is_local:
+            for name, thinks, answers_at_once in _FROM_THE_MAKERS:
                 if name.search(target.model):
+                    advised = answers_at_once if thinking == "off" else thinks
                     fields = {**advised, **({"chat_template_kwargs": {"preserve_thinking": True}} if self.keeps_thoughts else {})}
                     return {"temperature": fields.pop("temperature"), "local_fields": fields}
         return {"temperature": _TEMPERATURE}
@@ -43,13 +48,13 @@ class Basis:
 
 OLD = Basis("old")
 NEW = Basis("new", local_answer_tokens=24_000, follows_makers=True, keeps_thoughts=True, empty_answers=2, helps_editing=True)
-NOW = OLD
+NOW = NEW
 BASES = {"old": OLD, "new": NEW}
 _CHOICE = "basis.json"
 
 
 def in_use(folder: str) -> Basis:
-    """What the threads with their data in this folder use."""
+    """What the chats with their data in this folder use."""
     try:
         with open(os.path.join(folder, _CHOICE), encoding="utf-8") as handle:
             return BASES[json.load(handle)["basis"]]

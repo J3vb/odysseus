@@ -467,7 +467,8 @@ class Runner:
         thinking = effort or quick(target)
         room = answer_tokens if thinking == "off" else max(answer_tokens, CLOUD_ANSWER_TOKENS)
         room = _DEEP_ANSWER_TOKENS if thinking in model_effort.DEEP else room if target.is_local else CLOUD_ANSWER_TOKENS
-        async for event in ask_model(stream, target, messages, [], session_id, thinking, temperature=0.2, max_tokens=room):
+        async for event in ask_model(stream, target, messages, [], session_id, thinking, max_tokens=room,
+                                     **self.basis_of(chat).sampling(target, thinking)):
             if isinstance(event.get("delta"), str) and not event.get("thinking"):
                 text += event["delta"]
             elif event.get("type") == "usage":
@@ -761,7 +762,7 @@ class Runner:
         return shown
 
     def basis_of(self, chat: dict) -> basis.Basis:
-        return basis.in_use(self.store.folder) if chat["kind"] == "thread" else basis.OLD
+        return basis.in_use(self.store.folder)
 
     # The exam on own tasks leaves out what belongs to the user or needs the internet, see exam_runner.py.
 

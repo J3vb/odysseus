@@ -190,7 +190,8 @@ export class ProgressTab {
           this.wantsAnother = false;
           this.draw();
         })),
-      basis === 'new' && this.wayInUse()];
+      basis === 'new' ? this.wayInUse() : h('div', { class: 'progress-in-use' }, h('span', {}, 'Your chats and threads use the old way.'),
+        this.button('Use the new way', () => this.useWay('new')))];
   }
 
   // ── The exam ──
@@ -271,7 +272,7 @@ export class ProgressTab {
     return h('section', {}, h('h2', {}, 'Right the first time'), WAYS.map(([way]) => bar(way)),
       h('p', { class: 'progress-muted' }, 'Counts the rounds that both ways did.'),
       h('div', { class: 'progress-verdict' }, h('strong', {}, title), h('p', {}, text),
-        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: result.better ? 'is-main' : '' }), h('p', { class: 'progress-muted' }, 'For all your threads with a local model.')]),
+        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: result.better ? 'is-main' : '' }), h('p', { class: 'progress-muted' }, 'For all your project chats and threads with a local model.')]),
       this.data.basis === 'new' && this.wayInUse(),
       h('table', { class: 'progress-numbers' },
         h('thead', {}, h('tr', {}, h('td', {}), WAYS.map(([, name]) => h('th', { scope: 'col' }, name)))),
@@ -279,7 +280,7 @@ export class ProgressTab {
   }
 
   wayInUse() {
-    return h('div', { class: 'progress-in-use' }, h('span', {}, 'Your threads use the new way.'), this.button('Back to the old way', () => this.useWay('old')));
+    return h('div', { class: 'progress-in-use' }, h('span', {}, 'Your chats and threads use the new way.'), this.button('Back to the old way', () => this.useWay('old')));
   }
 
   useWay(way) {

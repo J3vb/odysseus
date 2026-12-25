@@ -58,7 +58,8 @@ class Plan:
 
 
 def _model_form(message: dict) -> dict:
-    return {"role": message["role"], "content": message["content"], "tool_calls": message["meta"].get("tool_calls")}
+    return {"role": message["role"], "content": message["content"], "tool_calls": message["meta"].get("tool_calls"),
+            "reasoning_content": message["meta"].get("reasoning")}
 
 
 def _shortened(message: dict) -> dict:
@@ -68,7 +69,7 @@ def _shortened(message: dict) -> dict:
 
 
 def size(messages: list[dict]) -> int:
-    return context.estimate_tokens([_model_form(message) for message in messages])
+    return context._size_with_thoughts([_model_form(message) for message in messages])
 
 
 def view(chat: dict, stored: list[dict]) -> list[dict]:
