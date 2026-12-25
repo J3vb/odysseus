@@ -110,6 +110,14 @@ def add_sample_data(folder: str) -> None:
         "points": [{"text": "The page shows the hours", "how": "test", "proof": ok}, {"text": "What worked still works", "how": "kept", "proof": ok}],
         "rounds": [{"began": time.time() - 60, "at": time.time(), "wrong": []}], "rounds_left": 3, "repairs": 0, "until": 0, "by": "claude-opus",
         "alone": False, "checked": commit, "skip": "", "stuck": False, "accepted": False, "finishing": False}))
+    # The hours as numbers: read in full once more after steps were removed, and most of the time spent on thinking.
+    for step, (read, reused, again, seconds) in enumerate(((9_000, 0, "", (2, 5, 60, 20)), (1_500, 9_000, "", (0, 1, 190, 80)),
+                                                           (62_000, 1_000, "lost", (14, 71, 240, 95)), (900, 63_000, "", (0, 1, 45, 130))), 1):
+        store.add_timing(project["id"], done["id"], "model", step, sum(seconds), MODEL, **dict(zip(("wait", "read", "think", "write"), seconds)),
+                         out=(seconds[2] + seconds[3]) * 60, thoughts=seconds[2] * 60, tokens_read=read, reused=reused, read_speed=870, write_speed=60,
+                         **({"again": again} if again else {}))
+        store.add_timing(project["id"], done["id"], "tool", step, 21, name="run_command" if step > 1 else "read_file")
+    store.add_timing(project["id"], done["id"], "check", 4, 75)
     thread("Repair the total", "error", [("user", "The total is wrong"), ("assistant", "I look at hours.py first.")],
            error="The model server does not answer", summary="The model server does not answer")
     thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")

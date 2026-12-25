@@ -10,6 +10,7 @@ import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
 import { commandParts } from './projectCommands.js';
 import { countText, doneParts } from './projectDone.js';
+import { timeParts } from './projectTime.js';
 import { effortParts, levelOf } from './projectEffort.js';
 import { connectionParts } from './projectConnections.js';
 import { messageParts } from './projectMessages.js';
@@ -236,6 +237,7 @@ const doneCheck = doneParts({
     }
   }),
 });
+const timeView = timeParts({ h, api, attempt });
 const projectMessages = messageParts({ h, api, attempt });
 const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
 const brain = brainParts({ h, button, attempt });
@@ -1501,6 +1503,7 @@ function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
+  timeView.refresh(chat, isBusy(chat));
   const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, _project.thread_endpoint_id, _project.thread_model, _project.thread_thinking, _models.length, chat.pull, _threadPane.view, chat.done_check, chat.question?.message_id]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
@@ -1542,6 +1545,7 @@ function renderThreadHead() {
       canClose && button('Close the pull request', () => closePull(chat))),
     onChanges || doneCheck.panel(chat, workerName(chat), {
       busy: isBusy(chat), readOnly: isArchived(), open: _doneOpen ?? window.innerWidth >= 768, onToggle: open => { _doneOpen = open; } }),
+    onChanges || timeView.panel(chat),
   ].filter(node => node instanceof Node));
 }
 

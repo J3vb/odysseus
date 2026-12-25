@@ -298,6 +298,30 @@ body.projects-open .chat-container { display: none; }
 .projects-done-proof { margin-top: 8px; font-size: 12px; }
 .projects-done-proof pre { max-height: 30vh; margin: 4px 0 8px; padding: 8px; overflow: auto; border-radius: 6px; background: var(--projects-raise); white-space: pre-wrap; }
 .projects-done > section > .projects-pull-actions { padding: 4px 0 12px; }
+
+/* Where the time went. The colours keep apart for people who are colour blind, on both backgrounds. */
+.projects-time { --time-wait: #338ced; --time-read: #e76624; --time-think: #00a888; --time-write: #d28e05; --time-tools: #e24d8b; --time-check: #0aac23; --time-recap: #8a8f98; margin-top: 6px; }
+:root.light .projects-time { --time-wait: #257de0; --time-read: #f47230; --time-think: #00b894; --time-write: #f2a600; --time-tools: #ee7fac; --time-check: #008a17; --time-recap: #7a7f87; }
+.projects-time .is-wait { background: var(--time-wait); }
+.projects-time .is-read { background: var(--time-read); }
+.projects-time .is-think { background: var(--time-think); }
+.projects-time .is-write { background: var(--time-write); }
+.projects-time .is-tools { background: var(--time-tools); }
+.projects-time .is-check { background: var(--time-check); }
+.projects-time .is-recap { background: var(--time-recap); }
+
+.projects-time[hidden] { display: none; }
+.projects-time-bar { display: flex; gap: 2px; height: 14px; margin: 2px 0 10px; }
+.projects-time-bar i { flex: 0 1 0; min-width: 2px; }
+.projects-time-bar i:first-child { border-radius: 4px 0 0 4px; }
+.projects-time-bar i:last-child { border-radius: 0 4px 4px 0; }
+.projects-time-swatch { display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: 3px; }
+.projects-time-table { width: auto; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.projects-time-table th { padding: 3px 24px 3px 0; font-weight: 400; text-align: left; }
+.projects-time-table td { padding: 3px 0 3px 16px; text-align: right; }
+.projects-time-facts { margin: 8px 0 12px; }
+.projects-view .projects-time-facts ul { margin: 2px 0 0; padding-left: 18px; list-style: disc; font-size: 13px; }
+.projects-view .projects-time-facts li { display: list-item; padding: 2px 0; border: 0; }
 .projects-changed { padding: 0 14px; border: 1px solid var(--projects-line); border-radius: 8px; }
 .projects-changed-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 0; }
 .projects-changed-row + .projects-changed-row { border-top: 1px solid var(--projects-line); }
