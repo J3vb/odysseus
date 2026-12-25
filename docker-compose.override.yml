@@ -7,6 +7,8 @@ x-image: &image ghcr.io/odysseus-dev/odysseus@sha256:5117c5e07e5976095ce213e6012
 
 # Commands of threads in Projects run in these containers. They hold the copies of the threads and nothing else of
 # Odysseus: no data, no keys, no Docker. See src/project_threads/box_server.py.
+# They get that folder a second time as /t. Every command has its temporary folder there, because the address of a
+# socket has room for 107 characters. A command cannot see the rest of /t, just as in the long path.
 x-thread-commands: &thread-commands
   image: *image
   entrypoint: ["python", "-I", "/box/box_server.py", "/app/data/project_threads/threads", "/run/box"]
@@ -190,6 +192,7 @@ services:
     volumes:
       - ./src/project_threads:/box:ro
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/t
       - ${APP_DATA_DIR:-./data}/project_threads/run/offline:/run/box
 
   # Only for a command that the user approved with internet, such as installing packages.
@@ -200,6 +203,7 @@ services:
     volumes:
       - ./src/project_threads:/box:ro
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/t
       - ${APP_DATA_DIR:-./data}/project_threads/run/online:/run/box
 
   # For a project where the user switched on the network at home. The commands run in thread-commands-home, which has
@@ -243,6 +247,7 @@ services:
     volumes:
       - ./src/project_threads:/box:ro
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
+      - ${APP_DATA_DIR:-./data}/project_threads/threads:/t
       - ${APP_DATA_DIR:-./data}/project_threads/run/home:/run/box
 
   # Claude with the user's own subscription. The unmodified Claude Code of Anthropic signs in and answers here.

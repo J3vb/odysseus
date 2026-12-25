@@ -114,9 +114,9 @@ def box(places):
     started = []
     os.makedirs(f"{places}/threads", exist_ok=True)
 
-    def start(name="offline"):
+    def start(name="offline", short="/none"):
         os.makedirs(f"{places}/run/{name}", exist_ok=True)
-        process = subprocess.Popen([sys.executable, "-I", box_server.__file__, f"{places}/threads", f"{places}/run/{name}"],
+        process = subprocess.Popen([sys.executable, "-I", box_server.__file__, f"{places}/threads", f"{places}/run/{name}", "", short],
                                    stdout=subprocess.PIPE, text=True, cwd="/")
         assert process.stdout.readline() == "Ready for commands\n"
         started.append(process)
@@ -173,6 +173,48 @@ async def test_command_cannot_leave_its_copy(box, places):
         assert "secret" not in text and "other thread" not in text
     assert open(f"{other}/own.txt").read() == "other thread"
     assert os.path.isdir(f"{parent}/repo") and os.listdir(f"{places}/threads/p1") != []
+
+
+_SOCKET = "import os, socket; socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ['TMPDIR'], 'x' * 60))"
+
+
+@needs_box
+async def test_sockets_fit_in_the_temporary_folder(box, places):
+    """In the container the path of a copy is about 100 characters, and the address of a socket cannot be longer than 107."""
+    name = f"{'a' * 32}/{'b' * 32}"
+    os.makedirs(f"{places}/threads/{name}/repo")
+    short = tempfile.mkdtemp(dir="/var/tmp", prefix="t")
+    try:
+        box("short", short)
+        code, _, text = await run(places, f'python3 -c "{_SOCKET}"', folder=name)
+        assert code and "path too long" in text
+        assert (await run(places, f'python3 -c "{_SOCKET}"', folder=name, box="short"))[0] == 0
+    finally:
+        remove_folder(short)
+
+
+@needs_box
+async def test_temporary_folder_belongs_to_one_command(box, places):
+    copy(places, "c1")
+    short = tempfile.mkdtemp(dir="/var/tmp", prefix="t")
+    try:
+        box("short", short)
+        os.makedirs(f"{short}/tmp/other", 0o700)
+        open(f"{short}/tmp/other/a.txt", "w").write("other thread")
+        script = "printf '#!/bin/sh\\necho started\\n' > $TMPDIR/x && chmod +x $TMPDIR/x && $TMPDIR/x"
+        assert await run(places, script, box="short") == (0, "", "started")
+        for command in (f"ls {short}", f"ls {short}/tmp", f"cat {short}/tmp/other/a.txt", f"touch {short}/tmp/x"):
+            code, _, text = await run(places, command, box="short")
+            assert code and "other thread" not in text, command
+        # Whatever a command leaves there goes away, and nothing outside it.
+        assert (await run(places, f"mkdir -p $TMPDIR/a/b; ln -s {short}/tmp/other $TMPDIR/link; chmod 0 $TMPDIR/a $TMPDIR",
+                          box="short"))[0] == 0
+        assert os.listdir(f"{short}/tmp") == ["other"] and os.listdir(f"{short}/tmp/other") == ["a.txt"]
+        os.utime(f"{short}/tmp/other", (0, 0))  # left behind by a container that was stopped
+        await run(places, "true", box="short")
+        assert os.listdir(f"{short}/tmp") == []
+    finally:
+        remove_folder(short)
 
 
 @needs_box
