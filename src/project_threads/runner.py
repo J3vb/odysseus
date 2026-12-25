@@ -19,6 +19,7 @@ from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
+from .done_check import FROM as CHECK, PROVE_POINT, TOOL as PROVE_TOOL, DoneCheck
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
@@ -168,9 +169,11 @@ def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict]
 class Runner:
     def __init__(self, store: Store, git: Git, resolve_model: Callable = models.resolve,
                  stream: Optional[Callable] = None, context_window: Optional[Callable] = None,
-                 connect: Callable[..., Github] = Github, free_space: Optional[Callable[[], int]] = None) -> None:
+                 connect: Callable[..., Github] = Github, free_space: Optional[Callable[[], int]] = None,
+                 find_checker: Callable[[str], tuple[str, str]] = lambda owner: ("", "")) -> None:
         self.store = store
         self.git = git
+        self.find_checker = find_checker
         self._resolve_model = resolve_model
         self._stream = stream
         self._context_window = context_window
@@ -196,6 +199,7 @@ class Runner:
         self.news = ThreadNews(self)
         self.dashboard = Dashboard(self)
         self.brain = ProjectBrain(self)
+        self.done_check = DoneCheck(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -207,6 +211,7 @@ class Runner:
             await asyncio.to_thread(remove_folder, folder)
 
     def recover(self) -> None:
+        self.done_check.clean_up()
         for chat in self.store.mark_interrupted_chats(MAX_RESTARTS):
             self.store.log(chat["project_id"], chat["id"], "restart" if chat["goes_on"] else "stopped",
                            ok=chat["goes_on"], reason="server restart")
@@ -607,7 +612,7 @@ class Runner:
                 slot = self._slots.setdefault(project["id"], asyncio.Semaphore(THREADS_AT_ONCE))
                 async with slot:
                     self.store.update_chat(chat_id, status="running")
-                    answer = self._ended(chat_id) if again else None
+                    answer = self._ended(chat_id) if again and not self.done_check.is_waiting(project, chat) else None
                     if answer is None:
                         answer = await self._work(project, chat, again)
                     question = self.question(chat_id)
@@ -760,6 +765,15 @@ class Runner:
     async def _work(self, project: dict, chat: dict, again: bool = False) -> str:
         kind, chat_id, on_dashboard = chat["kind"], chat["id"], bool(project["is_dashboard"])
         own_basis, empty_answers = self.basis_of(chat), 0
+        is_checked = self.done_check.is_on(project, chat)
+        if is_checked:
+            await self.done_check.begin(project, chat)
+            text = self.done_check.accepted(chat_id)
+            if text:
+                self.store.add_message(chat_id, "assistant", text)
+                return text
+            chat = self.store.get_chat(chat_id)
+            is_checked = self.done_check.is_on(project, chat)
         target = await asyncio.to_thread(self._target, project, chat)
         if on_dashboard and target.is_local:
             self.dashboard.first[chat_id] = target.url
@@ -788,7 +802,7 @@ class Runner:
         is_patient = kind == "thread" or self.last_from_user(chat_id)["meta"].get("from") == "schedule"
         seen: dict[str, int] = {}
         if can_run and kind == "thread":
-            schemas = [*schemas, RUN_COMMAND]
+            schemas = [*schemas, RUN_COMMAND, *([PROVE_POINT] if is_checked else [])]
             await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
         open_calls, text = self.commands.open_calls(chat), ""
         if kind == "main" and not open_calls:
@@ -806,10 +820,12 @@ class Runner:
                     answered = False
                     last_step = step - 1 + MAX_ROUNDS[kind]
                     seen.clear()
+                    if is_checked:
+                        await self.done_check.begin(project, chat)
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
-                extra += [rules, earlier, code_note]
+                extra += [rules, earlier, code_note, self.done_check.prompt(chat_id) if is_checked else ""]
                 if documents:
                     extra.append(library.prompt_part(documents))
                 if len(folders) > 1:
@@ -891,6 +907,17 @@ class Runner:
                     if self.store.get_chat(chat_id)["inbox"] != "[]":
                         answered = True
                         continue
+                    if is_checked:
+                        await self._commit(chat, "done")
+                        remarks = await self.done_check.remarks(project, chat, text)
+                        if self.store.get_chat(chat_id)["inbox"] != "[]":
+                            answered = True
+                        if remarks:
+                            self.store.add_message(chat_id, "user", remarks, {"from": CHECK, "title": "Not right yet"})
+                        if remarks or answered:
+                            last_step = step + MAX_ROUNDS[kind]
+                            seen.clear()
+                            continue
                     return text
                 empty_answers = 0
                 self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
@@ -1098,6 +1125,8 @@ class Runner:
                 result = await self._main_tool(project, name, arguments)
             elif name.startswith(CONNECTION_TOOL):
                 result, ok, about["connection"] = await self.connections.call(project, chat, call, arguments)
+            elif name == PROVE_TOOL and chat["kind"] == "thread":
+                result, ok = await self.done_check.call(project, chat, call, arguments)
             elif name == "run_command":
                 result, ok = await self.commands.call(project, chat, call, arguments)
             else:

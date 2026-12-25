@@ -81,6 +81,19 @@ def list_models(owner: str) -> list[dict]:
                 for row in _endpoints(db, owner) for where in (_where(row),) for model in _names(row, where)]
 
 
+def find_checker(owner: str) -> tuple[str, str]:
+    """Claude with the subscription of the user, to check the work of other models. Empty when there is none."""
+    from core.database import SessionLocal
+    from src.claude_code.client import is_claude_subscription
+
+    with SessionLocal() as db:
+        for row in _endpoints(db, owner):
+            names = _names(row, SUBSCRIPTION) if is_claude_subscription(row.base_url) else []
+            if names:
+                return row.id, "claude-opus" if "claude-opus" in names else names[0]
+    return "", ""
+
+
 def is_cloud(endpoint_id: str) -> bool:
     from core.database import ModelEndpoint, SessionLocal
 

@@ -28,6 +28,7 @@ MAX_COMMAND_CHARS = 8_000
 _DEFAULT_MINUTES = 10
 _HEAD_CHARS, _TAIL_CHARS = 3_000, 11_000
 _CONNECT_S = 3
+_NOT_THERE = (126, 127)  # what bash says when the program is missing or may not run
 _LINE_LIMIT = 1024 * 1024
 OFFLINE, AT_HOME, ONLINE = BOXES = ("offline", "home", "online")
 # When the user gets a question, from strict to wide. The numbers are what projects.commands_ask holds: it began as
@@ -317,20 +318,35 @@ class Commands:
             raise ToolError("minutes must be a whole number")
         return command.strip(), internet, max(1, min(minutes, MAX_SECONDS // 60))
 
+    async def run_at(self, project: dict, chat: dict, arguments: dict, place: str = "") -> tuple[str, Optional[bool]]:
+        """Run a command again that was allowed before, also in another copy. Nothing when it could not run there."""
+        command, _, minutes = self._read(arguments)
+        project = self._store.get_project(project["id"])
+        rule = is_refused(command, rules_of(project)[1])
+        if rule or not project["commands_on"]:
+            raise ToolError(f"The user never allows {rule} in this project" if rule else "The user switched commands off in this project")
+        text, code = await self._run_in(chat, command, self._box(project, False), minutes, place)
+        return text, None if code in (None, *_NOT_THERE) else code == 0
+
     async def _run(self, chat: dict, command: str, box: str, minutes: int) -> tuple[str, bool]:
+        text, code = await self._run_in(chat, command, box, minutes)
+        return text, code == 0
+
+    async def _run_in(self, chat: dict, command: str, box: str, minutes: int, place: str = "") -> tuple[str, Optional[int]]:
+        """What it prints, and the exit code when it was not stopped."""
         live = self._runner.live[chat["id"]]
         live.update(activity=f"running {' '.join(command.split())[:80]}", since=time.time())
         # A key goes only to a command that cannot send it to the internet.
         keys = await asyncio.to_thread(self.home.read_keys, chat["project_id"]) if box == AT_HOME else {}
         output, started = Output(), time.monotonic()
         code, why = await self.boxes.run(
-            f"{chat['project_id']}/{chat['id']}", command, box, minutes * 60, output.add, keys)
+            place or f"{chat['project_id']}/{chat['id']}", command, box, minutes * 60, output.add, keys)
         seconds = round(time.monotonic() - started)
         state = _STOPPED[why].format(minutes=minutes) if why else "passed" if code == 0 else f"failed, exit code {code}"
         text = output.text()
         for name, value in keys.items():
             text = text.replace(value, f"[{name}]")
-        return f"[{state}, {seconds} s]\n{text or '[no output]'}", not why and code == 0
+        return f"[{state}, {seconds} s]\n{text or '[no output]'}", None if why else code
 
     # Waiting for the user
 

@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import basis, code_folders, commands, exam_view, home, library, memory, models, normal_chat, schedules
+from src.project_threads import basis, code_folders, commands, done_check, exam_view, home, library, memory, models, normal_chat, schedules
 from src.project_threads.exam import MAX_ROUNDS, ROUNDS
 from src.project_threads.exam_runner import Exam
 from src.project_threads.git_ops import Git, GitError, MergeConflict
@@ -67,6 +67,8 @@ class ProjectUpdate(BaseModel):
     main_model: Optional[str] = Field(default=None, max_length=300)
     thread_endpoint_id: Optional[str] = Field(default=None, max_length=100)
     thread_model: Optional[str] = Field(default=None, max_length=300)
+    checker_endpoint_id: Optional[str] = Field(default=None, max_length=100)
+    checker_model: Optional[str] = Field(default=None, max_length=300)
     main_thinking: Optional[Literal["on", "off"]] = None
     thread_thinking: Optional[Literal["on", "off"]] = None
     goal: Optional[str] = Field(default=None, max_length=MAX_GOAL_CHARS)
@@ -257,7 +259,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             if "runner" not in created:
                 from src.storage_overview import disk_space
                 target = folder or PROJECT_THREADS_DIR
-                new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"])
+                new = Runner(Store(target), Git(target), free_space=lambda: disk_space(DATA_DIR)["free"],
+                             find_checker=models.find_checker)
                 new.pictures.laptop = open_laptop()
                 new.store.prune_log()
                 new.recover()
@@ -366,6 +369,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
         shown["resolved"] = is_resolved(chat)
         shown["pull"] = show_pull(chat)
+        shown["done_check"] = done_check.show(chat)
         asked = commands.Commands.asked(chat)
         shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} | {"home": asked.get("home", [])} \
             if chat["status"] == WAITING and asked and not asked.get("kind") else None
@@ -383,7 +387,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
 
     @router.get("/models")
     def list_models(request: Request):
-        return {"models": models.list_models(user(request))}
+        owner = user(request)
+        return {"models": models.list_models(owner), "checker": done_check.name_of(service().find_checker(owner)[1])}
 
     def show_file(item: dict) -> dict:
         return {key: item[key] for key in ("id", "chat_id", "name", "kind", "size", "created_at")}
@@ -1078,7 +1083,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         fields = {key: value.strip() for key, value in body.model_dump(exclude_none=True).items()}
         if fields.get("name") == "":
             raise HTTPException(400, "Give the project a name")
-        for kind in ("main", "thread"):
+        for kind in ("main", "thread", "checker"):
+            if kind == "checker" and fields.get("checker_model") == done_check.OFF:
+                fields["checker_endpoint_id"] = ""
+                continue
             keys = (f"{kind}_endpoint_id", f"{kind}_model")
             if any(key in fields for key in keys):
                 await asyncio.to_thread(
@@ -1203,6 +1211,13 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         chat_for(request, chat_id)
         await service().stop(chat_id)
         return show_chat(service().store.get_chat(chat_id))
+
+    @router.get("/chats/{chat_id}/proof/{number}")
+    async def get_proof(request: Request, chat_id: str, number: int):
+        proof = done_check.proof_of(chat_for(request, chat_id)[1], number)
+        if proof is None:
+            raise HTTPException(404, "There is no proof of this point yet")
+        return {key: proof[key] for key in ("command", "ok", "why", "output", "before")}
 
     @router.get("/chats/{chat_id}/changes")
     async def get_changes(request: Request, chat_id: str):
