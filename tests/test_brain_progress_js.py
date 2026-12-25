@@ -17,6 +17,15 @@ def test_time_in_words():
     assert progress("[10, 90, 3540, 66420].map(duration)") == ["less than a minute", "2 min", "59 min", "18 h 27 min"]
 
 
+def test_the_time_text_follows_the_rounds():
+    assert progress("[1, 2, 3, 5].map(examTimeText)") == [
+        "It takes about 9 hours with one round.",
+        "It takes about 18 hours with two rounds.",
+        "It takes many hours, probably several nights with 3 rounds.",
+        "It takes many hours, probably several nights with 5 rounds.",
+    ]
+
+
 def test_says_only_that_a_way_is_better_when_it_is_clear():
     result = "{ old: 1, new: 6, count: 6, better: '%s', often: '3', is_done: %s }"
     assert progress(f"verdictText({result % ('new', 'true')})")[0] == "The new way is better"
