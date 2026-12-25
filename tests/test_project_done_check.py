@@ -112,6 +112,41 @@ def test_the_answers_of_the_checker():
             clean_review(bad, 2)
 
 
+def test_steps_after_the_check_are_no_points():
+    later = {"text": "A pull request is open", "how": "later"}
+    assert [point["text"] for point in clean_points({"points": [later, *POINTS["points"], later]})] == [point["text"] for point in POINTS["points"]]
+    # They take no room from the real points, and work with nothing else to prove is still read.
+    many = [{"text": str(number), "how": "test"} for number in range(done_check.MAX_POINTS)]
+    assert len(clean_points({"points": [later, *many]})) == done_check.MAX_POINTS
+    assert [(point["text"], point["how"]) for point in clean_points({"points": [later]})] == [(done_check.ANY_WORK, "read")]
+
+
+def test_a_task_that_asks_for_a_pull_request_can_be_done(work):
+    runner, project, fake = work
+    fake.checker = [{"points": [*POINTS["points"], {"text": "A pull request is open", "how": "later"}]}, GOOD]
+    fake.worker = [*WORK, {"delta": "Ready"}]
+    chat = run(runner, project, "Show the hours and open a pull request")
+    assert chat["status"] == "done" and show(chat)["proven"] == 2, chat["error"]
+    assert "A pull request is open" not in fake.of("qwen")[0][0]["content"]
+    assert "leave it to them" in fake.of("qwen")[0][0]["content"]
+    rules = [messages[0]["content"] for messages in fake.of("claude-opus")]
+    assert '"later"' in rules[0] and "never a mistake" in rules[1]
+
+
+def test_the_thread_reads_every_remark_to_the_end(work):
+    runner, project, fake = work
+    why, other = "wrong " * 500 + "END OF WHY", "missing " * 500 + "END OF OTHER"
+    long = {"points": [{"number": 1, "ok": False, "why": why}, GOOD["points"][1]], "others": [other]}
+    fake.checker, fake.worker = [POINTS, long, long, long], [*WORK, {"delta": "Ready"}, {"delta": "Ready"}, {"delta": "Ready"}]
+    chat = run(runner, project)
+    told = [message["content"] for message in fake.of("qwen")[-1] if message["role"] == "user"][-1]
+    assert why in told and other in told
+    assert show(chat)["wrong"] == [f"Point 1: {why}", other]
+    # The question on the card stays short, the whole remark stands above it.
+    assert len(runner.question(chat["id"])["question"]) < 700
+    assert any(why in message["content"] for message in runner.store.list_messages(chat["id"]) if message["role"] == "assistant")
+
+
 def test_done_only_after_proof_and_check(work):
     runner, project, fake = work
     fake.checker, fake.worker = [POINTS, GOOD], [*WORK, {"delta": "Ready"}]
