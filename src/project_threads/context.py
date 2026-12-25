@@ -200,7 +200,7 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
                 entry = {"role": "user", "content": with_pictures({"content": _MADE_BEFORE, "meta": meta}, show)}
             elif meta.get("pictures"):
                 entry["content"] = with_pictures(message, show)
-            if meta.get("from") == "github":
+            if meta.get("from") in ("github", "check"):
                 entry["content"] = "[From Odysseus, not from the user.]\n" + message["content"]
             if meta.get("from") == "schedule":
                 entry["content"] = "[A scheduled task of the user, sent by Odysseus.]\n" + message["content"]

@@ -92,6 +92,7 @@ services:
       - ./static/js/ui.js:/app/static/js/ui.js:ro
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
+      - ./static/js/projectDone.js:/app/static/js/projectDone.js:ro
       - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
       - ./static/js/projectMessages.js:/app/static/js/projectMessages.js:ro
       - ./static/js/projectMove.js:/app/static/js/projectMove.js:ro

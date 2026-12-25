@@ -88,7 +88,7 @@ class ProjectBrain:
 
     def hint(self, project: dict, chat: dict, text: str, meta: dict) -> str:
         """Only titles, because this stands next to the words of the user."""
-        if meta.get("from") in ("news", "github", "start"):
+        if meta.get("from") in ("news", "github", "start", "check"):
             return ""
         try:
             pages, hidden = self.of(project).recall(text, self._reader(project, chat))
