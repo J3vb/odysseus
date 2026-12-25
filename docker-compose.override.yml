@@ -80,6 +80,7 @@ services:
       - ./static/js/cookbook-hwfit.js:/app/static/js/cookbook-hwfit.js:ro
       - ./static/js/cookbookLaptop.js:/app/static/js/cookbookLaptop.js:ro
       - ./static/js/cookbookPictures.js:/app/static/js/cookbookPictures.js:ro
+      - ./static/js/cookbookVoice.js:/app/static/js/cookbookVoice.js:ro
       - ./static/css/cookbook-laptop.css:/app/static/css/cookbook-laptop.css:ro
       # Projects screen.
       - ./src/constants.py:/app/src/constants.py:ro

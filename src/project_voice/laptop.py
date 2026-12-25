@@ -30,6 +30,7 @@ class Laptop:
         return {"companion": working, "status": state["status"] if working else "stopped",
                 "progress": state.get("progress"), "error": state.get("error", ""),
                 "voices": state.get("voices", []), "choices": state.get("choices", []),
+                "sizes": state.get("sizes", {}),
                 "port": state.get("port", 0), "waiting": any(self._folder.glob("requests/*.json"))}
 
     def ask(self, action: str, **content: str) -> None:
