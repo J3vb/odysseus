@@ -263,7 +263,8 @@ export class ProgressTab {
       return h('div', { class: `progress-compare is-${way}` }, h('span', {}, WAY_NAMES[way]), h('div', {}, fill), h('strong', {}, `${result[way]} of ${result.count}`));
     };
     const rows = [
-      ['Average time', own => duration(own.seconds)], ['Average steps', own => own.steps], ['Said done, but tests fail', own => own.said_done],
+      ['Average time', own => duration(own.seconds)], ['Total time', own => duration(own.total_seconds)], ['Average steps', own => own.steps],
+      ['Said done, but tests fail', own => own.said_done],
       ['Did not finish', own => own.unfinished], ['Questions', own => own.questions],
     ];
     const canUse = canUseNew(exam, this.data.basis);
