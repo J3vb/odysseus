@@ -19,7 +19,7 @@ import time
 from typing import Iterator, Optional
 
 RUNNING, STOPPED, FINISHED = "running", "stopped", "finished"
-ROUNDS, MAX_ROUNDS = 3, 20
+ROUNDS, MAX_ROUNDS = 1, 20
 _PICK_UP_SECONDS = 20
 
 
