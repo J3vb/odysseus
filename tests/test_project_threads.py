@@ -511,6 +511,48 @@ async def test_a_model_that_repeats_itself_gets_one_new_try(setup):
     assert stored[-1] == "Found it" and not any("word_1" in text or "Note from Odysseus" in text for text in stored)
 
 
+async def test_the_new_try_does_not_wait_for_the_answer_that_was_stopped(setup):
+    from src.llm_core import _local_model_slot
+    runner, project, fake = setup
+
+    async def one_at_a_time(*args, **more):
+        async with _local_model_slot("http://127.0.0.1:9/v1", "m"):
+            async for chunk in fake(*args, **more):
+                yield chunk
+
+    runner._stream = one_at_a_time
+    fake.script["thread"] = [looped(), [{"delta": "Found it"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await asyncio.wait_for(settle(runner), 10)
+    assert (runner.store.get_chat(chat["id"])["status"], len(fake.requests)) == ("done", 2)
+
+
+NOT_THERE = "I cannot find progress.js in the code. Let me look for the text."
+
+
+async def test_a_model_that_says_the_same_at_every_step_hears_it_and_then_stops(setup):
+    runner, project, fake = setup
+    fake.script["thread"] = [[{"delta": NOT_THERE}, call("search_files", text=f"word {step}")] for step in range(12)]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    stopped = runner.store.get_chat(chat["id"])
+    assert (stopped["status"], len(fake.requests)) == ("error", 10) and NOT_THERE in stopped["error"]
+    requests = [messages for _, messages, _ in fake.requests]
+    assert ["you wrote the same text" in messages[-1]["content"] for messages in requests] == [False] * 3 + [True] * 7
+    assert sum(message["content"] == NOT_THERE for message in requests[-1]) == 1
+    assert sum(message["content"] == NOT_THERE for message in runner.store.list_messages(chat["id"])) == 10
+
+
+async def test_the_same_text_is_fine_while_files_change(setup):
+    runner, project, fake = setup
+    steps = [[{"delta": NOT_THERE}, call("write_file", path=f"part{step}.txt", content="x")] for step in range(12)]
+    fake.script["thread"] = [*steps, [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert runner.store.get_chat(chat["id"])["status"] == "done"
+    assert not any("you wrote the same text" in str(messages[-1]["content"]) for _, messages, _ in fake.requests)
+
+
 async def test_the_user_sees_how_far_the_model_is_with_reading(setup):
     runner, project, _ = setup
     seen = []

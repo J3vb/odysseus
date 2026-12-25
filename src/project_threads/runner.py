@@ -44,8 +44,13 @@ MIN_FREE_BYTES = 5 * 1024**3
 MAX_ROUNDS = {"main": 20, "thread": 80}
 MAX_OVERVIEW_CHARS = 12_000
 _SAME_CALL_LIMIT = 4
+# The same text before each tool call, while no file changes. First the model hears it, then the thread stops.
+_SAME_TEXT_CHARS, _SAME_TEXT_NOTE, _SAME_TEXT_LIMIT = 40, 3, 10
 _LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it repeated the same text. Go on with the "
               "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
+_STUCK_NOTE = ("[Note from Odysseus: you wrote the same text {count} times now, and no file changed in between. Do not write it again. When "
+               "you are stuck, do not search for the same thing once more but take another way. When something from the task is not in "
+               "this code, tell the user with ask_user.]")
 _RESTART_NOTE = ("[Note from Odysseus: Odysseus restarted while you worked on this. Your files are kept, but a command or tool that was "
                  "busy did not finish. Look at what is already done, then go on with the task.]")
 MAX_RESTARTS = 3
@@ -122,26 +127,29 @@ def _short(value: str) -> str:
 
 
 async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
-    """Read the event text of llm_core. An error event raises RunFailed."""
-    async for chunk in stream:
-        is_error = chunk.startswith("event: error")
-        for line in chunk.splitlines():
-            if not line.startswith("data:"):
-                continue
-            body = line[5:].strip()
-            if not body or body == "[DONE]":
-                continue
-            try:
-                data = json.loads(body)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            if is_error or "error" in data:
-                error = str(data.get("error") or data.get("text") or "The model server gave an error")
-                away = data.get("status") in (503, 529) or error in _CUT_OFF
-                raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
-            yield data
+    """Read the event text of llm_core. An error event raises RunFailed.
+
+    The stream is closed at once, because it keeps the model server for itself until then. A new try would wait for it forever."""
+    async with contextlib.aclosing(stream):
+        async for chunk in stream:
+            is_error = chunk.startswith("event: error")
+            for line in chunk.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if not body or body == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(body)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if is_error or "error" in data:
+                    error = str(data.get("error") or data.get("text") or "The model server gave an error")
+                    away = data.get("status") in (503, 529) or error in _CUT_OFF
+                    raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
+                yield data
 
 
 def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict], tools: list[dict], session_id: str,
@@ -878,6 +886,14 @@ class Runner:
                     return text
                 empty_answers = 0
                 self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
+                said = " ".join(text.split())
+                if len(said) >= _SAME_TEXT_CHARS:
+                    count = seen[f"said {said}"] = seen.get(f"said {said}", 0) + 1
+                    if count >= _SAME_TEXT_LIMIT:
+                        raise RunFailed(f"The model kept saying the same thing and got no further: \"{said[:200]}\". The work so far is kept. "
+                                        "Say what it has to do in another way, or give a smaller step.")
+                    if count >= _SAME_TEXT_NOTE:
+                        notes = [_STUCK_NOTE.format(count=count)]
             asked = False
             for call in calls:
                 function = call["function"]
