@@ -1,7 +1,7 @@
 /* Local models: the Laptop tab and "This laptop" in the Download tab of the Cookbook. */
 .cookbook-group[data-backend-group="Laptop"]:not(.hidden), .lm-cards { display: flex; flex-direction: column; flex: 0 0 auto; gap: 20px; min-height: min-content; }
 .cookbook-group[data-backend-group="Laptop"] .admin-card { flex: 0 0 auto; margin: 0; }
-#laptop-pictures:empty { display: none; }
+#laptop-voice:empty, #laptop-pictures:empty { display: none; }
 .lm-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 .lm-head h2 { margin: 0; padding: 0; line-height: 1.2; }
 .lm-space { flex: 1; }
@@ -24,6 +24,9 @@
 .lm-list { list-style: none; margin: 12px 0 0; padding: 0; }
 .lm-list li { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 12px 0; border-top: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); }
 .lm-list li:first-child { border-top: 0; }
+.lm-part { margin: 14px 0 0; padding: 0; font-size: 12px; font-weight: 600; }
+.lm-part + .lm-list { margin-top: 0; }
+#laptop-voice .lm-list li { grid-template-columns: 1fr; }
 .lm-list .lm-bar { grid-column: 1 / -1; margin-top: 4px; }
 .lm-name { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
 .lm-name .lm-swatch { margin-right: 8px; vertical-align: -1px; }

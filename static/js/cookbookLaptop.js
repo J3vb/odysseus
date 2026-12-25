@@ -3,6 +3,7 @@
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
 import { mountPictures } from './cookbookPictures.js';
+import { mountVoice } from './cookbookVoice.js';
 
 const API = '/api/laptop-models';
 const POLL_MS = 1500;
@@ -421,12 +422,13 @@ export function mountLaptop(cookbookBody, startScan) {
   const group = document.createElement('div');
   group.className = 'cookbook-group hidden';
   group.dataset.backendGroup = 'Laptop';
-  group.innerHTML = '<div id="laptop-models" class="lm-cards"><p class="lm-help">Looking at the laptop...</p></div><div id="laptop-pictures"></div>'
+  group.innerHTML = '<div id="laptop-models" class="lm-cards"><p class="lm-help">Looking at the laptop...</p></div><div id="laptop-voice"></div><div id="laptop-pictures"></div>'
     + '<div class="admin-card"><div class="lm-head"><h2>Add a model</h2></div>'
     + '<p class="memory-desc doclib-desc" style="margin-top:6px;">Paste a Hugging Face link, or pick a model in the Download tab.</p>'
     + '<form class="lm-add"><input type="text" class="cookbook-field-input" id="laptop-repo" aria-label="Hugging Face model" placeholder="org/model-name or Hugging Face link"><button class="cookbook-btn">Show versions</button></form>'
     + '<div id="laptop-versions" class="lm-versions"></div></div>';
   body.append(group);
+  mountVoice(group.querySelector('#laptop-voice'), { size });
   mountPictures(group.querySelector('#laptop-pictures'), { size, timeLeft });
   group.addEventListener('click', click);
   group.querySelector('form').addEventListener('submit', (event) => {
