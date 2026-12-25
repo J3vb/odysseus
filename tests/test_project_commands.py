@@ -175,7 +175,7 @@ async def test_command_cannot_leave_its_copy(box, places):
     assert os.path.isdir(f"{parent}/repo") and os.listdir(f"{places}/threads/p1") != []
 
 
-_SOCKET = "import os, socket; socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ['TMPDIR'], 'x' * 60))"
+_SOCKET = "import os, socket; socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ['TMPDIR'], 'x' * 40))"
 
 
 @needs_box
