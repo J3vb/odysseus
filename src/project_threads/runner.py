@@ -922,7 +922,7 @@ class Runner:
                         empty_answers += 1
                         notes = [basis.EMPTY_NOTE]
                         continue
-                    self.store.add_message(chat_id, "assistant", text)
+                    self._say(chat_id, text)
                     if kind == "main":
                         self.messages.give(chat_id, text)
                         self.news.told(chat_id, stored[-1]["id"])
@@ -942,7 +942,7 @@ class Runner:
                             continue
                     return text
                 empty_answers = 0
-                self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
+                self._say(chat_id, text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
                 said = " ".join(text.split())
                 if len(said) >= _SAME_TEXT_CHARS:
                     count = seen[f"said {said}"] = seen.get(f"said {said}", 0) + 1
@@ -988,6 +988,11 @@ class Runner:
             if asked:
                 return text
         raise RunFailed(f"Stopped after {MAX_ROUNDS[kind]} steps. Send a message to continue.")
+
+    def _say(self, chat_id: str, text: str, meta: Optional[dict] = None) -> None:
+        """Keep a finished text. It is then no longer the text that is being written, else the user sees it twice."""
+        self.store.add_message(chat_id, "assistant", text, meta)
+        self.live[chat_id]["text"] = ""
 
     async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
         """The newest pictures of the user, as far as there is room for them."""
@@ -1073,7 +1078,7 @@ class Runner:
         except asyncio.CancelledError:
             error = "stopped"
             if text.strip():
-                self.store.add_message(chat["id"], "assistant", text, {"stopped": True})
+                self._say(chat["id"], text, {"stopped": True})
             raise
         finally:
             self.store.log(project["id"], chat["id"], "model", ok=not error, model=target.model, step=step,

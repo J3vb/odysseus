@@ -554,6 +554,21 @@ async def test_the_same_text_is_fine_while_files_change(setup):
     assert not any("you wrote the same text" in str(messages[-1]["content"]) for _, messages, _ in fake.requests)
 
 
+async def test_a_text_is_not_shown_twice_while_a_tool_runs(setup, monkeypatch):
+    runner, project, fake = setup
+    seen, call_tool = [], runner._call_tool
+
+    async def look(project, chat, *args):
+        seen.append((runner.live[chat["id"]]["text"], runner.store.list_messages(chat["id"])[-1]["content"]))
+        return await call_tool(project, chat, *args)
+
+    monkeypatch.setattr(runner, "_call_tool", look)
+    fake.script["thread"] = [[{"delta": "Now point 7:"}, call("list_files")], [{"delta": "Done"}]]
+    runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert seen == [("", "Now point 7:")]
+
+
 async def test_the_user_sees_how_far_the_model_is_with_reading(setup):
     runner, project, _ = setup
     seen = []
