@@ -1,0 +1,288 @@
+"""Start this copy of Odysseus with sample data and a test user, and make a screenshot of the real page.
+
+For a thread that wants to see its own change. Nothing real is used: the data is made new in a temporary folder and goes
+away at the end, .env and the settings of this computer are not read, and the server listens on this computer only.
+
+    python3 scripts/demo_app.py screen.png --click "#tool-projects-btn" --click "text=Hours of a run"
+
+The steps run in the order in which you write them:
+  --click   a CSS selector, or text=... for the smallest visible thing with that text. It waits until it is there.
+  --type    text for the field that has the focus
+  --js      JavaScript in the page. What it returns is printed.
+  --wait    seconds
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import http.cookiejar
+import json
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+USER, PASSWORD = "tester", "demo-password"
+MODEL = "Demo model"
+START_S, STEP_S = 90, 15
+_BROWSERS = ("chromium", "chromium-browser", "google-chrome", "chrome")
+_FIND = """(wanted => {
+  const seen = item => item.getClientRects().length && getComputedStyle(item).visibility !== 'hidden';
+  const found = wanted.startsWith('text=')
+    ? [...document.querySelectorAll('body *')].filter(item => seen(item) && item.textContent.includes(wanted.slice(5))).pop()
+    : [...document.querySelectorAll(wanted)].find(seen);
+  if (!found) return false;
+  found.scrollIntoView({ block: 'nearest' });
+  found.click();
+  return true;
+})"""
+
+
+class DemoError(Exception):
+    pass
+
+
+def environment(folder: str, port: int) -> dict[str, str]:
+    """Only what a program needs to start, so no key or address of this computer comes along."""
+    kept = {name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ}
+    data = os.path.join(folder, "data")
+    return {**kept, "HOME": folder, "TMPDIR": folder, "ODYSSEUS_DATA_DIR": data, "DATABASE_URL": f"sqlite:///{data}/app.db", "AUTH_ENABLED": "true",
+            "SECURE_COOKIES": "false", "APP_BIND": "127.0.0.1", "APP_PORT": str(port), "PYTHONDONTWRITEBYTECODE": "1",
+            "ANONYMIZED_TELEMETRY": "False"}
+
+
+# Inside the server
+
+def add_sample_data(folder: str) -> None:
+    from core.auth import AuthManager
+    from core.constants import AUTH_FILE, DATA_DIR
+    from core.database import ModelEndpoint, SessionLocal
+    from src.project_threads.store import Store
+
+    if os.path.realpath(DATA_DIR) != os.path.realpath(os.path.join(folder, "data")):
+        raise DemoError("This is not the folder with sample data")
+    if not AuthManager(AUTH_FILE).setup(USER, PASSWORD):
+        raise DemoError("The test user could not be made")
+    with SessionLocal() as db:
+        # Nothing listens on this address, so nothing answers either.
+        db.add(ModelEndpoint(id="demo", name="Demo server", base_url="http://127.0.0.1:9/v1", is_enabled=True, endpoint_kind="local",
+                             cached_models=json.dumps([MODEL]), model_refresh_mode="disabled"))
+        db.commit()
+    repo = os.path.join(folder, "code")
+    os.makedirs(repo)
+    with open(os.path.join(repo, "hours.py"), "w", encoding="utf-8") as file:
+        file.write("def hours(run):\n    return run['minutes'] / 60\n")
+    for command in (["init", "-q", "-b", "main"], ["add", "-A"],
+                    ["-c", "user.name=Demo", "-c", "user.email=demo@localhost", "commit", "-q", "-m", "Start"]):
+        subprocess.run(["git", *command], cwd=repo, check=True)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    store = Store(os.path.join(DATA_DIR, "project_threads"))
+    chosen = {"main_endpoint_id": "demo", "main_model": MODEL, "thread_endpoint_id": "demo", "thread_model": MODEL}
+    project = store.create_project(USER, "Sample project", repo, "main", **chosen)
+    store.create_project(USER, "Second project", repo, "main", **chosen)
+    store.update_project(project["id"], overview="A small program that counts hours. Only sample data.")
+    store.add_note(project["id"], "Texts on the screen are in English", "you")
+    main = store.main_chat(project["id"])["id"]
+    store.add_message(main, "user", "Show how long a run took")
+    store.add_message(main, "assistant", "I started a thread for that: **Hours of a run**.")
+
+    def thread(title: str, status: str, said: list[tuple[str, str]], **fields) -> None:
+        chat = store.create_thread(project["id"], title)["id"]
+        store.update_chat(chat, branch=f"odysseus/{title.lower().replace(' ', '-')}", status=status, base_commit=commit, head_commit=commit, **fields)
+        for role, text in said:
+            store.add_message(chat, role, text)
+
+    ok = {"ok": True, "why": "it passes on your code", "command": "python3 test_hours.py", "tests": ["test_hours.py"], "minutes": 10,
+          "commit": commit, "output": "2 passed", "before": "1 failed"}
+    thread("Hours of a run", "done", [("user", "Show the hours of a run"), ("assistant", "The page shows the hours now.")],
+           summary="The page shows the hours now.")
+    done = next(chat for chat in store.list_chats(project["id"]) if chat["title"] == "Hours of a run")
+    store.mark_chat(done["id"], done_check=json.dumps({
+        "points": [{"text": "The page shows the hours", "how": "test", "proof": ok}, {"text": "What worked still works", "how": "kept", "proof": ok}],
+        "rounds": [{"began": time.time() - 60, "at": time.time(), "wrong": []}], "rounds_left": 3, "repairs": 0, "until": 0, "by": "claude-opus",
+        "alone": False, "checked": commit, "skip": "", "stuck": False, "accepted": False, "finishing": False}))
+    thread("Repair the total", "error", [("user", "The total is wrong"), ("assistant", "I look at hours.py first.")],
+           error="The model server does not answer", summary="The model server does not answer")
+    thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")
+
+
+def serve(folder: str, port: int) -> None:
+    sys.path.insert(0, ROOT)
+    import dotenv
+    dotenv.load_dotenv = lambda *args, **kwargs: False  # .env of a real Odysseus next to this code holds keys and addresses
+    add_sample_data(folder)
+    import uvicorn
+
+    from app import app
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+
+
+# The browser, through its own pipe, so no extra package is needed
+
+class Browser:
+    def __init__(self, folder: str, size: tuple[int, int]) -> None:
+        program = next(filter(None, (os.environ.get("CHROME_BIN"), *map(shutil.which, _BROWSERS))), None)
+        if not program:
+            raise DemoError("There is no Chromium here. Set CHROME_BIN when it is in another place.")
+        theirs_in, self._out = os.pipe()
+        self._in, theirs_out = os.pipe()
+        # The browser reads from 3 and writes to 4. First out of the way, because these pipes can have those numbers already.
+        script = 'exec 10<&"$1" 11>&"$2"; exec 3<&10 4>&11 10<&- 11>&-; shift 2; exec "$@"'
+        self._process = subprocess.Popen(
+            ["bash", "-c", script, "-", str(theirs_in), str(theirs_out), program, "--headless=new", "--no-sandbox", "--disable-gpu",
+             "--disable-dev-shm-usage", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
+             f"--user-data-dir={os.path.join(folder, 'browser')}", f"--window-size={size[0]},{size[1]}", "about:blank"],
+            pass_fds=(theirs_in, theirs_out), env={**os.environ, "HOME": folder, "TMPDIR": folder}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(theirs_in)
+        os.close(theirs_out)
+        self._count, self._rest, self._session, self.errors = 0, b"", "", []
+        target = self.call("Target.createTarget", url="about:blank")["targetId"]
+        self._session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        self.call("Runtime.enable")
+        self.call("Emulation.setDeviceMetricsOverride", width=size[0], height=size[1], deviceScaleFactor=1, mobile=False)
+
+    def _read(self, until: float) -> dict:
+        while b"\0" not in self._rest:
+            if not select.select([self._in], [], [], max(0, until - time.monotonic()))[0]:
+                raise DemoError("The browser does not answer")
+            part = os.read(self._in, 1 << 20)
+            if not part:
+                raise DemoError("The browser stopped")
+            self._rest += part
+        line, _, self._rest = self._rest.partition(b"\0")
+        return json.loads(line)
+
+    def call(self, method: str, **params) -> dict:
+        self._count += 1
+        message = {"id": self._count, "method": method, "params": params, **({"sessionId": self._session} if self._session else {})}
+        data = json.dumps(message).encode() + b"\0"
+        while data:
+            data = data[os.write(self._out, data):]
+        until = time.monotonic() + 60
+        while True:
+            answer = self._read(until)
+            if answer.get("method") == "Runtime.exceptionThrown":
+                about = answer["params"]["exceptionDetails"]
+                self.errors.append(about.get("exception", {}).get("description") or about.get("text", ""))
+            if answer.get("id") == self._count:
+                if "error" in answer:
+                    raise DemoError(f"{method}: {answer['error'].get('message')}")
+                return answer["result"]
+
+    def run(self, script: str):
+        result = self.call("Runtime.evaluate", expression=script, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            about = result["exceptionDetails"]
+            raise DemoError(f"JavaScript: {about.get('exception', {}).get('description') or about.get('text')}")
+        return result["result"].get("value")
+
+    def click(self, wanted: str) -> None:
+        until = time.monotonic() + STEP_S
+        while not self.run(f"{_FIND}({json.dumps(wanted)})"):
+            if time.monotonic() > until:
+                raise DemoError(f"Nothing visible fits {wanted}")
+            time.sleep(0.2)
+
+    def close(self) -> None:
+        self._process.kill()
+        self._process.wait()
+        os.close(self._in)
+        os.close(self._out)
+
+
+# From the outside
+
+def sign_in(address: str, server: subprocess.Popen, log: str) -> http.cookiejar.CookieJar:
+    cookies = http.cookiejar.CookieJar()
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cookies))
+    request = urllib.request.Request(f"{address}/api/auth/login", json.dumps({"username": USER, "password": PASSWORD}).encode(),
+                                     {"Content-Type": "application/json", "Origin": address})
+    until = time.monotonic() + START_S
+    while True:
+        try:
+            client.open(request, timeout=10).close()
+            return cookies
+        except (urllib.error.URLError, OSError) as exc:
+            if server.poll() is not None or time.monotonic() > until or isinstance(exc, urllib.error.HTTPError):
+                with open(log, encoding="utf-8", errors="replace") as file:
+                    raise DemoError(f"Odysseus did not start ({exc}):\n{file.read()[-4000:]}") from exc
+            time.sleep(0.3)
+
+
+def screenshot(target: str, steps: list[tuple[str, str]], size: tuple[int, int]) -> None:
+    folder = tempfile.mkdtemp(prefix="demo-")
+    log = os.path.join(folder, "log.txt")
+    server = browser = None
+    try:
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        with open(log, "wb") as output:
+            server = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--inside", folder, str(port)], cwd=folder,
+                                      env=environment(folder, port), stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+        address = f"http://127.0.0.1:{port}"
+        cookies = sign_in(address, server, log)
+        browser = Browser(folder, size)
+        for cookie in cookies:
+            browser.call("Network.setCookie", name=cookie.name, value=cookie.value, url=address, httpOnly=True)
+        browser.call("Page.navigate", url=address)
+        until = time.monotonic() + STEP_S
+        while browser.run("location.host && document.readyState") != "complete" and time.monotonic() < until:
+            time.sleep(0.2)
+        time.sleep(1.5)
+        for kind, value in steps:
+            if kind == "click":
+                browser.click(value)
+            elif kind == "type":
+                browser.call("Input.insertText", text=value)
+            elif kind == "js":
+                print(json.dumps(browser.run(value), ensure_ascii=False))
+            time.sleep(float(value) if kind == "wait" else 0.7)
+        picture = base64.b64decode(browser.call("Page.captureScreenshot", format="png")["data"])
+        with open(target, "wb") as file:
+            file.write(picture)
+        for error in browser.errors:
+            print(f"Error in the page: {error}")
+        print(f"Wrote {target}. Odysseus with sample data, user {USER}.")
+    finally:
+        if browser:
+            browser.close()
+        if server:
+            server.terminate()
+            try:
+                server.wait(10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main(arguments: list[str]) -> int:
+    if arguments[:1] == ["--inside"]:
+        serve(arguments[1], int(arguments[2]))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("target", help="the .png file to write")
+    parser.add_argument("--size", default="1400x900", help="width x height, such as 390x844 for a phone")
+    for kind in ("click", "type", "js", "wait"):
+        parser.add_argument(f"--{kind}", dest="steps", action="append", type=lambda value, kind=kind: (kind, value))
+    chosen = parser.parse_args(arguments)
+    try:
+        width, height = (int(part) for part in chosen.size.split("x"))
+        screenshot(os.path.abspath(chosen.target), chosen.steps or [], (width, height))
+    except (DemoError, ValueError) as exc:
+        print(f"No screenshot: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
