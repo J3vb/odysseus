@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 import pytest
@@ -22,6 +21,7 @@ from src.project_threads.pulls import Busy
 from src.project_threads.runner import Runner
 from src.project_threads.store import ALWAYS, NEVER, Store
 from src.project_threads.tools import FileTools, ToolError
+from tests import short_folder
 from tests.test_project_threads import FakeModel, call, git, repo, settle  # noqa: F401
 
 needs_box = pytest.mark.skipif(box_server.landlock_version() < 3, reason="needs Landlock in the kernel")
@@ -104,7 +104,7 @@ def test_output_keeps_start_and_end():
 @pytest.fixture
 def places():
     """A short path, because the address of a socket has room for about 100 characters."""
-    folder = tempfile.mkdtemp(dir="/var/tmp")
+    folder = short_folder.make()
     yield folder
     remove_folder(folder)
 
@@ -175,7 +175,7 @@ async def test_command_cannot_leave_its_copy(box, places):
     assert os.path.isdir(f"{parent}/repo") and os.listdir(f"{places}/threads/p1") != []
 
 
-_SOCKET = "import os, socket; socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ['TMPDIR'], 'x' * 60))"
+_SOCKET = "import os, socket; socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ['TMPDIR'], 'x' * 40))"
 
 
 @needs_box
@@ -183,7 +183,7 @@ async def test_sockets_fit_in_the_temporary_folder(box, places):
     """In the container the path of a copy is about 100 characters, and the address of a socket cannot be longer than 107."""
     name = f"{'a' * 32}/{'b' * 32}"
     os.makedirs(f"{places}/threads/{name}/repo")
-    short = tempfile.mkdtemp(dir="/var/tmp", prefix="t")
+    short = short_folder.make("t")
     try:
         box("short", short)
         code, _, text = await run(places, f'python3 -c "{_SOCKET}"', folder=name)
@@ -196,7 +196,7 @@ async def test_sockets_fit_in_the_temporary_folder(box, places):
 @needs_box
 async def test_temporary_folder_belongs_to_one_command(box, places):
     copy(places, "c1")
-    short = tempfile.mkdtemp(dir="/var/tmp", prefix="t")
+    short = short_folder.make("t")
     try:
         box("short", short)
         os.makedirs(f"{short}/tmp/other", 0o700)
@@ -381,6 +381,25 @@ def thread(places, repo, monkeypatch, box):  # noqa: F811
 
 def results(runner, chat):
     return [message["content"] for message in runner.store.list_messages(chat["id"]) if message["role"] == "tool"]
+
+
+@needs_box
+async def test_a_failure_shows_behind_a_pipe(thread, places):
+    runner, project, _ = thread
+    chat = runner.store.create_thread(project["id"], "Pipes", "", "")
+    os.makedirs(f"{runner.store.folder}/threads/{project['id']}/{chat['id']}/repo")
+    runner.live[chat["id"]] = {}
+    for command, state, ok in (
+            ("sh -c 'echo 1 failed; exit 1' | tail -5", "failed, exit code 1", False), ("echo a | cat | tail -1", "passed", True),
+            ("cat /usr/lib/*/libc.so.6 | head -c 1 | wc -c", "passed", True),
+            ("python3 -c 'import signal, os; signal.signal(13, signal.SIG_DFL); [os.write(1, bytes(99999)) for _ in range(99)]' | head -c 1 | wc -c",
+             "ended early", False)):
+        text, passed = await runner.commands._run(chat, command, "offline", 1)
+        assert text.startswith(f"[{state}") and passed is ok, (command, text)
+    for command, names in (("nosuchtool .; echo x", "nosuchtool"), ("python3 -m nosuchmodule", "nosuchmodule")):
+        text, _ = await runner.commands._run(chat, command, "offline", 1)
+        assert f"[Odysseus: not installed here: {names}." in text, text
+    assert "not installed" not in (await runner.commands._run(chat, "ls nosuchfile", "offline", 1))[0]
 
 
 @needs_box

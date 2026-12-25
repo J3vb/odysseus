@@ -30,6 +30,8 @@ _HEAD_CHARS, _TAIL_CHARS = 3_000, 11_000
 _CONNECT_S = 3
 _NOT_THERE = (126, 127)  # what bash says when the program is missing or may not run
 _LINE_LIMIT = 1024 * 1024
+# With pipefail a line fails when any program in it does. This code means that the next program had read enough, such as head.
+_READ_ENOUGH = 141
 OFFLINE, AT_HOME, ONLINE = BOXES = ("offline", "home", "online")
 # When the user gets a question, from strict to wide. The numbers are what projects.commands_ask holds: it began as
 # a switch, so 1 still means asking, and a version of Odysseus from before "full" reads that as asking too.
@@ -38,9 +40,12 @@ MODE_NUMBERS = {ASK: 1, APPROVE: 0, FULL: 2}
 
 # Looking around in its own copy is something a thread may always do.
 LOOKING = frozenset({"cd", "ls", "cat", "head", "tail", "grep", "wc", "pwd", "echo", "true"})
+# These do no more either, but they can still ask for a yes.
+_ONLY_LOOKING = LOOKING | {"test", "[", "find", "diff", "cmp", "stat", "file", "sed", "awk", "sort", "egrep", "fgrep", "rg", "false"}
 _BETWEEN = frozenset({"&&", "||", ";", "|"})
 _RUNNERS = {"npm": 2, "pnpm": 2, "yarn": 2, "npx": 2, "git": 2, "cargo": 2, "go": 2, "make": 2, "dotnet": 2,
             "pytest": 1, "ruff": 1, "mypy": 1}
+_NOT_INSTALLED = re.compile(r"(?:line \d+: |^)([\w.+-]+): command not found|python[\d.]*: No module named ([\w-]+)$", re.MULTILINE)
 _COLORS = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _STOPPED = {
     "time": "It took longer than {minutes} minutes, so it was stopped.",
@@ -54,7 +59,8 @@ RUN_COMMAND = {"type": "function", "function": {
     "description": "Run a command with bash in the top folder of your copy of the code, such as its tests. "
                    "It has no internet. The user decides which commands may run, so some wait for a yes. "
                    "Everything it starts ends with the command. $TMPDIR is an empty folder with a short path, only for this "
-                   "command. Programs cannot start in /tmp.",
+                   "command. Programs cannot start in /tmp. With a | the command fails when any program in it fails, "
+                   "so tests | tail tells the truth.",
     "parameters": {"type": "object", "required": ["command"], "properties": {
         "command": {"type": "string", "description": "The command, as simple as possible"},
         "internet": {"type": "boolean", "description": "Only for installing packages, or to reach a device on the home network of the user "
@@ -101,6 +107,12 @@ def _unknown(command: str, always: list[str]) -> Optional[list[list[str]]]:
     return None if parts is None else [
         words for words in parts
         if words[0] not in LOOKING and not any(_starts_with(words, rule) for rule in always)]
+
+
+def is_only_looking(command: str) -> bool:
+    """If a command only looks at files, so it runs nothing of the project."""
+    parts = split_command(command)
+    return parts is not None and all(words[0] in _ONLY_LOOKING for words in parts)
 
 
 def is_refused(command: str, never: list[str]) -> str:
@@ -331,6 +343,11 @@ class Commands:
 
     async def _run(self, chat: dict, command: str, box: str, minutes: int) -> tuple[str, bool]:
         text, code = await self._run_in(chat, command, box, minutes)
+        missing = list(dict.fromkeys(name for pair in _NOT_INSTALLED.findall(text) for name in pair if name))
+        if missing:
+            text += (f"\n[Odysseus: not installed here: {', '.join(missing[:5])}. Do without, or install it with internet=true, such as "
+                     "with pip or npm. It then stays for this thread only. When a note of this project says that it is there, correct "
+                     "that note with remember and replaces.]")
         return text, code == 0
 
     async def _run_in(self, chat: dict, command: str, box: str, minutes: int, place: str = "") -> tuple[str, Optional[int]]:
@@ -343,7 +360,11 @@ class Commands:
         code, why = await self.boxes.run(
             place or f"{chat['project_id']}/{chat['id']}", command, box, minutes * 60, output.add, keys)
         seconds = round(time.monotonic() - started)
-        state = _STOPPED[why].format(minutes=minutes) if why else "passed" if code == 0 else f"failed, exit code {code}"
+        if code == _READ_ENOUGH and is_only_looking(command):
+            code = 0  # cat of a long file | head
+        state = _STOPPED[why].format(minutes=minutes) if why else "passed" if code == 0 else \
+            "ended early, because the next program after a | stopped reading. The result is not known" if code == _READ_ENOUGH else \
+            f"failed, exit code {code}"
         text = output.text()
         for name, value in keys.items():
             text = text.replace(value, f"[{name}]")
