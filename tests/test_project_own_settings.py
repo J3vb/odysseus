@@ -21,7 +21,8 @@ def said(text):
 def app(setup, monkeypatch):  # noqa: F811
     runner, project, fake = setup
     monkeypatch.setattr(models, "list_models", lambda owner: [
-        {"endpoint_id": "e1", "endpoint": "Laptop", "model": name, "where": "local", "thinks": True} for name in ("Qwen4-35B", "Qwen4-4B")])
+        {"endpoint_id": "e1", "endpoint": "Laptop", "model": name, "where": "local",
+         "effort": {"levels": ["off", "low", "high", "xhigh"], "default": "high"}} for name in ("Qwen4-35B", "Qwen4-4B")])
     monkeypatch.setattr(runner.connections.servers, "list", lambda: [])
     runner.schedules._now = lambda: WEDNESDAY
     runner.store.update_project(project["id"], zone="Europe/Brussels")
@@ -118,7 +119,7 @@ async def test_an_answer_that_read_other_text_asks_first(app, read):
     fake.script["main"] = [[call("list_files")], [read],
                            [call("change_setting", setting="thread thinking", value="off")]]
     await ask(runner, main)
-    assert runner.settings.question(main_of(runner, project))["title"] == "Change this? Thinking for new threads"
+    assert runner.settings.question(main_of(runner, project))["title"] == "Change this? Effort of the threads"
     assert runner.store.get_project(project["id"])["thread_thinking"] == "on"
 
 

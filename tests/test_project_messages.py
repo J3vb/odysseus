@@ -105,7 +105,7 @@ async def test_thinking_goes_to_the_model_as_chosen(setup, monkeypatch):
     second = runner.start_thread(project, "Two", "Do it")
     await settle(runner)
     assert sorted(modes) == ["off", "off", "on", "on"]
-    assert [runner.store.get_chat(chat["id"])["thinking"] for chat in (first, second)] == ["on", "off"]
+    assert [runner.store.get_chat(chat["id"])["thinking"] for chat in (first, second)] == ["", ""]
     runner.store.mark_chat(second["id"], thinking="on")
     runner.send(second["id"], "again")
     await settle(runner)
@@ -245,7 +245,7 @@ def client(tmp_path, monkeypatch):
     from routes import project_thread_routes as routes
     monkeypatch.setattr(routes, "require_user", lambda request: "me")
     monkeypatch.setattr(routes, "owner_is_admin_or_single_user", lambda owner: True)
-    monkeypatch.setattr(models, "list_models", lambda owner: [{"endpoint_id": "e", "endpoint": "Here", "model": "m", "thinks": True}])
+    monkeypatch.setattr(models, "list_models", lambda owner: [{"endpoint_id": "e", "endpoint": "Here", "model": "m", "effort": None}])
     app = FastAPI()
     router = routes.setup_project_thread_routes(str(tmp_path / "data"))
     app.include_router(router)
@@ -267,6 +267,8 @@ def test_routes(client):
     assert web.patch(f"{api}/projects/{first['id']}", json={"main_thinking": "maybe"}).status_code == 422
     thread = runner.store.create_thread(first["id"], "T")
     assert web.patch(f"{api}/chats/{thread['id']}", json={"thinking": "on"}).json()["thinking"] == "on"
+    assert web.patch(f"{api}/chats/{thread['id']}", json={"thinking": ""}).json()["thinking"] == ""
+    assert web.patch(f"{api}/projects/{first['id']}", json={"main_thinking": "xhigh", "checker_thinking": "low"}).json()["checker_thinking"] == "low"
 
     path = f"{api}/projects/{first['id']}/messages"
     runner.store.update_project(first["id"], messages_always=json.dumps([second["id"], third["id"], "gone"]))

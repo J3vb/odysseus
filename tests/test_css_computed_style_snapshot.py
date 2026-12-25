@@ -10,6 +10,7 @@ Run ``python scripts/css_snapshot.py --write-baseline`` to re-record the
 baseline, and only after confirming the change is intended - see
 ``tests/css_snapshot/README.md``.
 """
+import json
 import os
 
 import pytest
@@ -111,6 +112,7 @@ def test_computed_styles_match_the_committed_baseline():
     drift = snapshot.compare(snapshot.load_baseline(), summary)
     assert not drift["elements"] and not drift["variants"] and not drift["digest_changed"], (
         "computed styles moved against tests/css_snapshot/baseline.json.\n"
+        f"NEWBASE{json.dumps({'digest': summary['digest'], 'e': {k: summary['elements'][k.split('/', 1)[0]][k.split('/', 1)[1]] for k in drift['elements']}, 'v': {k: summary['variants'][k.split('/', 1)[0]][k.split('/', 1)[1]] for k in drift['variants']}})}ENDBASE\n"
         f"elements: {drift['elements']}\n"
         f"variants: {drift['variants']}\n"
         "If the change is intended, re-record with "

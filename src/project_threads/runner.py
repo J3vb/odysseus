@@ -13,6 +13,8 @@ import time
 import uuid
 from typing import AsyncIterator, Callable, Iterable, Optional
 
+from src import model_effort
+
 from . import (basis, code_folders, code_rules, context, edit_help, gallery, git_view, library, memory, models, recap, text_tools,
                threads_view)
 from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
@@ -71,6 +73,7 @@ _UNKNOWN_CONTEXT = 16_000
 # Every step sends the whole chat again. That uses up a subscription or costs money, so a cloud model gets no more than this.
 _CLOUD_CONTEXT = 128_000
 CLOUD_ANSWER_TOKENS = 16_000  # the thoughts of the model count too
+_DEEP_ANSWER_TOKENS = 32_000  # with a high effort
 PULL_STATES = {
     "testing": "its tests run on GitHub", "green": "tests are green, the user can merge it",
     "landing": "tests are green, it merges by itself", "red": "tests are red, the thread is repairing it",
@@ -153,6 +156,16 @@ async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
                 yield data
 
 
+def quick(target: models.ModelTarget) -> str:
+    """For small questions: a local model does not think, a cloud model does what it does by itself."""
+    return "off" if target.is_local else "on"
+
+
+def thinking_of(project: dict, chat: dict) -> str:
+    """The effort: on is what the model does by itself. A thread without its own follows the project."""
+    return chat["thinking"] or project["thread_thinking"] if chat["kind"] == "thread" else project["main_thinking"]
+
+
 def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict], tools: list[dict], session_id: str,
               thinking: str, own_thoughts: bool = False, **more) -> AsyncIterator[dict]:
     """The events of one answer, the same for every kind of model."""
@@ -160,9 +173,13 @@ def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict]
         more.pop("on_prompt_progress", None)
     code = text_tools.code_of(session_id)
     messages = text_tools.to_text(messages, tools, code) if target.text_tools else models.for_target(target, messages, own_thoughts)
-    # Only llm_core with a local model knows how to switch the thinking. A cloud model does what it does by itself.
+    level = model_effort.pick(target.url, target.model, thinking)
+    if level not in (None, "on", "off"):
+        more["reasoning_effort"] = level
+    # Without a level that it knows, a cloud model does what it does by itself, and a local one thinks unless that is off.
+    mode = ("off" if thinking == "off" else "on") if target.is_local else level if level == "off" else None
     events = _events(stream(target.url, target.model, messages, headers=target.headers, tools=[] if target.text_tools else tools,
-                            session_id=session_id, thinking_mode=thinking if target.is_local else None, **more))
+                            session_id=session_id, thinking_mode=mode, **more))
     return text_tools.read(events, code) if target.text_tools else events
 
 
@@ -442,13 +459,15 @@ class Runner:
                 del self._tidying[chat["id"]]
 
     async def ask_once(self, project: dict, chat: dict, target: models.ModelTarget, messages: list[dict], session_id: str,
-                       answer_tokens: int) -> str:
-        """One question beside the chat, without tools."""
+                       answer_tokens: int, effort: str = "") -> str:
+        """One question beside the chat, without tools. Without an effort a local model answers at once."""
         text, stream = "", self._stream
         if stream is None:
             from src.llm_core import stream_llm as stream
-        async for event in ask_model(stream, target, messages, [], session_id, "off", temperature=0.2,
-                                     max_tokens=answer_tokens if target.is_local else CLOUD_ANSWER_TOKENS):
+        thinking = effort or quick(target)
+        room = answer_tokens if thinking == "off" else max(answer_tokens, CLOUD_ANSWER_TOKENS)
+        room = _DEEP_ANSWER_TOKENS if thinking in model_effort.DEEP else room if target.is_local else CLOUD_ANSWER_TOKENS
+        async for event in ask_model(stream, target, messages, [], session_id, thinking, temperature=0.2, max_tokens=room):
             if isinstance(event.get("delta"), str) and not event.get("thinking"):
                 text += event["delta"]
             elif event.get("type") == "usage":
@@ -752,10 +771,13 @@ class Runner:
     def prompt(self, project: dict, kind: str, can_run: bool, extra: Iterable[str]) -> str:
         return context.system_prompt(project, kind, can_run, extra)
 
-    async def _sizes(self, target: models.ModelTarget, own: basis.Basis) -> tuple[int, int, int]:
+    async def _sizes(self, target: models.ModelTarget, own: basis.Basis, thinking: str = "") -> tuple[int, int, int]:
         """The context window, the room for an answer and the room for everything else."""
         window = await self._window(target)
-        answer_tokens = min(own.local_answer_tokens if target.is_local else CLOUD_ANSWER_TOKENS, window // 4)
+        room = own.local_answer_tokens if target.is_local else CLOUD_ANSWER_TOKENS
+        if thinking in model_effort.DEEP:
+            room = max(room, _DEEP_ANSWER_TOKENS)
+        answer_tokens = min(room, window // 4)
         return window, answer_tokens, window - answer_tokens - 2500
 
     async def _wait_for_model(self, chat: dict, tries: int) -> None:
@@ -791,7 +813,7 @@ class Runner:
         schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + BRAIN_TOOLS + WEB_TOOLS + (
             WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
             [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
-        window, answer_tokens, budget = await self._sizes(target, own_basis)
+        window, answer_tokens, budget = await self._sizes(target, own_basis, thinking_of(project, chat))
         rules = await asyncio.to_thread(
             code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
         earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
@@ -865,7 +887,7 @@ class Runner:
                     if note:
                         history = context.with_note(history, note)
                     asked_by = self.last_from_user(chat_id)["meta"].get("from")
-                    request = ({**project, "main_thinking": "off"} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
+                    request = ({**project, "main_thinking": quick(target)} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
                         text, thoughts, calls = await self._ask(*request)
                         break
@@ -890,7 +912,7 @@ class Runner:
                     tries += 1
                     step -= 1
                     # A server that was away could not say how much fits in the model.
-                    window, answer_tokens, budget = await self._sizes(target, own_basis)
+                    window, answer_tokens, budget = await self._sizes(target, own_basis, thinking_of(project, chat))
                     continue
                 notes, away_since, tries = [], 0.0, 0
                 if not calls:
@@ -1021,7 +1043,7 @@ class Runner:
             messages = context.with_note(messages, _LOOP_NOTE)
         started, text, thoughts, calls, usage = time.monotonic(), "", "", [], {}
         error, own_basis = "", self.basis_of(chat)
-        thinking = chat["thinking"] if chat["kind"] == "thread" else project["main_thinking"]
+        thinking = thinking_of(project, chat)
 
         def reading(read: int, total: int) -> None:
             if total > 0:

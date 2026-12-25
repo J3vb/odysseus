@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
-from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal, is_local_endpoint
+from src.model_context import _LOCAL_HOSTS, _in_tailscale_range, _is_private_ip_literal
 
 
 LOCAL, SUBSCRIPTION, API = "local", "subscription", "api"
@@ -68,16 +68,16 @@ def _names(row, where: str) -> list[str]:
 
 
 def list_models(owner: str) -> list[dict]:
-    """The models to choose from. With thinks, llm_core can switch the thinking of the model on and off."""
+    """The models to choose from. With effort: how hard it can think, or None when that is not a choice."""
     from core.database import SessionLocal
     from src.claude_code.client import is_claude_subscription, shown_names
-    from src.llm_core import _supports_thinking
+    from src.model_effort import levels
 
     names = shown_names()
     with SessionLocal() as db:
         return [{"endpoint_id": row.id, "endpoint": row.name, "model": model, "where": where,
                  "shown": names.get(model, model) if is_claude_subscription(row.base_url) else model,
-                 "thinks": _supports_thinking(model) and is_local_endpoint(row.base_url)}
+                 "effort": levels(row.base_url, model)}
                 for row in _endpoints(db, owner) for where in (_where(row),) for model in _names(row, where)]
 
 

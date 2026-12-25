@@ -10,6 +10,7 @@ import markdownModule from './markdown.js';
 import settingsModule from './settings.js?v=20260912writingstyle3';
 import { commandParts } from './projectCommands.js';
 import { countText, doneParts } from './projectDone.js';
+import { effortParts, levelOf } from './projectEffort.js';
 import { connectionParts } from './projectConnections.js';
 import { messageParts } from './projectMessages.js';
 import { initProjectMove } from './projectMove.js';
@@ -88,7 +89,6 @@ const ACTIONS = {
 };
 // These show something in the chat themselves, so they need no line in the list.
 const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'save_brain', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
-const THINKING = { on: ['Thinks first', 'Better for hard work'], off: ['Answers at once', 'Faster, for small work'] };
 const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
@@ -225,8 +225,9 @@ async function attempt(work) {
 }
 
 const commands = commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current: () => _project });
+const effort = effortParts({ h, icon, popMenu, find: (endpointId, model) => findModel(endpointId, model) });
 const doneCheck = doneParts({
-  h, icon, button, api, attempt,
+  h, icon, button, api, attempt, effort,
   answer: (chatId, message_id, option) => attempt(async () => {
     try {
       await api(`/chats/${chatId}/answer`, 'POST', { message_id, option });
@@ -1099,7 +1100,7 @@ async function refresh() {
 // The dashboard has no settings of its own, so its model is chosen below the chat.
 function renderHomeModel() {
   const line = part('home-model');
-  const state = JSON.stringify([_project.main_endpoint_id, _project.main_model, _models]);
+  const state = JSON.stringify([_project.main_endpoint_id, _project.main_model, _project.main_thinking, _models]);
   if (line.dataset.state === state || line.contains(document.activeElement)) return;
   line.dataset.state = state;
   const select = modelSelect(_project.main_endpoint_id, _project.main_model, 'Choose a model', {
@@ -1111,7 +1112,14 @@ function renderHomeModel() {
       await refresh();
     }),
   });
-  line.replaceChildren(...[noModels() || withModelNote(select)].flat());
+  const levels = effort.known(_project.main_endpoint_id, _project.main_model);
+  const choose = main_thinking => attempt(async () => {
+    await api(`/projects/${_project.id}`, 'PATCH', { main_thinking });
+    await refresh();
+  });
+  const [, note] = withModelNote(select);
+  line.replaceChildren(...[noModels() || [h('div', { class: 'projects-model-row' }, select,
+    levels && effort.button(levels, _project.main_thinking, choose, { label: 'Effort of Odysseus' })), note]].flat());
 }
 
 function seeOpenThread() {
@@ -1479,32 +1487,6 @@ function withModelNote(select, inherited = ['', '']) {
 }
 
 const findModel = (endpointId, model) => _models.find(item => item.endpoint_id === endpointId && item.model === model);
-const canThink = (endpointId, model) => Boolean(findModel(endpointId, model)?.thinks);
-
-function thinkingButton(chat) {
-  const choose = thinking => attempt(async () => {
-    await api(`/chats/${chat.id}`, 'PATCH', { thinking });
-    await refresh();
-  });
-  return h('button', {
-    type: 'button', class: 'projects-field-input projects-thinking', disabled: isBusy(chat) || isArchived(), 'aria-haspopup': 'menu',
-    onclick: event => popMenu(event, Object.entries(THINKING).map(([value, [label, detail]]) => [
-      h('span', { class: value === chat.thinking ? 'is-chosen' : '' }, label, h('small', {}, detail)), () => choose(value)])),
-  }, THINKING[chat.thinking][0], icon('down', 14));
-}
-
-const thinkingSelect = value => h('select', { class: 'projects-field-input' }, Object.entries(THINKING).map(([key, [label, detail]]) =>
-  h('option', { value: key, selected: key === value }, `${label}: ${detail.charAt(0).toLowerCase()}${detail.slice(1)}`)));
-
-// Only there when Odysseus can switch it for the chosen model.
-function thinkingField(label, select, model) {
-  const node = field(label, select);
-  const look = () => { node.hidden = !canThink(...readModel(model)); };
-  model.addEventListener('change', look);
-  look();
-  return node;
-}
-
 const readModel = select => (select.value ? JSON.parse(select.value) : ['', '']);
 
 function renderThread(body) {
@@ -1519,7 +1501,7 @@ function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
-  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, chat.pull, _threadPane.view, chat.done_check, chat.question?.message_id]);
+  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, _project.thread_endpoint_id, _project.thread_model, _project.thread_thinking, _models.length, chat.pull, _threadPane.view, chat.done_check, chat.question?.message_id]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
   const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
@@ -1551,7 +1533,7 @@ function renderThreadHead() {
       chat.pull?.number > 0 && h('span', {}, `into ${codeOf(chat).base_branch}`),
       _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`),
       chat.has_changes && h('span', {}, changeText(chat)), select,
-      canThink(chat.endpoint_id || _project.thread_endpoint_id, chat.model || _project.thread_model) && thinkingButton(chat)),
+      effortButton(chat)),
     pullPanel(chat),
     problem === 'folder' && !isArchived() && ownWorkPanel(codeOf(chat)),
     (retry || canClose) && h('div', { class: 'projects-pull-actions' },
@@ -1561,6 +1543,14 @@ function renderThreadHead() {
     onChanges || doneCheck.panel(chat, workerName(chat), {
       busy: isBusy(chat), readOnly: isArchived(), open: _doneOpen ?? window.innerWidth >= 768, onToggle: open => { _doneOpen = open; } }),
   ].filter(node => node instanceof Node));
+}
+
+function effortButton(chat) {
+  const levels = effort.known(chat.endpoint_id || _project.thread_endpoint_id, chat.model || _project.thread_model);
+  return levels && effort.button(levels, chat.thinking, thinking => attempt(async () => {
+    await api(`/chats/${chat.id}`, 'PATCH', { thinking });
+    await refresh();
+  }), { inherited: levelOf(levels, _project.thread_thinking), label: 'Effort of this thread', disabled: isBusy(chat) || isArchived() });
 }
 
 function workerName(chat) {
@@ -1932,24 +1922,25 @@ function renderNewThread(body) {
 
 function renderSettings(body) {
   const name = textInput(_project.name, { required: true, maxLength: 80 });
-  const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None');
-  const thread = modelSelect(_project.thread_endpoint_id, _project.thread_model, 'None');
-  const mainThinking = thinkingSelect(_project.main_thinking);
-  const threadThinking = thinkingSelect(_project.thread_thinking);
+  const main = modelSelect(_project.main_endpoint_id, _project.main_model, 'None', { 'aria-label': 'Model of the main chat' });
+  const thread = modelSelect(_project.thread_endpoint_id, _project.thread_model, 'None', { 'aria-label': 'Model of the threads' });
+  const mainEffort = effort.beside(main, _project.main_thinking, { label: 'Effort of the main chat', modelOf: () => readModel(main) });
+  const threadEffort = effort.beside(thread, _project.thread_thinking, { label: 'Effort of the threads', modelOf: () => readModel(thread) });
+  const withEffort = (label, select, row) => h('div', { class: 'projects-field' }, h('span', {}, label), row, withModelNote(select)[1]);
   const goal = textArea(_project.goal, 3, { maxLength: 4000 });
   const instructions = textArea(_project.instructions, 4, { maxLength: 12000 });
   const overview = textArea(_project.overview, 8, { maxLength: 12000 });
   form(body, 'Settings', [
     noModels(), field('Name', name), field('Goal', goal),
-    field('Model of the main chat', withModelNote(main)), thinkingField('Thinking in the main chat', mainThinking, main),
-    field('Model of the threads', withModelNote(thread)), thinkingField('Thinking in new threads', threadThinking, thread),
+    withEffort('Model of the main chat', main, mainEffort.row), withEffort('Model of the threads', thread, threadEffort.row),
+    h('small', { class: 'projects-muted' }, 'Higher effort thinks longer. With Claude it uses more of your plan, with an API model it costs more. A thread follows this, unless you choose another effort in the thread.'),
     field('Instructions for every chat', instructions), field('Decisions and current state', overview),
   ], 'Save', async () => {
     const [main_endpoint_id, main_model] = readModel(main);
     const [thread_endpoint_id, thread_model] = readModel(thread);
     _project = await api(`/projects/${_project.id}`, 'PATCH', {
       name: name.value, main_endpoint_id, main_model, thread_endpoint_id, thread_model,
-      main_thinking: mainThinking.value, thread_thinking: threadThinking.value, goal: goal.value,
+      main_thinking: mainEffort.value(), thread_thinking: threadEffort.value(), goal: goal.value,
       instructions: instructions.value, overview: overview.value,
     });
     uiModule.showToast('Project saved');
@@ -1960,7 +1951,7 @@ function renderSettings(body) {
   const rules = h('section', { class: 'projects-form projects-github', 'data-part': 'rules' });
   commandSettings(rules);
   const finished = h('section', { class: 'projects-form projects-github' });
-  doneCheck.settings(finished, _project, _checker, modelSelect, readModel, async fields => {
+  doneCheck.settings(finished, _project, { name: _checker, model: _models.find(item => item.where === 'subscription' && item.shown === _checker) }, modelSelect, readModel, async fields => {
     const project = await api(`/projects/${own}`, 'PATCH', fields);
     if (_project?.id === own) _project = project;
     uiModule.showToast('Project saved');

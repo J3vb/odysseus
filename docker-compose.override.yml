@@ -93,6 +93,13 @@ services:
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/projectDone.js:/app/static/js/projectDone.js:ro
+      - ./routes/history/history_routes.py:/app/routes/history/history_routes.py:ro
+      - ./routes/session_routes.py:/app/routes/session_routes.py:ro
+      - ./src/model_effort.py:/app/src/model_effort.py:ro
+      - ./static/css/01-agent-chat.css:/app/static/css/01-agent-chat.css:ro
+      - ./static/js/chat.js:/app/static/js/chat.js:ro
+      - ./static/js/modelPicker.js:/app/static/js/modelPicker.js:ro
+      - ./static/js/projectEffort.js:/app/static/js/projectEffort.js:ro
       - ./static/js/projectConnections.js:/app/static/js/projectConnections.js:ro
       - ./static/js/projectMessages.js:/app/static/js/projectMessages.js:ro
       - ./static/js/projectMove.js:/app/static/js/projectMove.js:ro

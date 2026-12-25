@@ -79,6 +79,9 @@ body.dashboard-open #session-list .active-session { background: transparent; }
 .dash-talk .projects-send { border-radius: 11px; }
 .dash-model { width: 100%; box-sizing: border-box; margin: 0 auto; padding: 0 24px 14px; }
 .dash-model select { width: auto; max-width: 100%; padding: 3px 6px; border-color: transparent; background: transparent; color: var(--dash-soft); font-size: 12px; cursor: pointer; }
+.dash-model .projects-model-row { gap: 6px; }
+.dash-model .projects-model-row > select { flex: 0 1 auto; }
+.dash-model .projects-field-input.projects-effort { padding: 3px 6px; border-color: transparent; background: transparent; color: var(--dash-soft); font-size: 12px; }
 .dash-model .projects-model-note { display: block; padding: 2px 6px 0; }
 .dash-model select:hover { border-color: var(--projects-line); }
 

@@ -33,7 +33,7 @@ export function pointText({ how, ok, why, refused }, { by, checked, finishing, a
   return `Not proven: ${reason}.${busy ? ` ${worker} goes on by itself.` : ''}`;
 }
 
-export function doneParts({ h, icon, button, api, attempt, answer }) {
+export function doneParts({ h, icon, button, api, attempt, effort, answer }) {
   const mark = state => h('span', { class: `projects-done-mark is-${state}`, 'aria-hidden': 'true' },
     icon({ done: 'check', failed: 'cross', back: 'sentBack', open: 'open' }[state], 20));
 
@@ -87,7 +87,7 @@ export function doneParts({ h, icon, button, api, attempt, answer }) {
       ...(buttons ? sections.reverse() : sections));
   }
 
-  function settings(section, project, found, modelSelect, readModel, save) {
+  function settings(section, project, { name: found, model: finder }, modelSelect, readModel, save) {
     const select = modelSelect(project.checker_endpoint_id, project.checker_model === OFF ? '' : project.checker_model,
       found ? `${found} (subscription)` : 'Claude (no subscription is connected)', { 'aria-label': 'Checked by' });
     const off = JSON.stringify(['', OFF]);
@@ -105,9 +105,15 @@ export function doneParts({ h, icon, button, api, attempt, answer }) {
       await save({ checker_endpoint_id, checker_model });
     }));
     look();
+    // Without a choice a local checker answers at once, as before.
+    const { row } = effort.beside(select, project.checker_thinking, {
+      label: 'Effort of the checker', changed: checker_thinking => attempt(() => save({ checker_thinking })),
+      modelOf: () => (select.value ? readModel(select) : [finder?.endpoint_id, finder?.model]),
+      unset: levels => (levels.levels.includes('off') ? 'off' : levels.default),
+    });
     section.replaceChildren(h('h2', {}, 'Finished work'),
       h('div', { class: 'projects-field' }, 'A thread is only done when every point is proven.'),
-      h('label', { class: 'projects-field' }, 'Checked by', select), note);
+      h('div', { class: 'projects-field' }, 'Checked by', row), note);
   }
 
   return { panel, settings };

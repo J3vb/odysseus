@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from src.project_threads import models
 from src.project_threads.models import free_stream
-from src.project_threads.runner import CLOUD_ANSWER_TOKENS, Busy, RunFailed, Runner, ask_model
+from src.project_threads.runner import CLOUD_ANSWER_TOKENS, Busy, RunFailed, Runner, ask_model, quick
 from src.project_threads.store import ACTIVE_STATUSES, ASKING, WAITING
 from src.project_threads.tools import parse_arguments
 
@@ -233,7 +233,7 @@ class Conversation:
         speaker = asyncio.create_task(self._speak(sentences))
         rest, calls = "", []
         try:
-            async for event in ask_model(self._stream, target, messages, TOOLS, f"voice-{self.project_id}", "off", temperature=0.4,
+            async for event in ask_model(self._stream, target, messages, TOOLS, f"voice-{self.project_id}", quick(target), temperature=0.4,
                                          max_tokens=MOST_WORDS_TOKENS if target.is_local else CLOUD_ANSWER_TOKENS):
                 if isinstance(event.get("delta"), str) and not event.get("thinking"):
                     ready, rest = cut_sentences(rest + event["delta"])

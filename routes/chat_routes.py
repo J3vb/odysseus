@@ -31,7 +31,7 @@ from src.agent_loop import (
     _looks_like_workspace_coding_request,
 )
 from src.agent_loop import _normalize_ody_qwen_text_artifacts
-from src import agent_runs
+from src import agent_runs, model_effort
 from src.model_context import estimate_tokens
 from src.context_compactor import (
     apply_compaction_state,
@@ -2284,6 +2284,7 @@ def setup_chat_routes(
         elif session_mode.startswith("effort:"):
             reasoning_effort = session_mode[7:].strip()
         from src.chatgpt_subscription import validate_reasoning_effort
+        asked_effort = reasoning_effort
         reasoning_effort = validate_reasoning_effort(sess.model, reasoning_effort)
         owner = effective_user(request)
         _reconcile_selected_route_from_request(request, sess, session, {
@@ -2293,6 +2294,8 @@ def setup_chat_routes(
         if _clear_orphaned_session_endpoint(sess, owner=owner):
             raise HTTPException(400, "Selected model endpoint was removed. Pick another model in Settings.")
 
+        thinking_mode, reasoning_effort = model_effort.in_chat(
+            sess.endpoint_url, sess.model, asked_effort, thinking_mode, reasoning_effort)
         # Empty model + live endpoint = setup race (Issue #587). Repair from
         # the endpoint's cached model list before privilege checks, which
         # otherwise see "" and behave inconsistently with the allowlist.
@@ -2782,6 +2785,7 @@ def setup_chat_routes(
             if reasoning_effort is None and session_mode.startswith("effort:"):
                 reasoning_effort = session_mode[7:].strip()
             from src.chatgpt_subscription import validate_reasoning_effort
+            asked_effort = reasoning_effort
             reasoning_effort = validate_reasoning_effort(sess.model, reasoning_effort)
             if getattr(sess, "temperature_override", None) is not None:
                 temperature_override = float(sess.temperature_override)
@@ -2925,6 +2929,8 @@ def setup_chat_routes(
             from src.model_profiles import supports_user_thinking_toggle
             if not supports_user_thinking_toggle(sess.model):
                 thinking_mode = "off"
+            thinking_mode, reasoning_effort = model_effort.in_chat(
+                sess.endpoint_url, sess.model, asked_effort, thinking_mode, reasoning_effort)
             # Both picker entries point at the same fine-tuned model. Clean
             # harness ownership follows that model, not the endpoint alias;
             # every other model continues through the legacy RAG path.
