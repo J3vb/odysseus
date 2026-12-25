@@ -44,8 +44,13 @@ MIN_FREE_BYTES = 5 * 1024**3
 MAX_ROUNDS = {"main": 20, "thread": 80}
 MAX_OVERVIEW_CHARS = 12_000
 _SAME_CALL_LIMIT = 4
+# The same text before each tool call, while no file changes. First the model hears it, then the thread stops.
+_SAME_TEXT_CHARS, _SAME_TEXT_NOTE, _SAME_TEXT_LIMIT = 40, 3, 10
 _LOOP_NOTE = ("[Note from Odysseus: your previous answer was stopped because it repeated the same text. Go on with the "
               "task from where you were. Do not repeat text, and call a tool as soon as you need one.]")
+_STUCK_NOTE = ("[Note from Odysseus: you wrote the same text {count} times now, and no file changed in between. Do not write it again. When "
+               "you are stuck, do not search for the same thing once more but take another way. When something from the task is not in "
+               "this code, tell the user with ask_user.]")
 _RESTART_NOTE = ("[Note from Odysseus: Odysseus restarted while you worked on this. Your files are kept, but a command or tool that was "
                  "busy did not finish. Look at what is already done, then go on with the task.]")
 MAX_RESTARTS = 3
@@ -122,26 +127,29 @@ def _short(value: str) -> str:
 
 
 async def _events(stream: AsyncIterator[str]) -> AsyncIterator[dict]:
-    """Read the event text of llm_core. An error event raises RunFailed."""
-    async for chunk in stream:
-        is_error = chunk.startswith("event: error")
-        for line in chunk.splitlines():
-            if not line.startswith("data:"):
-                continue
-            body = line[5:].strip()
-            if not body or body == "[DONE]":
-                continue
-            try:
-                data = json.loads(body)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            if is_error or "error" in data:
-                error = str(data.get("error") or data.get("text") or "The model server gave an error")
-                away = data.get("status") in (503, 529) or error in _CUT_OFF
-                raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
-            yield data
+    """Read the event text of llm_core. An error event raises RunFailed.
+
+    The stream is closed at once, because it keeps the model server for itself until then. A new try would wait for it forever."""
+    async with contextlib.aclosing(stream):
+        async for chunk in stream:
+            is_error = chunk.startswith("event: error")
+            for line in chunk.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if not body or body == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(body)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if is_error or "error" in data:
+                    error = str(data.get("error") or data.get("text") or "The model server gave an error")
+                    away = data.get("status") in (503, 529) or error in _CUT_OFF
+                    raise (ModelLooped if "started repeating tokens" in error else ModelAway if away else RunFailed)(error)
+                yield data
 
 
 def ask_model(stream: Callable, target: models.ModelTarget, messages: list[dict], tools: list[dict], session_id: str,
@@ -688,12 +696,19 @@ class Runner:
                 self.store.update_chat(chat["id"], branch=branch, pr_number=0, pr_state="", pr_note="", pr_problem="", pr_head="",
                                        pr_checks="[]", pr_failure="", pr_tries=0, pr_turn=0, pr_approved=0, pr_heard="")
                 chat = self.store.get_chat(chat["id"])
-            await self.pulls.sync_before_copy(project)
+            problem = await self.pulls.sync_before_copy(project)
             start = await asyncio.to_thread(
                 self.git.clone_for_thread, project["repo_path"], project["base_branch"], clone, chat["branch"])
-            self.store.update_chat(chat["id"], base_commit=start, head_commit=start)
+            start, about = await self.pulls.start_newest(project, clone, start, problem)
+            self.store.update_chat(chat["id"], base_commit=start, head_commit=start, code_note=about)
             self.store.log(project["id"], chat["id"], "copy", branch=chat["branch"], commit=start)
         return clone
+
+    async def _look_for_newer_code(self, chat_id: str, folders: list[dict]) -> str:
+        self.live[chat_id]["activity"] = "looking for newer code"
+        names = code_folders.named(folders)
+        notes = {name: await self.pulls.keep_fresh(folder) for name, folder in names.items()}
+        return "\n".join(f"Folder {name}: {about}" if len(names) > 1 else about for name, about in notes.items() if about)
 
     async def _window(self, target: models.ModelTarget) -> int:
         if self._context_window:
@@ -766,6 +781,7 @@ class Runner:
         rules = await asyncio.to_thread(
             code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
         earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
+        code_note = self.store.get_chat(chat_id)["code_note"] if kind == "thread" else "" if on_dashboard else await self._look_for_newer_code(chat_id, folders)
         notes = [_RESTART_NOTE] if again else []
         away_since, tries = 0.0, 0
         # The user sees at once that the server is away. Work that started by itself waits for it.
@@ -793,7 +809,7 @@ class Runner:
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
-                extra += [rules, earlier]
+                extra += [rules, earlier, code_note]
                 if documents:
                     extra.append(library.prompt_part(documents))
                 if len(folders) > 1:
@@ -878,6 +894,14 @@ class Runner:
                     return text
                 empty_answers = 0
                 self.store.add_message(chat_id, "assistant", text, {"tool_calls": calls, **({"reasoning": thoughts} if thoughts else {})})
+                said = " ".join(text.split())
+                if len(said) >= _SAME_TEXT_CHARS:
+                    count = seen[f"said {said}"] = seen.get(f"said {said}", 0) + 1
+                    if count >= _SAME_TEXT_LIMIT:
+                        raise RunFailed(f"The model kept saying the same thing and got no further: \"{said[:200]}\". The work so far is kept. "
+                                        "Say what it has to do in another way, or give a smaller step.")
+                    if count >= _SAME_TEXT_NOTE:
+                        notes = [_STUCK_NOTE.format(count=count)]
             asked = False
             for call in calls:
                 function = call["function"]

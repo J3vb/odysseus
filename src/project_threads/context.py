@@ -148,8 +148,11 @@ def split_moved(stored: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str]] = lambda picture_id: None) -> list[dict]:
-    """Rebuild the conversation. Every tool call gets an answer, also after a stop."""
+    """Rebuild the conversation. Every tool call gets an answer, also after a stop.
+
+    A text that the model wrote before more than one tool call stays only the first time, else it copies itself again and again."""
     result: list[dict] = []
+    said: set[str] = set()
     open_calls: list[str] = []
     waiting: list[dict] = []
 
@@ -206,9 +209,12 @@ def to_model_messages(stored: Iterable[dict], show: Callable[[str], Optional[str
             if meta.get("from") == "project":
                 source = FROM_ANSWER if meta["answer"] else FROM_DASHBOARD if meta["project"].get("is_dashboard") else FROM_PROJECT
                 entry["content"] = source.format(name=meta["project"]["name"]) + "\n" + message["content"]
+            if role == "user":
+                said.clear()
             if meta.get("tool_calls"):
                 entry["tool_calls"] = meta["tool_calls"]
-                entry["content"] = message["content"] or None
+                entry["content"] = None if message["content"] in said else message["content"] or None
+                said.add(message["content"])
                 if meta.get("reasoning"):
                     entry["reasoning_content"] = meta["reasoning"]
                 open_calls.extend(call["id"] for call in meta["tool_calls"])

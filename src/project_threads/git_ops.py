@@ -63,6 +63,8 @@ def remove_folder(path: str) -> None:
 class OutOfStep(GitError):
     """The code folder has work that GitHub does not have. The user can solve this in the project."""
 
+    is_ahead = False  # it also has everything that GitHub has
+
 
 class MergeConflict(GitError):
     def __init__(self, files: list[str]) -> None:
@@ -193,6 +195,13 @@ class Git:
             return start
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
+
+    def start_from(self, clone: str, commit: str) -> None:
+        """Move a new copy, in which nothing is done yet, to another commit."""
+        self.run(clone, "reset", "-q", "--hard", commit)
+
+    def last_change(self, repo: str, branch: str) -> str:
+        return self.out(repo, "log", "-1", "--format=%cs", f"refs/heads/{branch}")
 
     def show_git(self, clone: str, base_commit: str) -> None:
         """Put a small git folder in a thread's copy, for its own commands to use and to change.
@@ -451,7 +460,9 @@ class Git:
         if new == old:
             return new
         if self.is_ancestor(repo, new, old):
-            raise OutOfStep(f"{branch} in your code folder has commits that are not on GitHub yet.")
+            problem = OutOfStep(f"{branch} in your code folder has commits that are not on GitHub yet.")
+            problem.is_ahead = True
+            raise problem
         if not self.is_ancestor(repo, old, new):
             raise OutOfStep(f"{branch} in your code folder and on GitHub each have their own commits.")
         folders = self._checked_out_in(repo, branch)

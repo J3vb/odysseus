@@ -7,6 +7,7 @@ import logging
 import time
 from typing import Callable, Optional
 
+from . import code_age
 from .git_ops import GitError, MergeConflict, OutOfStep
 from .github import Github, GithubError, shorten_log
 from .store import OPEN_STATUSES, find_secret, redact
@@ -29,6 +30,9 @@ NO_TESTS_S = 180
 MAX_WAIT_S = 90 * 60
 BUSY_POLL_S = 30
 QUIET_POLL_S = 90
+# The main chat reads the code folder itself. It looks for newer code when the last time is this long ago, and does not wait
+# longer than this for GitHub.
+FRESH_S, FRESH_WAIT_S = 300, 15
 MAX_BODY_CHARS = 4000
 MAX_COMMENTS = 10
 MAX_COMMENT_CHARS = 2000
@@ -73,6 +77,8 @@ class PullRequests:
         self._look_now = asyncio.Event()
         self._jobs: dict[tuple, list] = {}
         self._read: dict[str, str] = {}
+        self._synced: dict[tuple[str, str], tuple[float, Optional[Exception]]] = {}
+        self._syncing: set[asyncio.Task] = set()
 
     # The connection
 
@@ -135,7 +141,9 @@ class PullRequests:
     async def shutdown(self) -> None:
         if self._watcher and not self._watcher.done():
             self._watcher.cancel()
-            await asyncio.wait({self._watcher}, timeout=10)
+        busy = {task for task in (self._watcher, *self._syncing) if task and not task.done()}
+        if busy:
+            await asyncio.wait(busy, timeout=10)
 
     async def _watch(self) -> None:
         while chats := self._store.watched_pulls():
@@ -456,24 +464,60 @@ class PullRequests:
 
     async def _sync(self, project: dict) -> None:
         """Bring the user's own folder up to date. Work that is not on GitHub is left alone."""
-        github = self._client(project)
+        github, place = self._client(project), (project["repo_path"], project["base_branch"])
         try:
-            await asyncio.to_thread(self._git.update_from_github, project["repo_path"], project["base_branch"],
-                                    github.git_url, github.git_config())
+            await asyncio.to_thread(self._git.update_from_github, *place, github.git_url, github.git_config())
+            self._synced[place] = time.monotonic(), None
         except GitError as exc:
             self._store.log(project["id"], "", "github", ok=False, error=redact(str(exc)))
-            raise type(exc)(f"{_NOT_UP_TO_DATE} {exc}") from exc
+            problem = type(exc)(f"{_NOT_UP_TO_DATE} {redact(str(exc))}")
+            if isinstance(problem, OutOfStep):
+                problem.is_ahead = exc.is_ahead
+            self._synced[place] = time.monotonic(), problem
+            raise problem from exc
 
-    async def sync_before_copy(self, project: dict) -> None:
-        """A new thread starts from the newest code when that is possible."""
-        if not project["github_repo"] or self.client(project) is None:
-            return
+    async def sync_before_copy(self, project: dict) -> Optional[Exception]:
+        """Bring the code folder up to date before someone reads it. Returns what stands in the way."""
+        if not project["github_repo"]:
+            return None
+        if self.client(project) is None:
+            return GithubError("You are not signed in to GitHub in the settings of Odysseus.", 401)
         async with self._runner.lock(project):
             try:
                 await self._sync(project)
                 self._note(project, "")
+                return None
             except (GithubError, GitError) as exc:
                 self._tell(project, exc)
+                return exc
+
+    async def start_newest(self, project: dict, clone: str, start: str, problem: Optional[Exception]) -> tuple[str, str]:
+        """A new copy can have the newest code, also when the code folder cannot. Returns the commit from which the thread
+        starts, and what its model has to know about the code."""
+        git = self._git
+        if isinstance(problem, GitError) and not code_age.has_newest(problem):
+            github = self._client(project)
+            try:
+                newest = await asyncio.to_thread(git.fetch_commit, clone, github.git_url, github.git_config(), project["base_branch"])
+                is_behind = await asyncio.to_thread(git.is_ancestor, clone, start, newest)
+                await asyncio.to_thread(git.start_from, clone, newest)
+                return newest, "" if is_behind else code_age.LEFT_OUT
+            except GitError as exc:
+                logger.info("Could not get the newest code for a thread: %s", redact(str(exc)))
+        return start, await asyncio.to_thread(code_age.note, git, project, problem)
+
+    async def keep_fresh(self, project: dict) -> str:
+        """For the main chat, which reads the code folder itself. Returns what its model has to know about the code."""
+        when, problem = self._synced.get((project["repo_path"], project["base_branch"]), (0.0, None))
+        lock = self._runner.lock(project)
+        if project["github_repo"] and not lock.locked() and (not when or time.monotonic() - when > FRESH_S):
+            look = asyncio.create_task(self.sync_before_copy(project))
+            self._syncing.add(look)
+            look.add_done_callback(self._syncing.discard)
+            await asyncio.wait({look}, timeout=FRESH_WAIT_S)
+            problem = look.result() if look.done() else GithubError("GitHub did not answer in time.")
+        about = await asyncio.to_thread(code_age.note, self._git, project, problem)
+        return about + code_age.THREADS_HAVE_IT if about and isinstance(problem, OutOfStep) else about
 
     # The code folder and GitHub are out of step
 

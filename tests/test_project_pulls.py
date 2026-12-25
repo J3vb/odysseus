@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import httpx
@@ -441,6 +442,90 @@ async def test_uncommitted_work_in_the_code_folder_is_left_alone(world):
     git(repo, "checkout", "-q", "app.py")
     await runner.pulls.sync_before_copy(project)
     assert (repo / "a.txt").exists() and not runner.store.get_project(project["id"])["github_note"]
+
+
+def on_github(github, tmp_path, name, text="new\n"):
+    """Someone else sends a change to GitHub."""
+    other = tmp_path / f"other-{name}"
+    git(tmp_path, "clone", "-q", "-b", "custom", github.folder, str(other))
+    own_commit(other, name, text)
+    git(other, "push", "-q", "origin", "custom")
+
+
+def system_text(fake, kind):
+    return next(messages for asked, messages, _ in reversed(fake.requests) if asked == kind)[0]["content"]
+
+
+async def test_a_thread_has_the_newest_code_when_the_folder_cannot_follow(world, tmp_path):
+    runner, _, fake, github, repo = world
+    project = await linked(world)
+    on_github(github, tmp_path, "progress.js")
+    (repo / "app.py").write_text("busy, and not committed\n")
+    chat = await work(world, project, "Change it", call("edit_file", path="progress.js", old_text="new", new_text="newer"))
+    assert chat["pr_state"] == "testing" and "can be old" not in system_text(fake, "thread")
+    assert (repo / "app.py").read_text().startswith("busy") and not (repo / "progress.js").exists()
+    git(repo, "checkout", "-q", "app.py")
+    own_commit(repo)
+    chat = await work(world, project, "Once more", call("edit_file", path="progress.js", old_text="new", new_text="newest"))
+    assert chat["pr_state"] == "testing" and "also has commits that are not on GitHub" in system_text(fake, "thread")
+    assert git(github.folder, "diff", "--name-only", "custom", chat["branch"]) == "progress.js"
+    assert runner.store.get_project(project["id"])["github_problem"] == "folder" and (repo / "private.txt").exists()
+
+
+async def test_a_thread_knows_when_its_code_can_be_old(world, monkeypatch):
+    runner, _, fake, _, repo = world
+    project = await linked(world)
+    await work(world, project, "Look", answer="Nothing to do")
+    assert "can be old" not in system_text(fake, "thread")
+
+    def offline(*args):
+        raise GitError("Could not resolve host")
+
+    monkeypatch.setattr(runner.git, "fetch_commit", offline)
+    chat = await work(world, project, "Look again", answer="Nothing to do")
+    today = git(repo, "log", "-1", "--format=%cs")
+    assert "can be old" in chat["code_note"] and "Could not resolve host" in chat["code_note"] and today in chat["code_note"]
+    assert chat["code_note"] in system_text(fake, "thread")
+    runner.store.update_code(project, github_repo="")
+    assert not (await work(world, runner.store.get_project(project["id"]), "Only here", answer="Ok"))["code_note"]
+    git(repo, "remote", "add", "origin", "https://github.com/me/code")
+    assert "not linked to GitHub" in (await work(world, runner.store.get_project(project["id"]), "Not linked", answer="Ok"))["code_note"]
+
+
+async def test_the_main_chat_reads_the_newest_code(world, tmp_path, monkeypatch):
+    runner, _, fake, github, repo = world
+    project = await linked(world)
+    main = runner.store.main_chat(project["id"])["id"]
+    fetched, fetch = [], runner.git.fetch_commit
+    monkeypatch.setattr(runner.git, "fetch_commit", lambda *args: fetched.append(args) or fetch(*args))
+
+    async def ask():
+        fake.script["main"] = [[{"delta": "Fine"}]]
+        runner.send(main, "How long does it take?")
+        await settle(runner)
+        return system_text(fake, "main")
+
+    on_github(github, tmp_path, "progress.js")
+    assert "can be old" not in await ask() and (repo / "progress.js").exists()
+    on_github(github, tmp_path, "more.js")
+    await ask()
+    assert len(fetched) == 1 and not (repo / "more.js").exists()  # not before every answer
+    monkeypatch.setattr(pulls, "FRESH_S", 0)
+    own_commit(repo)
+    text = await ask()
+    assert "each have their own commits" in text and "A new thread does get the newest code" in text
+    monkeypatch.setattr(pulls, "FRESH_WAIT_S", 0.1)
+    monkeypatch.setattr(runner.git, "fetch_commit", lambda *args: time.sleep(1) or fetch(*args))
+    assert "did not answer in time" in await ask()
+    await asyncio.wait(runner.pulls._syncing)
+
+
+async def test_own_commits_on_top_of_the_newest_code_are_not_old(world):
+    runner, _, fake, _, repo = world
+    project = await linked(world)
+    own_commit(repo)
+    chat = await work(world, project, "Read it", answer="Ok")
+    assert not chat["code_note"] and chat["base_commit"] == git(repo, "rev-parse", "HEAD")
 
 
 async def test_changes_on_github_are_noticed(world):
