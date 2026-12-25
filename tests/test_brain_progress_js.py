@@ -21,8 +21,80 @@ def test_the_time_text_follows_the_rounds():
     assert progress("[1, 2, 3, 5].map(examTimeText)") == [
         "It takes about 9 hours with one round.",
         "It takes about 18 hours with two rounds.",
-        "It takes many hours, probably several nights with 3 rounds.",
-        "It takes many hours, probably several nights with 5 rounds.",
+        "It takes about 26 hours with 3 rounds.",
+        "It takes about 44 hours with 5 rounds.",
+    ]
+
+
+# A small stand-in for the browser, enough for h() and ProgressTab to build the form.
+DOM = """
+class El {
+  constructor(tag) { this.tagName = tag; this.children = []; this._listeners = {}; this._text = ''; this._attrs = {}; }
+  addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+  fire(type) { (this._listeners[type] || []).forEach(fn => fn({ target: this })); }
+  append(...kids) { kids.flat().forEach(kid => this.children.push(kid)); }
+  replaceChildren(...kids) { this.children = []; this._text = ''; this.append(...kids); }
+  set textContent(value) { this._text = String(value ?? ''); this.children = []; }
+  get textContent() { return this._text + this.children.map(kid => (typeof kid === 'string' ? kid : kid.textContent)).join(''); }
+  setAttribute(name, value) { this._attrs[name] = String(value); }
+  contains() { return false; }
+  querySelector(selector) {
+    const key = selector.match(/\\[data-key="([^"]+)"\\]/)[1];
+    const visit = node => {
+      if (node._attrs['data-key'] === key) return node;
+      for (const kid of node.children) {
+        if (typeof kid !== 'string') { const found = visit(kid); if (found) return found; }
+      }
+      return null;
+    };
+    return visit(this);
+  }
+}
+const document = { createElement: tag => new El(tag), activeElement: null };
+const uiModule = { showError() {} };
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat().filter(kid => kid !== null && kid !== undefined && kid !== false && kid !== ''));
+  return node;
+}
+const button = (label, onclick, options = {}) => h('button', { ...options, onclick }, label);
+"""
+
+SCREEN = """
+const body = new El('div');
+const tab = new ProgressTab(body);
+tab.data = { exam: null, models: ['local-model'], model: 'local-model', rounds: 1, max_rounds: 5, has_projects: true, basis: 'old' };
+tab.draw();
+const timeText = () => body.querySelector('[data-key="exam-time"]').textContent;
+const seen = [timeText()];
+const rounds = body.querySelector('[data-key="rounds"]');
+for (const value of ['2', '3', '5']) {
+  rounds.value = value;
+  rounds.fire('change');
+  seen.push(timeText());
+}
+console.log(JSON.stringify(seen));
+"""
+
+
+def progress_screen():
+    lines = SOURCE.read_text(encoding="utf-8").replace("export ", "").splitlines()
+    source = "\n".join(line for line in lines if not line.startswith("import "))
+    return run(f"const window = {{ location: {{ origin: '' }} }};\n{DOM}\n{source}\n{SCREEN}")
+
+
+def test_the_time_text_on_screen_follows_the_rounds_chosen():
+    assert progress_screen() == [
+        "It takes about 9 hours with one round.",
+        "It takes about 18 hours with two rounds.",
+        "It takes about 26 hours with 3 rounds.",
+        "It takes about 44 hours with 5 rounds.",
     ]
 
 
