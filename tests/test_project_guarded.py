@@ -52,6 +52,32 @@ def test_a_weaker_test_waits(change, name, text):
     assert change(FILES, {name: text}) == f"It changes tests that were there already, in {name}"
 
 
+OLD_TEST = FILES["tests/test_app.py"]
+
+
+@pytest.mark.parametrize("text", [
+    OLD_TEST + "\n\ndef test_one():\n    assert True\n",
+    OLD_TEST + "\n\n@pytest.fixture(autouse=True)\ndef calm(monkeypatch):\n    monkeypatch.setattr('app.one', lambda: 1)\n",
+    OLD_TEST + "\n\ndef one():\n    return 1\n",
+    OLD_TEST + "\n\ntest_one = None\n",
+    OLD_TEST + "\n\ndel test_one\n",
+    OLD_TEST + "\n\nfrom other import *\n",
+    OLD_TEST + "\n\ndef pytest_generate_tests(metafunc):\n    pass\n",
+    OLD_TEST.replace("    assert", "    return\n    assert"),
+    OLD_TEST + "\n\ndef broken(\n"])
+def test_new_lines_that_can_change_an_old_test_wait(change, text):
+    assert change(FILES, {"tests/test_app.py": text}) == "It changes tests that were there already, in tests/test_app.py"
+
+
+def test_new_tests_with_their_own_names_go_on(change):
+    text = "import json\n" + OLD_TEST + "\n\nROWS = [1, 2]\n\n\ndef helper():\n    return json.dumps(ROWS)\n\n\ndef test_two():\n    assert helper()\n"
+    assert change(FILES, {"tests/test_app.py": text}) == ""
+
+
+def test_more_in_a_test_file_that_is_not_python_waits(change):
+    assert "web/app.spec.js" in change(FILES, {"web/app.spec.js": FILES["web/app.spec.js"] + "beforeEach(() => fake());\n"})
+
+
 def test_a_test_with_a_name_that_no_longer_runs_waits(change):
     assert "tests/test_app.py" in change(FILES, {}, [("tests/test_app.py", "tests/old_app.py")])
 
@@ -87,10 +113,11 @@ def test_the_guarded_files_exist():
     """A file that got another name would silently lose its guard."""
     folder = ROOT / "src" / "project_threads"
     names = {"basis", "box_server", "commands", "done_check", "exam", "exam_runner", "git_ops", "github", "github_login", "guarded", "home",
-             "home_gate", "models", "own_settings", "pulls", "runner", "tools"}
+             "home_gate", "models", "own_settings", "pulls", "runner", "store", "connections", "web", "tools"}
     paths = [folder / f"{name}.py" for name in names] + [ROOT / name for name in (
         "routes/project_thread_routes.py", "routes/odysseus_update_routes.py", "routes/auth_routes.py", "scripts/odysseus_update.py",
-        "scripts/companion_updates.py", "core/auth.py", "src/api_key_manager.py", "src/secret_storage.py", "src/claude_code/client.py",
+        "scripts/companion_updates.py", "scripts/companion_models.py", "scripts/laptop_meter.py", "app.py", "src/llm_core.py",
+        "src/path_confinement.py", "core/auth.py", "src/api_key_manager.py", "src/secret_storage.py", "src/claude_code/client.py",
         "Dockerfile", "docker-compose.yml", "docker-compose.override.yml")]
     for path in paths:
         assert path.is_file() and _CORE.fullmatch(path.relative_to(ROOT).as_posix()), path

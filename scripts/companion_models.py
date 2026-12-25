@@ -226,6 +226,9 @@ class Library:
                 options["ctx-size"] = entry["context"]
                 if entry["need"]["drafts"]:
                     options["spec-type"] = "draft-mtp"
+                    # llama.cpp guesses 3 words ahead by itself. For Qwen4 that is slower than 2:
+                    # https://unsloth.ai/docs/models/qwen4
+                    options["spec-draft-n-max"] = 2
             except (OSError, ValueError, TypeError):
                 options["ctx-size"] = CONTEXTS[-1]
             options.update(entry.get("options", {}))

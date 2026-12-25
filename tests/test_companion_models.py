@@ -328,6 +328,19 @@ def test_presets_name_every_ready_model(models):
     assert "ctx-size = 131072" in presets
 
 
+def test_a_model_that_drafts_guesses_two_words_ahead(models):
+    have(models, "A")
+    have(models, "B")
+    have(models, "C", options={"spec-draft-n-max": "1"})
+    for name in ("B", "C"):
+        write_gguf(models.library.folder / name / f"{name}.gguf", GB, llama__nextn_predict_layers=1)
+    models._write_presets()
+    plain, two, own = models.server.presets.read_text().split("\n\n")[:3]
+    assert "spec-" not in plain
+    assert "spec-type = draft-mtp\nspec-draft-n-max = 2" in two
+    assert "spec-draft-n-max = 1" in own and own.count("n-max") == 1
+
+
 def test_hermes_model_is_linked_with_its_settings(models):
     shelf = models.hermes / "models"
     for name in (f"{QWEN}-00001-of-00002.gguf", f"{QWEN}-00002-of-00002.gguf"):

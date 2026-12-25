@@ -10,6 +10,8 @@ corrupting — its arguments) and must preserve extra_content per call.
 import json
 import asyncio
 
+import pytest
+
 from src import llm_core
 
 
@@ -412,3 +414,29 @@ def test_null_arguments_delta_does_not_drop_sibling_calls(monkeypatch):
     events = _drive(monkeypatch, lines, model="gpt-4o-test")
     calls = next(e["calls"] for e in events if e.get("type") == "tool_calls")
     assert sorted(c["name"] for c in calls) == ["first", "second"], calls
+
+
+def _writing(text, size=40):
+    call = {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "write_file", "arguments": ""}}]}
+    parts = [{"tool_calls": [{"index": 0, "function": {"arguments": text[at:at + size]}}]} for at in range(0, len(text), size)]
+    return [_sse(call), *map(_sse, parts), "data: [DONE]"]
+
+
+@pytest.mark.parametrize("block", ['{\\"name\\": \\"alpha\\"},\\n', "x = compute(1, 2)\\n" * 3 + "y = 4\\n" * 40, "-"])
+def test_a_file_that_repeats_itself_is_stopped(monkeypatch, block):
+    text = '{"path": "a.json", "content": "start\\n' + block * (40_000 // len(block))
+    chunks = _writing(text)
+    events = _drive(monkeypatch, chunks, model="qwen4")
+    assert [event for event in events if "started repeating tokens" in event.get("error", "")]
+    assert not [event for event in events if event.get("type") == "tool_calls"]
+
+
+@pytest.mark.parametrize("content", [
+    "\\n".join(f"    ('row {number}', {number * 7}, True)," for number in range(800)),
+    "=" * 200 + "\\ntitle\\n" + "=" * 200,
+    "\\n".join(f"def test_{number}():\\n    assert run(1) == 1\\n    assert run(1) == 1\\n" for number in range(200)),
+    "0, 0, 0, 0,\\n" * 100])
+def test_a_file_with_rows_that_look_alike_is_fine(monkeypatch, content):
+    events = _drive(monkeypatch, _writing('{"path": "a.py", "content": "' + content + '"}'), model="qwen4")
+    assert not [event for event in events if "error" in event]
+    assert content in next(event for event in events if event.get("type") == "tool_calls")["calls"][0]["arguments"]
