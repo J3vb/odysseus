@@ -154,6 +154,21 @@ def test_time_left(tmp_path):
     ]
 
 
+def test_a_loaded_model_says_what_it_got(tmp_path):
+    models = [
+        {"slots": {"count": 4, "context": 262144}, "cache": {"mb": 8192, "checkpoints": 32, "most": True}},
+        {"slots": {"count": 1, "context": 65536}, "cache": {"mb": 2048, "checkpoints": 8, "most": False}},
+        {"slots": None, "cache": None},
+        {},
+    ]
+    assert run(tmp_path, f"{json.dumps(models)}.map(laptop.memoryOf)") == [
+        "4 slots, up to 262k context each \u00b7 keeps 8.0 GB of older chats, 32 checkpoints per chat",
+        "1 slot, up to 65k context each \u00b7 keeps 2.0 GB of older chats, 8 checkpoints per chat (less, because memory was short)",
+        "",
+        "",
+    ]
+
+
 def test_context_button_says_what_runs_and_what_waits(tmp_path):
     base = {"id": "A", "status": "loaded", "context": 262144, "chosen": 0, "again": False, "contexts": [{"size": 65536}]}
     models = [

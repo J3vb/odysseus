@@ -89,6 +89,10 @@ class FakeServer:
     def reload(self):
         self.calls.append(("reload",))
 
+    def slots(self, name):
+        self.calls.append(("slots", name))
+        return {"count": 4, "context": 262144}
+
     def load(self, name):
         self.loaded.append(name)
 
@@ -107,6 +111,7 @@ def models(tmp_path):
         tmp_path / "hermes",
         server,
         lambda: 40 * GB - sum(sizes(made, name) for name in server.loaded),
+        lambda: 30 * GB,
     )
     engine(made, 100)
     made.engine.gpu_free = lambda build: 110000
@@ -339,6 +344,82 @@ def test_a_model_that_drafts_guesses_two_words_ahead(models):
     assert "spec-" not in plain
     assert "spec-type = draft-mtp\nspec-draft-n-max = 2" in two
     assert "spec-draft-n-max = 1" in own and own.count("n-max") == 1
+
+
+def cache_lines(models):
+    return [line for line in models.server.presets.read_text().splitlines() if line.startswith(("cache-ram", "ctx-ch"))]
+
+
+@pytest.mark.parametrize(
+    "room, size", [(100, 8192), (16, 8192), (15.9, 6144), (8, 4096), (7.9, 2048), (0, 2048), (-5, 2048)]
+)
+def test_old_conversations_get_less_when_memory_is_short(room, size):
+    assert companion.cache_size(room * GB) == size
+
+
+def test_a_model_keeps_what_llama_cpp_keeps_by_itself_when_there_is_room(models):
+    have(models, "A", 2 * GB)
+    models.handle({"action": "load", "model": "A"})
+    assert cache_lines(models) == ["cache-ram = 8192", "ctx-checkpoints = 32"]
+    assert shown(models)["cache"] == {"mb": 8192, "checkpoints": 32, "most": True}
+
+
+def test_short_normal_memory_falls_back_to_the_old_limit(models):
+    models._ram = lambda: 5 * GB
+    have(models, "A", 2 * GB)
+    models.handle({"action": "load", "model": "A"})
+    assert cache_lines(models) == ["cache-ram = 2048", "ctx-checkpoints = 8"]
+    assert shown(models)["cache"] == {"mb": 2048, "checkpoints": 8, "most": False}
+
+
+def test_place_for_another_model_stays_free(models):
+    have(models, "A", 2 * GB)
+    need = {"resident": 14 * GB, "per_token": 1000, "longest": 8192, "drafts": False}
+    have(models, "B", need=need)
+    models.handle({"action": "load", "model": "A"})
+    assert shown(models)["cache"]["mb"] == 4096
+
+
+def test_a_model_that_is_loaded_keeps_its_cache_until_it_loads_again(models):
+    have(models, "A", 2 * GB)
+    models.server.running, models.server.loaded = True, ["A"]  # by a version that did not write it down
+    models._renew()
+    assert cache_lines(models) == ["cache-ram = 2048", "ctx-checkpoints = 8"]
+    models.handle({"action": "reload", "model": "A"})
+    assert cache_lines(models) == ["cache-ram = 8192", "ctx-checkpoints = 32"]
+
+
+def test_slots_are_asked_once_for_each_load(models):
+    have(models, "A")
+    assert shown(models)["slots"] is None
+    models.handle({"action": "load", "model": "A"})
+    assert shown(models)["slots"] == shown(models)["slots"] == {"count": 4, "context": 262144}
+    assert models.server.calls.count(("slots", "A")) == 1
+    models.server.loaded, models.server.asleep = [], ["A"]
+    assert shown(models)["slots"]["count"] == 4 and models.server.calls.count(("slots", "A")) == 1
+    models.handle({"action": "unload", "model": "A"})
+    assert shown(models)["slots"] is None
+
+
+def test_slots_without_an_answer_are_not_asked_for_ever(models, monkeypatch):
+    have(models, "A")
+    asked = []
+    monkeypatch.setattr(models.server, "slots", asked.append)
+    models.handle({"action": "load", "model": "A"})
+    for _ in range(20):
+        assert shown(models)["slots"] is None
+    assert len(asked) == companion.SLOT_TRIES
+
+
+def test_slots_are_read_from_the_server_and_never_load_a_model(tmp_path, monkeypatch):
+    server = companion.Server(tmp_path, None, "key")
+    asked = []
+    monkeypatch.setattr(server, "_call", lambda path: asked.append(path) or [{"id": 0, "n_ctx": 65536}, {"id": 1, "n_ctx": 65536}])
+    assert server.slots("A.1 b") == {"count": 2, "context": 65536}
+    assert asked == ["/slots?model=A.1%20b&autoload=false"]
+    for answer in ([], [{}], {"error": 1}):
+        monkeypatch.setattr(server, "_call", lambda path, answer=answer: answer)
+        assert server.slots("A") is None
 
 
 def test_hermes_model_is_linked_with_its_settings(models):

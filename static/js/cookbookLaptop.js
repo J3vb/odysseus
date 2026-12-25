@@ -166,6 +166,14 @@ export function contextOf(model) {
   return { label, note, again: Boolean(again) };
 }
 
+// What a model got when it was loaded: its conversations at the same time, and what it remembers of the older ones.
+export function memoryOf({ slots, cache }) {
+  const parts = [];
+  if (slots) parts.push(`${slots.count} ${slots.count === 1 ? 'slot' : 'slots'}, up to ${tokens(slots.context)} context each`);
+  if (cache) parts.push(`keeps ${size(cache.mb * 1024 ** 2)} of older chats, ${cache.checkpoints} checkpoints per chat${cache.most ? '' : ' (less, because memory was short)'}`);
+  return parts.join(' \u00B7 ');
+}
+
 function contextMenu(anchor) {
   const model = state?.models.find((item) => item.id === anchor.dataset.model);
   if (!model?.contexts?.length) return;
@@ -236,9 +244,11 @@ function modelRow(model) {
     buttons = button('context-menu', `<span class="lm-soft">Context</span> ${context.label} <span class="lm-soft" aria-hidden="true">\u2304</span>`, id, ' aria-haspopup="menu"') + buttons;
     if (context.note) again = `<span class="lm-again lm-meta"><span>${context.note}</span>${context.again ? button('reload', 'Load again', id) : ''}</span>`;
   }
+  const got = memoryOf(model);
+  const memory = got ? `<span class="lm-meta lm-got">${got}</span>` : '';
   const error = status !== 'failed' && model.error ? `<span class="lm-problem">${esc(model.error)}</span>` : '';
   return `<li><span class="lm-name">${swatch}${esc(id)}${tag}</span><span class="lm-actions">${buttons}</span>`
-    + `<span class="lm-meta">${parts.join(' \u00B7 ')}${error}</span>${again}${bar}</li>`;
+    + `<span class="lm-meta">${parts.join(' \u00B7 ')}${error}</span>${memory}${again}${bar}</li>`;
 }
 
 function memoryCard() {
