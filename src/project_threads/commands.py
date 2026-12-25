@@ -45,6 +45,7 @@ _ONLY_LOOKING = LOOKING | {"test", "[", "find", "diff", "cmp", "stat", "file", "
 _BETWEEN = frozenset({"&&", "||", ";", "|"})
 _RUNNERS = {"npm": 2, "pnpm": 2, "yarn": 2, "npx": 2, "git": 2, "cargo": 2, "go": 2, "make": 2, "dotnet": 2,
             "pytest": 1, "ruff": 1, "mypy": 1}
+_NOT_INSTALLED = re.compile(r"(?:line \d+: |^)([\w.+-]+): command not found|python[\d.]*: No module named ([\w-]+)$", re.MULTILINE)
 _COLORS = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _STOPPED = {
     "time": "It took longer than {minutes} minutes, so it was stopped.",
@@ -342,6 +343,11 @@ class Commands:
 
     async def _run(self, chat: dict, command: str, box: str, minutes: int) -> tuple[str, bool]:
         text, code = await self._run_in(chat, command, box, minutes)
+        missing = list(dict.fromkeys(name for pair in _NOT_INSTALLED.findall(text) for name in pair if name))
+        if missing:
+            text += (f"\n[Odysseus: not installed here: {', '.join(missing[:5])}. Do without, or install it with internet=true, such as "
+                     "with pip or npm. It then stays for this thread only. When a note of this project says that it is there, correct "
+                     "that note with remember and replaces.]")
         return text, code == 0
 
     async def _run_in(self, chat: dict, command: str, box: str, minutes: int, place: str = "") -> tuple[str, Optional[int]]:

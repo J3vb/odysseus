@@ -36,7 +36,8 @@ def clean_note(text: object, known_secrets: tuple[str, ...] = ()) -> str:
     if not note:
         raise ToolError("The note is empty")
     if len(note) > MAX_NOTE_CHARS:
-        raise ToolError(f"A note can have {MAX_NOTE_CHARS} characters at most")
+        raise ToolError(f"This note has {len(note)} characters, and {MAX_NOTE_CHARS} is the most. Make it at least "
+                        f"{len(note) - MAX_NOTE_CHARS} characters shorter, or save two notes.")
     if find_secret(note, known_secrets):
         raise ToolError("Passwords and keys do not belong in the memory")
     return note

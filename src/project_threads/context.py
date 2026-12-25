@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Callable, Iterable, Optional
 
 from src.model_context import estimate_text_tokens, estimate_tokens
@@ -14,6 +15,7 @@ _DROPPED_TOGETHER = 6
 _SHORT = 300
 PICTURE_TOKENS = 2_100
 MAX_PICTURES = 4
+_REMOVED = re.compile(r"\s*\[removed, \d+ characters\]\s*")
 _WHERE_FROM = {"read_project_file": "[From the project files.]", "make_pictures": "[What you just made. This is not a message from the user.]"}
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
@@ -241,6 +243,13 @@ def _shorten(message: dict) -> dict:
             calls.append({**call, "function": function})
         return {**message, "tool_calls": calls}
     return message
+
+
+def has_removed_text(value) -> bool:
+    """If a model copied the mark of _shorten out of an older call of itself, in the place of a real text."""
+    if isinstance(value, str):
+        return bool(_REMOVED.fullmatch(value))
+    return any(map(has_removed_text, value.values() if isinstance(value, dict) else value)) if isinstance(value, (dict, list)) else False
 
 
 def _without_thoughts(message: dict) -> dict:

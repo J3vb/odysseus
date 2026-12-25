@@ -1456,3 +1456,31 @@ def test_api_create_project_thread_and_merge(client, repo):
     assert api.post(f"{base}/chats/{thread['id']}/merge", json={"head_commit": head}).status_code == 200
     with open(os.path.join(project["repo_path"], "a.txt")) as handle:
         assert handle.read() == "hello\n"
+
+
+async def test_a_mark_for_left_out_text_is_never_a_task(setup):
+    """The main chat sees its older call shortened, and once started a thread with that mark as the whole task."""
+    from src.project_threads import context
+
+    old = {"role": "assistant", "content": None, "tool_calls": [call("start_thread", title="Fix", task="Look at the button. " * 76)["calls"][0]]}
+    old["tool_calls"][0] = {"id": "a", "type": "function", "function": {key: old["tool_calls"][0][key] for key in ("name", "arguments")}}
+    copied = json.loads(context._shorten(old)["tool_calls"][0]["function"]["arguments"])
+    assert copied == {"title": "Fix", "task": "[removed, 1520 characters]"}
+
+    runner, project, fake = setup
+    fake.script["main"] = [
+        [call("start_thread", **copied)], [call("suggest_threads", threads=[{"title": "Fix", "why": "x", "task": copied["task"]}])],
+        [{"delta": "I look it up"}]]
+    main = runner.store.main_chat(project["id"])["id"]
+    runner.send(main, "Do it once more")
+    await settle(runner)
+    answers = [message for message in runner.store.list_messages(main) if message["role"] == "tool"]
+    assert [message["meta"]["ok"] for message in answers] == [False, False]
+    assert "Write the whole text yourself" in answers[0]["content"]
+    assert len(runner.store.list_chats(project["id"])) == 1
+    assert not context.has_removed_text({"task": "Repair the text [removed, 5 characters] in context.py", "minutes": 3, "on": None})
+
+
+def test_a_note_that_is_too_long_says_how_much():
+    with pytest.raises(ToolError, match="412 characters, and 300 is the most.*112 characters shorter"):
+        memory.clean_note("x" * 412)

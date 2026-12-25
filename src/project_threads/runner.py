@@ -1098,6 +1098,9 @@ class Runner:
         started = time.monotonic()
         try:
             arguments = parse_arguments(function["arguments"])
+            if context.has_removed_text(arguments):
+                raise ToolError("\"[removed, ... characters]\" is not a text. It only marks where Odysseus left out a long text of an "
+                                "older step. Write the whole text yourself, and look it up again first when you need to.")
             on_dashboard = bool(project["is_dashboard"])
             if chat["kind"] == "main":
                 self.news.check(name, self.last_from_user(chat["id"]))

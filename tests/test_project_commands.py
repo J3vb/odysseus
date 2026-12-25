@@ -396,6 +396,10 @@ async def test_a_failure_shows_behind_a_pipe(thread, places):
              "ended early", False)):
         text, passed = await runner.commands._run(chat, command, "offline", 1)
         assert text.startswith(f"[{state}") and passed is ok, (command, text)
+    for command, names in (("nosuchtool .; echo x", "nosuchtool"), ("python3 -m nosuchmodule", "nosuchmodule")):
+        text, _ = await runner.commands._run(chat, command, "offline", 1)
+        assert f"[Odysseus: not installed here: {names}." in text, text
+    assert "not installed" not in (await runner.commands._run(chat, "ls nosuchfile", "offline", 1))[0]
 
 
 @needs_box
