@@ -282,6 +282,16 @@ class Voice:
     def voices(self):
         return [name for name in VOICES if (self.folder / "voices" / name).is_dir()]
 
+    def sizes(self):
+        """How many bytes each model that is here takes on the disk."""
+        places = {name: self.folder / "voices" / name for name in self.voices()}
+        places["hearing"] = self.folder / HEARING_FOLDER
+        return {
+            name: sum(file.stat().st_size for file in place.rglob("*") if file.is_file())
+            for name, place in places.items()
+            if place.is_dir()
+        }
+
     def is_installed(self):
         packages = read_json(self.folder / "packages.json", {})
         return packages == PACKAGES and (self.folder / HEARING_FOLDER).is_dir() and bool(self.voices())
@@ -298,6 +308,7 @@ class Voice:
             "error": self._error,
             "voices": self.voices(),
             "choices": list(VOICES),
+            "sizes": self.sizes(),
             "port": PORT,
         }
 

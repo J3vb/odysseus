@@ -260,6 +260,9 @@ def test_install_brings_everything_and_a_second_voice_only_itself(voice, web):
     assert (voice.folder / "packages/silero_vad/__init__.py").exists()
     assert (voice.folder / "voices/nathalie/espeak-ng-data/lang/gmw/nl").exists()
     assert not list(voice.folder.rglob("*.new"))
+    assert set(state["sizes"]) == {"hearing", "nathalie"}
+    hearing = voice.folder / companion.HEARING_FOLDER
+    assert state["sizes"]["hearing"] == sum(file.stat().st_size for file in hearing.iterdir()) > 0
 
     web.asked.clear()
     voice.handle({"action": "install", "voice": "supertonic"})
