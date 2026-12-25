@@ -558,6 +558,20 @@ async def test_user_chooses_the_new_way_for_all_threads(screen, school):
     assert type(runner).basis_of(runner, thread) is basis.OLD
 
 
+def test_total_seconds_is_the_sum_of_all_runs_of_each_way():
+    state = made_up([(0, 1), (1, 0)])
+    for run, value in zip(state["runs"], (60, 90, 120, 30)):  # old: 60 + 120, new: 90 + 30
+        run["seconds"] = value
+    numbers = exam_view.shown(state, 0)["numbers"]
+    assert (numbers["old"]["total_seconds"], numbers["new"]["total_seconds"]) == (180, 120)
+    assert (numbers["old"]["seconds"], numbers["new"]["seconds"]) == (90, 60), "the average stays as it was"
+
+
+def test_without_runs_there_is_no_total_time():
+    state = made_up([])
+    assert exam_view.shown(state, 0)["numbers"] == {"old": None, "new": None}, "a way without runs has no numbers at all"
+
+
 def test_screen_shows_an_exam_in_every_state():
     assert exam_view.shown({}, 0) is None
     assert exam_view.shown({"status": "stopped", "why": "No model"}, 0) == {"status": "failed", "why": "No model"}
