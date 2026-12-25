@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Annotated, Callable, Literal, Optional
+from typing import Annotated, Callable, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -61,6 +61,9 @@ class PassedAnswer(BaseModel):
     answer: str = Field(min_length=1, max_length=8_000)
 
 
+Effort = Literal["on", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+
 class ProjectUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     main_endpoint_id: Optional[str] = Field(default=None, max_length=100)
@@ -69,8 +72,9 @@ class ProjectUpdate(BaseModel):
     thread_model: Optional[str] = Field(default=None, max_length=300)
     checker_endpoint_id: Optional[str] = Field(default=None, max_length=100)
     checker_model: Optional[str] = Field(default=None, max_length=300)
-    main_thinking: Optional[Literal["on", "off"]] = None
-    thread_thinking: Optional[Literal["on", "off"]] = None
+    main_thinking: Optional[Effort] = None
+    thread_thinking: Optional[Effort] = None
+    checker_thinking: Optional[Union[Effort, Literal[""]]] = None
     goal: Optional[str] = Field(default=None, max_length=MAX_GOAL_CHARS)
     instructions: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
     overview: Optional[str] = Field(default=None, max_length=MAX_OVERVIEW_CHARS)
@@ -198,7 +202,7 @@ class ChatUpdate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=300)
     title: Optional[str] = Field(default=None, max_length=80)
     resolved: Optional[bool] = None
-    thinking: Optional[Literal["on", "off"]] = None
+    thinking: Optional[Union[Effort, Literal[""]]] = None
 
 
 class Schedule(BaseModel):

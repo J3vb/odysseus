@@ -6,6 +6,7 @@ import uiModule from './ui.js?v=20260916largetoolscroll1';
 import settingsModule from './settings.js?v=20260912writingstyle3';
 import { sortModelObjects } from './modelSort.js';
 import spinnerModule from './spinner.js';
+import { detailOf, nameOf } from './projectEffort.js';
 
 const API_BASE = window.location.origin;
 
@@ -996,6 +997,24 @@ export function updateModelPicker() {
 // ── Reasoning effort control for models supporting reasoning levels ──
 let _reasoningEffortBound = false;
 let _pendingReasoningEffort = null;
+const _chosenModes = new Map(); // by session, until the list of sessions has it too
+
+function _saveMode(id, mode) {
+  _chosenModes.set(id, mode);
+  return fetch(`${API_BASE}/api/session/${encodeURIComponent(id)}/generation-settings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ thinking_mode: mode, reasoning_effort: mode === 'off' ? null : mode.slice('effort:'.length) }),
+  }).catch(() => {});
+}
+
+// A new chat becomes a session at its first message. The effort chosen before that belongs to it.
+window.addEventListener('odysseus:session-changed', event => {
+  const { sessionId, materialized } = event.detail || {};
+  if (materialized && sessionId && _pendingReasoningEffort) _saveMode(sessionId, `effort:${_pendingReasoningEffort}`);
+  _pendingReasoningEffort = null;
+});
 
 export function getSelectedReasoningEffort() {
   if (!_deps) return _pendingReasoningEffort;
@@ -1003,7 +1022,7 @@ export function getSelectedReasoningEffort() {
   if (!currentSessionId) return _pendingReasoningEffort;
   const sessions = _deps.getSessions ? _deps.getSessions() : [];
   const s = sessions.find(x => x.id === currentSessionId);
-  const mode = s?.thinking_mode || '';
+  const mode = _chosenModes.get(currentSessionId) || s?.thinking_mode || '';
   if (mode.startsWith('effort:')) {
     return mode.slice('effort:'.length).trim().toLowerCase();
   }
@@ -1039,6 +1058,24 @@ function _initReasoningEffort() {
   });
 }
 
+// The levels are in the list of models, and that is otherwise only read when the menu with models opens.
+let _modelsAsked = false;
+function _loadModelsOnce() {
+  if (_modelsAsked || !window.modelsModule?.refreshModels || window.modelsModule.getCachedItems().length) return;
+  _modelsAsked = true;
+  window.modelsModule.refreshModels(false, { cacheOnly: true }).then(() => {
+    if (window.modelsModule.getCachedItems().length) updateModelPicker();
+  }).catch(() => {});
+}
+
+// The levels for the menu: { levels, default }. The default is what happens without a choice.
+function _effortsOf(modelId, selectedEndpoint) {
+  if (selectedEndpoint?.efforts?.[modelId]) return selectedEndpoint.efforts[modelId];
+  const metadata = _findModelMetadata(modelId, selectedEndpoint);
+  const levels = (metadata?.supported_reasoning_levels || []).map(l => (typeof l === 'string' ? l : l.effort).toLowerCase());
+  return levels.length ? { levels, default: metadata.default_reasoning_level || '' } : null;
+}
+
 function _findModelMetadata(modelId, selectedEndpoint) {
   if (selectedEndpoint?.models_metadata?.[modelId]) {
     return selectedEndpoint.models_metadata[modelId];
@@ -1065,18 +1102,18 @@ async function _updateReasoningEffortUI(modelId, s, latestPending, selectedEndpo
     return;
   }
 
-  const metadata = _findModelMetadata(modelId, selectedEndpoint);
-  const levels = metadata?.supported_reasoning_levels;
-  if (!Array.isArray(levels) || levels.length === 0) {
+  _loadModelsOnce();
+  const known = _effortsOf(modelId, selectedEndpoint);
+  if (!known) {
     wrap.style.display = 'none';
     return;
   }
 
   wrap.style.display = 'inline-flex';
 
-  const supportedEffortNames = levels.map(l => (typeof l === 'string' ? l : l.effort).toLowerCase());
+  const supportedEffortNames = known.levels;
   let activeLevel = 'default';
-  const sessionMode = s?.thinking_mode || '';
+  const sessionMode = _chosenModes.get(s?.id) || s?.thinking_mode || '';
 
   if (s && s.id) {
     if (sessionMode.startsWith('effort:')) {
@@ -1086,14 +1123,7 @@ async function _updateReasoningEffortUI(modelId, s, latestPending, selectedEndpo
       } else {
         activeLevel = 'default';
         s.thinking_mode = 'off';
-        try {
-          fetch(`${API_BASE}/api/session/${encodeURIComponent(s.id)}/generation-settings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({ thinking_mode: 'off', reasoning_effort: null }),
-          }).catch(() => {});
-        } catch (_) {}
+        _saveMode(s.id, 'off');
       }
     }
   } else if (_pendingReasoningEffort) {
@@ -1105,30 +1135,31 @@ async function _updateReasoningEffortUI(modelId, s, latestPending, selectedEndpo
     }
   }
 
-  currentSpan.textContent = activeLevel === 'default' ? 'Default' : (activeLevel.charAt(0).toUpperCase() + activeLevel.slice(1));
+  if (activeLevel === 'default' && supportedEffortNames.includes(known.default)) activeLevel = known.default;
+  currentSpan.textContent = activeLevel === 'default' ? 'Default' : nameOf(activeLevel);
   btn.title = 'Reasoning effort';
 
   menu.innerHTML = '';
-  const options = [{ effort: 'default', label: 'Default', desc: `Model default (${metadata.default_reasoning_level || 'standard'})` }];
-  for (const l of levels) {
-    const eff = (typeof l === 'string' ? l : l.effort).toLowerCase();
-    const desc = (typeof l === 'object' && l.description) ? l.description : '';
-    options.push({ effort: eff, label: eff.charAt(0).toUpperCase() + eff.slice(1), desc });
-  }
+  const options = known.levels.map(level => ({
+    effort: level === known.default ? 'default' : level, level, label: nameOf(level), desc: detailOf(known, level, known.default === 'off' ? 'Default in a chat' : undefined),
+  }));
+  if (!known.levels.includes(known.default)) options.unshift({ effort: 'default', level: 'default', label: 'Default', desc: 'Default of this model' });
 
   for (const opt of options) {
     const optBtn = document.createElement('button');
     optBtn.type = 'button';
-    optBtn.className = 'reasoning-effort-option' + (opt.effort === activeLevel ? ' active' : '');
+    optBtn.className = 'reasoning-effort-option' + (opt.level === activeLevel ? ' active' : '');
     optBtn.setAttribute('role', 'option');
-    optBtn.setAttribute('aria-selected', opt.effort === activeLevel ? 'true' : 'false');
-    if (opt.desc) optBtn.title = opt.desc;
+    optBtn.setAttribute('aria-selected', opt.level === activeLevel ? 'true' : 'false');
 
     const lbl = document.createElement('span');
     lbl.textContent = opt.label;
+    const detail = document.createElement('small');
+    detail.textContent = opt.desc;
+    lbl.appendChild(detail);
     optBtn.appendChild(lbl);
 
-    if (opt.effort === activeLevel) {
+    if (opt.level === activeLevel) {
       const check = document.createElement('span');
       check.textContent = '✓';
       check.style.fontSize = '11px';
@@ -1145,14 +1176,7 @@ async function _updateReasoningEffortUI(modelId, s, latestPending, selectedEndpo
 
       if (s && s.id) {
         s.thinking_mode = thinkingModeVal;
-        try {
-          await fetch(`${API_BASE}/api/session/${encodeURIComponent(s.id)}/generation-settings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({ thinking_mode: thinkingModeVal, reasoning_effort: effortVal }),
-          });
-        } catch (_) {}
+        await _saveMode(s.id, thinkingModeVal);
       } else {
         _pendingReasoningEffort = effortVal;
       }

@@ -37,6 +37,7 @@ except ModuleNotFoundError:
             return "<endpoint>"
 from core.middleware import require_admin
 from src.constants import COOKBOOK_STATE_FILE
+from src import model_effort
 from src.llm_core import _detect_provider, _host_match, ANTHROPIC_MODELS
 from src.tls_overrides import llm_verify
 from src.settings import load_settings as _load_settings, save_settings as _save_settings
@@ -1732,6 +1733,7 @@ def setup_model_routes(model_discovery):
                     meta = get_chatgpt_model_metadata(mid)
                     if meta:
                         models_metadata[mid] = meta
+                efforts = {mid: effort for mid in [*curated, *extra] if (effort := model_effort.for_chat(chat_url, mid))}
                 items.append({
                     "host": "custom",
                     "port": 0,
@@ -1746,6 +1748,7 @@ def setup_model_routes(model_discovery):
                     "endpoint_kind": kind,
                     "model_type": ep_model_type,
                     "models_metadata": models_metadata,
+                    "efforts": efforts,
                 })
             else:
                 # Endpoint unreachable but still show it greyed out

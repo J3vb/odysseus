@@ -13,6 +13,7 @@ from core.session_manager import SessionManager
 from core.models import ChatMessage
 from src.request_models import SessionResponse
 from core.database import Session as DbSession, SessionLocal, Document, GalleryImage, utcnow_naive
+from src import model_effort
 from src.auth_helpers import (
     effective_user,
     _auth_disabled,
@@ -745,7 +746,8 @@ def setup_session_routes(
                 from src.chatgpt_subscription import get_chatgpt_model_metadata
                 meta = get_chatgpt_model_metadata(model)
                 if not meta or current_effort not in [lvl.lower() for lvl in meta.get("supported_reasoning_levels", [])]:
-                    session.thinking_mode = "off"
+                    if not model_effort.pick(session.endpoint_url, model, current_effort):
+                        session.thinking_mode = "off"
             # Persist to DB
             db = SessionLocal()
             try:

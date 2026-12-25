@@ -206,6 +206,7 @@ _ADDED_COLUMNS = (
     ("chats", "short_until", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "checker_endpoint_id", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "checker_model", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "checker_thinking", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "done_check", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "pr_number", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_state", "TEXT NOT NULL DEFAULT ''"),
@@ -514,7 +515,7 @@ class Store:
         with self._db() as db:
             db.execute(
                 "INSERT INTO chats (id, project_id, kind, title, endpoint_id, model, folder, connections, thinking, created_at, updated_at) "
-                "SELECT ?, id, 'thread', ?, ?, ?, ?, connections, thread_thinking, ?, ? FROM projects WHERE id = ?",
+                "SELECT ?, id, 'thread', ?, ?, ?, ?, connections, '', ?, ? FROM projects WHERE id = ?",
                 (chat_id, title, endpoint_id, model, folder, now, now, project_id))
         return self.get_chat(chat_id)
 

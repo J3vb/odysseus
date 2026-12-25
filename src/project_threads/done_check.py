@@ -240,7 +240,8 @@ class DoneCheck:
             try:
                 target: ModelTarget = await (asyncio.to_thread(self._runner._target, project, chat) if alone else asyncio.to_thread(
                     self._runner._resolve_model, project["owner"], *self.checker_of(project)))
-                text = await self._runner.ask_once(project, chat, target, messages, f"check-{chat['id']}", _ANSWER_TOKENS)
+                text = await self._runner.ask_once(project, chat, target, messages, f"check-{chat['id']}", _ANSWER_TOKENS,
+                                                   "" if alone else project["checker_thinking"])
                 return read(read_json(text))
             except ValueError as exc:
                 unreadable += 1
@@ -272,11 +273,12 @@ class DoneCheck:
             if state["accepted"]:
                 state["skip"] = self._store.get_chat(chat["id"])["head_commit"]
             if state["finishing"]:
-                endpoint_id, model = self.checker_of(self._store.fresh(project))
+                now = self._store.fresh(project)
+                endpoint_id, model = self.checker_of(now)
                 if not model:
                     from .runner import RunFailed
                     raise RunFailed(f"{name_of(state['by'])} is not available now. Send \"continue\" to go on with the same model.")
-                self._store.update_chat(chat["id"], endpoint_id=endpoint_id, model=model)
+                self._store.update_chat(chat["id"], endpoint_id=endpoint_id, model=model, thinking=now["checker_thinking"] or "on")
             self._save(chat["id"], state)
             return
         alone, by = not self.has_checker(project, chat), self.checker_of(self._store.fresh(project))[1] or state.get("by", "")

@@ -395,13 +395,6 @@ import { invalidateSettings } from './appConfig.js';
   function _closeContextHeaderPopup() {
     _contextHeaderPopupCleanup?.();
     _contextHeaderPopupCleanup = null;
-    const effort = document.getElementById('reasoning-effort-wrap');
-    const effortHome = document.getElementById('reasoning-effort-home');
-    if (effort && effortHome) {
-      effort.querySelector('#reasoning-effort-menu')?.classList.add('hidden');
-      effort.querySelector('#reasoning-effort-btn')?.setAttribute('aria-expanded', 'false');
-      effortHome.appendChild(effort);
-    }
     document.querySelectorAll('.chat-context-popup').forEach(el => el.remove());
     const pill = document.getElementById('chat-context-pill');
     if (pill) pill.classList.remove('open');
@@ -577,9 +570,6 @@ import { invalidateSettings } from './appConfig.js';
     thinkingRow.appendChild(thinkingToggle);
     popup.appendChild(thinkingRow);
     }
-
-    const effort = document.getElementById('reasoning-effort-wrap');
-    if (effort) popup.appendChild(effort);
 
     const addGenerationSlider = (label, value, min, max, step, formatter, key) => {
       const row = document.createElement('div');

@@ -109,15 +109,15 @@ def test_composer_reasoning_effort_ui_markup():
     assert 'id="reasoning-effort-current"' in html
     assert 'id="reasoning-effort-menu"' in html
     assert 'title="Reasoning effort"' in html
-    assert 'class="reasoning-effort-prefix">Reasoning effort</span>' in html
+    assert 'class="reasoning-effort-prefix">Effort</span>' in html
     # CSS classes
     assert ".reasoning-effort-wrap" in css
     assert ".reasoning-effort-btn" in css
     assert ".reasoning-effort-menu" in css
     assert ".reasoning-effort-option" in css
-    # The control lives in the Chat Context popup, where the prefix is the
-    # row label rather than chat-bar text hidden at narrow widths.
-    assert ".chat-context-popup .reasoning-effort-prefix {" in css
+    # The control stands next to the model in the chat bar, and goes away together with it.
+    assert html.index('id="model-picker-wrap"') < html.index('id="reasoning-effort-wrap"') < html.index('id="reasoning-effort-menu"')
+    assert ".model-picker-wrap.picker-auto-hidden ~ .reasoning-effort-wrap" in css
 
 
 def test_chat_submit_includes_reasoning_effort():

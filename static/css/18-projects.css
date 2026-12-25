@@ -495,9 +495,17 @@ body.projects-open .chat-container { display: none; }
 .projects-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .projects-thread-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0 4px; opacity: 1; }
 .projects-thread-meta select { width: auto; max-width: 280px; margin-left: 8px; padding: 3px 6px; }
-.projects-thread-meta .projects-thinking { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 3px 8px; cursor: pointer; }
-.projects-thread-meta .projects-thinking:is(:hover, :focus, [aria-expanded="true"]):not(:disabled) { background: color-mix(in srgb, var(--fg) 13%, var(--bg)); }
-.projects-thread-meta .projects-thinking:disabled { opacity: 0.6; cursor: default; }
+.projects-field-input.projects-effort { display: inline-flex; align-items: center; gap: 6px; width: auto; flex: none; white-space: nowrap; cursor: pointer; }
+.projects-effort-word { opacity: 0.72; }
+.projects-effort svg { margin-left: auto; }
+.projects-thread-meta .projects-field-input.projects-effort { padding: 3px 8px; }
+.projects-model-row { display: flex; align-items: stretch; gap: 10px; }
+.projects-model-row > select { flex: 1; min-width: 0; }
+.projects-effort-place[hidden] { display: none; }
+.projects-effort-place { display: flex; flex: 0 0 170px; }
+.projects-effort-place .projects-field-input.projects-effort { width: 100%; padding: 0 12px; }
+.projects-effort:is(:hover, :focus, [aria-expanded="true"]):not(:disabled) { background: color-mix(in srgb, var(--fg) 13%, var(--bg)); }
+.projects-effort:disabled { opacity: 0.6; cursor: default; }
 .projects-thread-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .projects-thread-body :is(.projects-scroll, .projects-foot) { padding-left: 0; padding-right: 0; }
 .projects-thread-body :is(.projects-messages, .projects-foot) { max-width: none; }

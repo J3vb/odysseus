@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 
 from core.models import ChatMessage
 from core.database import SessionLocal, ChatMessage as DbChatMessage, Session as DbSession
+from src import model_effort
 from src.auth_helpers import effective_user, require_chat_api_token_scope
 from src.topic_analyzer import analyze_topics
 from src.upload_handler import reserve_message_upload_references
@@ -1082,6 +1083,11 @@ def setup_history_routes(session_manager, upload_handler=None) -> APIRouter:
                     mode = "off"
             else:
                 raise HTTPException(400, "Invalid thinking mode")
+
+        asked = raw_effort if raw_effort is not None else str(body.get("thinking_mode") or "").strip().lower().partition("effort:")[2]
+        effort = model_effort.pick(session.endpoint_url, session.model, asked)
+        if effort not in (None, "on", "off"):
+            mode = f"effort:{effort}"
 
         if "temperature_override" in body:
             temperature = body.get("temperature_override")

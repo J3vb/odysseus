@@ -38,8 +38,8 @@ _SETTINGS = {
         "instructions": ("Instructions of the project", _TEXT, "instructions"),
         "main chat model": ("Model of the main chat", _MODEL, "main"),
         "thread model": ("Model for new threads", _MODEL, "thread"),
-        "main chat thinking": ("Thinking in the main chat", _THINKING, "main_thinking"),
-        "thread thinking": ("Thinking for new threads", _THINKING, "thread_thinking"),
+        "main chat thinking": ("Effort of the main chat", _THINKING, "main_thinking"),
+        "thread thinking": ("Effort of the threads", _THINKING, "thread_thinking"),
         "auto merge": ("Auto merge", _SWITCH, "auto_merge"),
         "commands": ("Commands of threads", _SWITCH, "commands_on"),
         "command approval": ("When a command asks you", _MODE, "commands_ask"),
@@ -48,7 +48,7 @@ _SETTINGS = {
     "thread": {
         "thread name": ("Name of this thread", _TEXT, "title"),
         "model": ("Model of this thread", _MODEL, ""),
-        "thinking": ("Thinking in this thread", _THINKING, "thinking"),
+        "thinking": ("Effort of this thread", _THINKING, "thinking"),
         "connection": ("Connection for this thread", _SWITCH, CONNECTION),
     },
 }
@@ -78,7 +78,7 @@ _CANCEL = _schema("cancel_schedule", "Remove a scheduled task. Only when the use
 def _change(kind: str) -> dict:
     return _schema("change_setting", "Change one setting. Only when the user asks for it in this chat. The user sees the change and can undo it.", {
         "setting": {"type": "string", "enum": list(_SETTINGS[kind])},
-        "value": _text("The new value. Name of the model for a model. on or off for thinking and a switch" + (
+        "value": _text("The new value. Name of the model for a model. on or off for a switch. For thinking: on, off or an effort such as low or high, see read_settings" + (
             ". For command approval: ask, approve or full" if kind == "main" else "")),
         "item": _text("Only for a connection: its name" + (". Only for auto merge with more than one code folder: the folder" if kind == "main" else ""))},
         ("setting", "value"))
@@ -235,9 +235,29 @@ class OwnSettings:
             if value.lower() not in _MODES:
                 raise ToolError("value must be ask, approve or full")
             return value.lower()
+        if kind == _THINKING:
+            return self._effort(project, chat, key, value.lower())
         if value.lower() not in ("on", "off"):
             raise ToolError("value must be on or off")
-        return value.lower() if kind == _THINKING else value.lower() == "on"
+        return value.lower() == "on"
+
+    @staticmethod
+    def _efforts(project: dict, chat: dict, key: str) -> list[str]:
+        """The levels of the model that this setting is for."""
+        main = key == "main_thinking"
+        chosen = [project["main_endpoint_id"], project["main_model"]] if main else [project["thread_endpoint_id"], project["thread_model"]]
+        if chat["kind"] == "thread" and chat["model"]:
+            chosen = [chat["endpoint_id"], chat["model"]]
+        found = next((item for item in models.list_models(project["owner"]) if [item["endpoint_id"], item["model"]] == chosen), {})
+        return (found.get("effort") or {}).get("levels") or []
+
+    def _effort(self, project: dict, chat: dict, key: str, value: str) -> str:
+        if chat["kind"] == "thread" and value in ("", "from the project"):
+            return ""
+        known = self._efforts(project, chat, key)
+        if value not in ("on", "off", *known):
+            raise ToolError("value must be one of: " + ", ".join(dict.fromkeys(["on", *(known or ["off"])])))
+        return value
 
     @staticmethod
     def _model(project: dict, value: str, is_thread: bool) -> list[str]:
@@ -328,6 +348,8 @@ class OwnSettings:
             return _MODES[value]
         if kind == _SWITCH:
             return "on" if value else "off"
+        if kind == _THINKING and not value:
+            return "from the project"
         line = " ".join(value.split())
         return (line if len(line) <= 80 else line[:80] + "…") or "empty"
 
@@ -413,6 +435,8 @@ class OwnSettings:
             else:
                 value = self._get(project, chat, kind, key, "")
                 shown = "from the project" if kind == _MODEL and chat["kind"] == "thread" and not value[1] else self._shown(kind, value)
+                if kind == _THINKING and (known := self._efforts(project, chat, key)):
+                    shown += f" (on is the default of the model, or choose {', '.join(known)})"
             lines.append(f"{name}: {shown}")
         lines.append("Models: " + (self._names(project) or "none"))
         plans = [item for item in self._store.list_schedules(project["id"]) if chat["kind"] == "main" or item["target"] == THREAD + chat["id"]]
