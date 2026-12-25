@@ -2,8 +2,8 @@
 
 This is the only program in a container of its own, see docker-compose.override.yml. The container
 has no data of Odysseus in it, and the one for normal commands has no network. In there, Landlock
-gives every command only its own copy of the code and its own home folder, so it cannot touch
-another thread. Without Landlock nothing runs.
+gives every command only its own copy of the code, its own home folder and a temporary folder that goes
+away with it, so it cannot touch another thread. Without Landlock nothing runs.
 
 The third one, for commands that may reach devices at home, has the network of home_gate.py. It runs
 nothing as long as that network still has a way out to the internet.
@@ -40,6 +40,11 @@ MAX_OUTPUT_BYTES = 50 * 1024**2
 MAX_REQUEST_BYTES = 200_000
 _STOP_S = 10
 _FOLDER = re.compile(r"[A-Za-z0-9]+/[A-Za-z0-9]+")
+# The threads folder once more, under a short name. The address of a socket has room for 107 characters, and the path of a
+# copy alone takes that already. Programs may start here, just as in the copy itself; in /tmp they may not.
+SHORT = "/t"
+_TEMPORARY = "tmp"
+_LEFT_BEHIND_S = MAX_SECONDS + 5 * 60
 
 # Landlock, see https://docs.kernel.org/userspace-api/landlock.html
 _CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF = 444, 445, 446
@@ -113,14 +118,14 @@ def close_off(own: list[str]) -> None:
     os.close(ruleset)
 
 
-def _environment(home: str) -> dict[str, str]:
+def _environment(home: str, temporary: str) -> dict[str, str]:
     tools = [f"{home}/.local/bin", f"{home}/.npm-global/bin"]
     system = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
     # Where node lives when it is not in one of the folders above.
     node = shutil.which("node")
     return {
         "PATH": ":".join(dict.fromkeys([*tools, *system, *([os.path.dirname(node)] if node else [])])),
-        "HOME": home, "TMPDIR": f"{home}/tmp", "USER": "odysseus", "LOGNAME": "odysseus",
+        "HOME": home, "TMPDIR": temporary, "USER": "odysseus", "LOGNAME": "odysseus",
         "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1", "CI": "true",
         "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "PIP_NO_INPUT": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -155,7 +160,7 @@ def _kill(pid: int) -> None:
         pass
 
 
-def supervise(repo: str, home: str, command: str, keys: dict[str, str]) -> int:
+def supervise(repo: str, home: str, temporary: str, command: str, keys: dict[str, str]) -> int:
     """Run one command and end everything it started, also what it left behind in the background."""
     _process_setting(_CHILD_SUBREAPER)
     ready_to_stop = {signal.SIGTERM, signal.SIGCHLD}
@@ -169,8 +174,8 @@ def supervise(repo: str, home: str, command: str, keys: dict[str, str]) -> int:
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
             os.chdir(repo)
-            close_off([repo, home])
-            os.execve("/bin/bash", ["bash", "-c", command], {**keys, **_environment(home)})
+            close_off([repo, home, temporary])
+            os.execve("/bin/bash", ["bash", "-c", command], {**keys, **_environment(home, temporary)})
         except BaseException as exc:
             os.write(2, f"The command did not start: {exc}\n".encode())
             os._exit(126)
@@ -232,11 +237,29 @@ def _follow_the_gate() -> None:
 
 # The server
 
+def _remove(folder: str) -> None:
+    """Remove a temporary folder, also when the command took its own rights away. It never follows a link."""
+    try:
+        os.chmod(folder, 0o700, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        pass
+    for place, folders, _ in os.walk(folder):
+        for name in folders:
+            path = os.path.join(place, name)
+            if not os.path.islink(path):
+                try:
+                    os.chmod(path, 0o700)
+                except OSError:
+                    pass
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 class Box:
-    def __init__(self, threads: str, folder: str, kind: str = "") -> None:
+    def __init__(self, threads: str, folder: str, kind: str = "", short: str = SHORT) -> None:
         self.at_home = kind == "home"
         self.threads = os.path.realpath(threads)
         self.folder = folder
+        self.short = short
         self.key = secrets.token_hex(32)
         self._running: set[int] = set()
         self._starting = threading.Lock()
@@ -318,10 +341,28 @@ class Box:
         repo, home = os.path.join(place, "repo"), os.path.join(place, "home")
         if os.path.realpath(repo) != repo or not os.path.isdir(repo):
             raise ValueError("The copy of the code was not found")
-        os.makedirs(os.path.join(home, "tmp"), exist_ok=True)
+        os.makedirs(home, exist_ok=True)
         if os.path.realpath(home) != home:
             raise ValueError("The home folder is not valid")
         return repo, home
+
+    def _temporary(self, home: str) -> str:
+        """A new empty folder with a short path, for one command. Without the short name it is in the home folder."""
+        place = os.path.join(self.short if os.path.isdir(self.short) else home, _TEMPORARY)
+        os.makedirs(place, mode=0o700, exist_ok=True)
+        if os.path.realpath(place) != place:
+            raise ValueError("The temporary folder is not valid")
+        for name in os.listdir(place):
+            # From a container that was stopped halfway. No command takes this long.
+            old = os.path.join(place, name)
+            try:
+                if time.time() - os.lstat(old).st_mtime > _LEFT_BEHIND_S:
+                    _remove(old)
+            except OSError:
+                pass
+        folder = os.path.join(place, secrets.token_hex(4))
+        os.mkdir(folder, 0o700)
+        return folder
 
     def _free(self) -> int:
         return shutil.disk_usage(self.threads).free
@@ -334,10 +375,21 @@ class Box:
         if self._free() < MIN_FREE_BYTES:
             self._send(connection, {"code": None, "why": "space"})
             return
+        temporary = self._temporary(home)
+        try:
+            code, why, connected = self._follow(connection, request, repo, home, temporary, keys)
+        finally:
+            _remove(temporary)
+        if connected:
+            self._send(connection, {"code": code, "why": why})
+
+    def _follow(self, connection: socket.socket, request: dict, repo: str, home: str, temporary: str,
+                keys: dict[str, str]) -> tuple[int | None, str, bool]:
+        """Run it and pass on what it prints. Returns the exit code, why it was stopped, and if anyone still listens."""
         deadline = time.monotonic() + max(1, min(int(request["seconds"]), MAX_SECONDS))
         with self._starting:
             process = subprocess.Popen(
-                [sys.executable, "-I", os.path.abspath(__file__), "--inside", repo, home, str(request["command"])],
+                [sys.executable, "-I", os.path.abspath(__file__), "--inside", repo, home, temporary, str(request["command"])],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 start_new_session=True, env={"PATH": os.environ.get("PATH", os.defpath), _KEYS: json.dumps(keys)})
             self._running.add(process.pid)
@@ -388,8 +440,7 @@ class Box:
             with self._starting:
                 self._running.discard(process.pid)
             self._kill_strays()
-        if connected:
-            self._send(connection, {"code": None if why else process.returncode, "why": why})
+        return None if why else process.returncode, why, connected
 
     def _kill_strays(self) -> None:
         """What is left when a command ended its own supervisor."""

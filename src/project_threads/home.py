@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 MAX_ADDRESSES, MAX_KEYS = 50, 20
 _MIN_KEY_CHARS, _MAX_KEY_CHARS = 8, 4_000
 LAPTOP_WORDS = "this laptop"
-_TAKEN = frozenset(_environment("/")) | {"LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "IFS", "SHELLOPTS"}
+_TAKEN = frozenset(_environment("/", "/")) | {"LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "IFS", "SHELLOPTS"}
 
 
 def clean_addresses(items: list[dict]) -> list[dict]:

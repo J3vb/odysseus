@@ -53,7 +53,8 @@ RUN_COMMAND = {"type": "function", "function": {
     "name": "run_command",
     "description": "Run a command with bash in the top folder of your copy of the code, such as its tests. "
                    "It has no internet. The user decides which commands may run, so some wait for a yes. "
-                   "Everything it starts ends with the command.",
+                   "Everything it starts ends with the command. $TMPDIR is an empty folder with a short path, only for this "
+                   "command. Programs cannot start in /tmp.",
     "parameters": {"type": "object", "required": ["command"], "properties": {
         "command": {"type": "string", "description": "The command, as simple as possible"},
         "internet": {"type": "boolean", "description": "Only for installing packages, or to reach a device on the home network of the user "

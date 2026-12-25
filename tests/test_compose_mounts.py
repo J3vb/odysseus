@@ -139,6 +139,16 @@ def test_the_code_of_the_other_containers_is_there(name):
                     assert (ROOT / source / part.removeprefix(f"{target}/")).is_file(), f"{service} starts with {part}"
 
 
+def test_the_commands_get_their_short_folder():
+    """It is the threads folder under a second name, so a command gets nothing that it did not have."""
+    from src.project_threads.box_server import SHORT
+
+    services = _services("docker-compose.override.yml")
+    for name in ("thread-commands", "thread-commands-online", "thread-commands-home"):
+        places = {target: source for source, target, _ in _mounts(services[name])}
+        assert places[SHORT] == places["/app/data/project_threads/threads"], name
+
+
 def test_odysseus_cannot_replace_a_folder_that_docker_mounts():
     """It could put a link in that place and get what the link points to at its next start."""
     pytest.importorskip("fcntl")
