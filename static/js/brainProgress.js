@@ -132,6 +132,7 @@ export class ProgressTab {
   // Only when something changed, so a choice that is open on the screen stays open.
   draw() {
     const now = JSON.stringify([this.data, this.isBusy, this.wantsAnother]);
+    if (this.shown) this.updateSteps();
     if (this.run || now === this.drawn) return;
     this.drawn = now;
     const { exam } = this.data;
@@ -284,6 +285,20 @@ export class ProgressTab {
     return turns;
   }
 
+  // The finished runs before and after this one. By key and not by the task object, because load() replaces the data.
+  around(key) {
+    const turns = this.data.exam?.tasks ? this.finishedRuns(this.data.exam) : [];
+    const at = turns.findIndex(item => item.key === key);
+    return at < 0 ? {} : { previous: turns[at - 1], next: turns[at + 1] };
+  }
+
+  // A run can become done while another one is being read.
+  updateSteps() {
+    const { previous, next } = this.around(this.shown.key);
+    this.body.querySelector('[data-key="Previous"]')?.toggleAttribute('disabled', !previous);
+    this.body.querySelector('[data-key="Next"]')?.toggleAttribute('disabled', !next);
+  }
+
   async openRun(task, way, round) {
     const own = { key: `${task.id}/${way}/${round}` };
     // The scroll of the exam overview is kept while you walk from run to run, so "Back to the exam" always lands there.
@@ -316,17 +331,13 @@ export class ProgressTab {
     const outcome = result.passed ? 'Right the first time' : !result.ended ? `Did not finish: ${result.why}` : 'It said it was done, but the tests fail';
     const did = item => h('li', {}, `${TOOLS[item.tool] || item.tool.replaceAll('_', ' ')} `, item.on && h('code', {}, item.on));
     const backButton = button('Back to the exam', back, { symbol: 'back', 'data-key': 'Back to the exam' });
-    const turns = this.finishedRuns(this.data.exam);
-    // By key and not by the task object: load() replaces the data, and the table may still hold the objects from before.
-    const at = turns.findIndex(item => item.key === own.key);
-    const step = delta => {
-      const now = this.finishedRuns(this.data.exam);  // read again at the click, the data may have been refreshed since
-      const place = now.findIndex(item => item.key === own.key);
-      const next = place < 0 ? null : now[place + delta];
-      if (next) this.openRun(next.task, next.way, next.round);
+    const { previous, next } = this.around(own.key);
+    const step = side => {
+      const to = this.around(own.key)[side]; // looked up at the click, the data can be newer than the page
+      if (to) this.openRun(to.task, to.way, to.round);
     };
-    const previousButton = button('Previous', () => step(-1), { symbol: 'back', disabled: at <= 0, 'data-key': 'Previous' });
-    const nextButton = button('Next', () => step(1), { symbol: 'right', disabled: at < 0 || at === turns.length - 1, 'data-key': 'Next' });
+    const previousButton = button('Previous', () => step('previous'), { symbol: 'back', disabled: !previous, 'data-key': 'Previous' });
+    const nextButton = button('Next', () => step('next'), { symbol: 'right', disabled: !next, 'data-key': 'Next' });
     this.body.replaceChildren(h('div', { class: 'progress-page progress-run' }, h('div', { class: 'progress-buttons' }, backButton, previousButton, nextButton),
       h('h1', {}, task.title),
       h('p', { class: `progress-outcome ${result.passed ? 'is-right' : 'is-wrong'}` }, `${outcome}.`),

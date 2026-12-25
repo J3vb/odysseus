@@ -39,6 +39,7 @@ class El {
   setAttribute(name, value) { this._attrs[name] = String(value); }
   contains() { return false; }
   focus() { document.activeElement = this; }
+  toggleAttribute(name, on) { if (on) this._attrs[name] = ''; else delete this._attrs[name]; }
   querySelector(selector) {
     const key = selector.match(/\\[data-key="([^"]+)"\\]/)[1];
     const visit = node => {
@@ -309,6 +310,22 @@ await wait();
 tab.isOpen = true;
 refresh();
 after.reopened = { onRun: !!find('Previous') };
+// A run becomes done while another one is being read: the buttons follow, and the open run stays.
+await press('Back to the exam');
+const finish = (index, way, runs) => { tab.data.exam.tasks[index].runs[way] = runs; refresh(); };
+finish(0, 'old', [null, null, false]);
+finish(1, 'new', [null, null, null]);
+await press('12/old/2');
+after.grown = { nextBefore: disabled('Next') };
+finish(1, 'new', [null, null, true]);
+after.grown.nextAfter = disabled('Next');
+await press('Next');
+after.grown.ask = asked[asked.length - 1];
+await press('Back to the exam');
+await press('11/old/3');
+after.grown.previousBefore = disabled('Previous');
+finish(0, 'old', [true, null, false]);
+after.grown.previousAfter = disabled('Previous');
 console.log(JSON.stringify({ screen, asked, labels, after }));
 """
 
@@ -391,3 +408,8 @@ def test_the_overview_goes_on_when_the_second_of_two_quick_clicks_fails():
 
 def test_closing_the_tab_while_the_next_run_loads_keeps_the_open_run():
     assert run_screen()["after"]["reopened"]["onRun"] is True
+
+
+def test_the_buttons_follow_when_a_run_becomes_done_while_another_one_is_open():
+    assert run_screen()["after"]["grown"] == {
+        "nextBefore": True, "nextAfter": False, "ask": "12/new/3", "previousBefore": True, "previousAfter": False}
