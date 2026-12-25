@@ -2,6 +2,8 @@
 // Odysseus Companion does the work; this page shows its state and passes on clicks.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
+import { bindMenuDismiss } from './escMenuStack.js';
+import { topPortalZ } from './toolWindowZOrder.js';
 import { mountPictures } from './cookbookPictures.js';
 import { mountVoice } from './cookbookVoice.js';
 
@@ -115,7 +117,7 @@ async function call(path = '', content = null) {
 
 async function ask(content) {
   if (content.action === 'update') checking = true;
-  if (content.model) pending.set(content.model, { until: Date.now() + PENDING_MS, was: statusOf(content.model) });
+  if (content.model && content.action !== 'context') pending.set(content.model, { until: Date.now() + PENDING_MS, was: statusOf(content.model) });
   render();
   try {
     state = await call('', content);
@@ -147,6 +149,53 @@ function percent(model) {
 
 const button = (action, label, id, extra = '') =>
   `<button type="button" class="cookbook-btn" data-laptop="${action}" data-model="${esc(id)}"${pending.has(id) ? ' disabled' : ''}${extra}>${label}</button>`;
+
+// 262144 is called 262k, as the makers of models do.
+export const tokens = (count) => (count >= 1000 ? `${Math.floor(count / 1000)}k` : String(count));
+
+// What stands on the button, and the line below the model when there is something to say about it.
+export function contextOf(model) {
+  const { context, chosen, contexts, again } = model;
+  if (!contexts?.length) return null;
+  const running = [...IN_MEMORY, 'sleeping'].includes(model.status);
+  const label = chosen ? tokens(chosen) : running && context && !again ? tokens(context) : 'Automatic';
+  const now = context ? tokens(context) : '';
+  const wanted = chosen ? tokens(chosen) : 'The longest that fits';
+  const note = again ? `Now ${now}. ${wanted} starts when the model loads again. An answer that is busy now stops then.`
+    : running && chosen && context < chosen ? `${tokens(chosen)} did not fit in the memory, so this model runs with ${now}.` : '';
+  return { label, note, again: Boolean(again) };
+}
+
+function contextMenu(anchor) {
+  const model = state?.models.find((item) => item.id === anchor.dataset.model);
+  if (!model?.contexts?.length) return;
+  document.querySelector('.lm-context-menu')?._dismiss?.();
+  const menu = document.createElement('div');
+  menu.className = 'dropdown session-dropdown-menu projects-menu lm-context-menu';
+  menu.setAttribute('role', 'menu');
+  const best = model.contexts.find((item) => item.fits);
+  const rows = [{ size: 0, name: 'Automatic', side: '', detail: `The longest that fits${best ? `, now ${tokens(best.size)}` : ''}` },
+    ...model.contexts.map((item) => ({ size: item.size, name: tokens(item.size), side: size(item.bytes) + (item.fits ? '' : ' \u00B7 too big now'), off: !item.fits }))];
+  menu.innerHTML = rows.map((row) => `<button type="button" role="menuitemradio" aria-checked="${row.size === (model.chosen || 0)}" class="dropdown-item-compact" data-size="${row.size}"${row.off ? ' disabled' : ''}>`
+    + `<span class="lm-context-row${row.size === (model.chosen || 0) ? ' is-chosen' : ''}"><span>${row.name}${row.detail ? `<small>${row.detail}</small>` : ''}</span><span>${row.side}</span></span></button>`).join('')
+    + '<p class="lm-help">Memory for the context, on top of the model. A long conversation reads slower.</p>';
+  document.body.append(menu);
+  menu.style.display = 'block';
+  menu.style.position = 'fixed';
+  menu.style.right = 'auto';
+  menu.style.zIndex = String(topPortalZ());
+  const at = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(at.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
+  menu.style.top = `${at.bottom + 4 + menu.offsetHeight > window.innerHeight ? Math.max(4, at.top - menu.offsetHeight - 4) : at.bottom + 4}px`;
+  const dismiss = bindMenuDismiss(menu, () => menu.remove(), (event) => !menu.contains(event.target));
+  menu.addEventListener('click', (event) => {
+    const chosen = event.target.closest('[data-size]');
+    if (!chosen) return;
+    dismiss();
+    ask({ action: 'context', model: model.id, context: Number(chosen.dataset.size) });
+  });
+  menu.querySelector('.is-chosen')?.closest('button').focus();
+}
 
 function modelRow(model) {
   const { id, status } = model;
@@ -181,9 +230,15 @@ function modelRow(model) {
     parts.push(`${size(model.size)} on disk`);
     buttons += button('delete', 'Delete', id);
   }
+  const context = contextOf(model);
+  let again = '';
+  if (context) {
+    buttons = button('context-menu', `<span class="lm-soft">Context</span> ${context.label} <span class="lm-soft" aria-hidden="true">\u2304</span>`, id, ' aria-haspopup="menu"') + buttons;
+    if (context.note) again = `<span class="lm-again lm-meta"><span>${context.note}</span>${context.again ? button('reload', 'Load again', id) : ''}</span>`;
+  }
   const error = status !== 'failed' && model.error ? `<span class="lm-problem">${esc(model.error)}</span>` : '';
   return `<li><span class="lm-name">${swatch}${esc(id)}${tag}</span><span class="lm-actions">${buttons}</span>`
-    + `<span class="lm-meta">${parts.join(' \u00B7 ')}${error}</span>${bar}</li>`;
+    + `<span class="lm-meta">${parts.join(' \u00B7 ')}${error}</span>${again}${bar}</li>`;
 }
 
 function memoryCard() {
@@ -315,6 +370,10 @@ async function click(event) {
   if (action === 'delete') {
     const sure = await uiModule.styledConfirm(`Delete ${model}? This removes it from the disk of this laptop.`, { confirmText: 'Delete', danger: true });
     if (!sure) return;
+  }
+  if (action === 'context-menu') {
+    event.stopPropagation();
+    return contextMenu(target);
   }
   if (action === 'install-choice') return installChoice(target);
   if (action === 'versions') return showVersions(target.dataset.repo);

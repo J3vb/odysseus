@@ -480,3 +480,66 @@ def test_requests_run_in_order_and_once(models):
     (models.requests / "3.json").write_text("[broken")
     assert models.take_requests() == [{"action": "a"}, {"action": "b"}, {}]
     assert models.take_requests() == []
+
+
+def long_model(models, name="A"):
+    have(models, name, need={"resident": GB, "per_token": 40000, "longest": 262144, "drafts": False})
+
+
+def shown(models, name="A"):
+    return next(model for model in models.state()["models"] if model["id"] == name)
+
+
+def test_choices_for_the_conversation_follow_the_model_and_the_memory():
+    need = {"resident": GB, "per_token": 40000, "longest": 131072}
+    choices = gguf.context_choices(need, 0, 6 * GB)
+    assert [(choice["size"], choice["fits"]) for choice in choices] == [
+        (131072, False),
+        (65536, True),
+        (32768, True),
+    ]
+    assert choices[1]["bytes"] == 65536 * 40000
+    short = gguf.context_choices({**need, "longest": 16384}, 0, 100 * GB)
+    assert [choice["size"] for choice in short] == [16384, 8192]
+
+
+def test_chosen_conversation_length_is_never_passed():
+    need = {"resident": GB, "per_token": 40000, "longest": 262144}
+    assert gguf.context_size(need, 0, 100 * GB) == 262144
+    assert gguf.context_size(need, 0, 100 * GB, 65536) == 65536
+    assert gguf.context_size(need, 0, 4 * GB, 65536) == 16384
+
+
+def test_chosen_length_counts_when_the_model_loads(models):
+    long_model(models)
+    models.handle({"action": "context", "model": "A", "context": 65536})
+    assert "ctx-size = 65536" in models.server.presets.read_text()
+    models.handle({"action": "load", "model": "A"})
+    model = shown(models)
+    assert (model["context"], model["chosen"], model["again"]) == (65536, 65536, False)
+    models.handle({"action": "context", "model": "A", "context": 0})
+    models.handle({"action": "reload", "model": "A"})
+    model = shown(models)
+    assert (model["context"], model["chosen"], model["again"]) == (262144, 0, False)
+
+
+def test_loaded_model_keeps_its_length_until_it_loads_again(models):
+    long_model(models)
+    models.handle({"action": "load", "model": "A"})
+    before = shown(models)["memory"]
+    models.handle({"action": "context", "model": "A", "context": 32768})
+    model = shown(models)
+    assert (model["context"], model["chosen"], model["again"]) == (262144, 32768, True)
+    assert model["memory"] == before and models.server.loaded == ["A"]
+    models.handle({"action": "reload", "model": "A"})
+    model = shown(models)
+    assert (model["context"], model["again"]) == (32768, False)
+    assert model["memory"] < before and models.server.loaded == ["A"]
+
+
+@pytest.mark.parametrize("size", [1000, -1, "65536", True, None, 524288])
+def test_other_lengths_are_refused(models, size):
+    long_model(models)
+    models.handle({"action": "context", "model": "A", "context": size})
+    assert models.state()["error"] == "This length is not possible for this model."
+    assert shown(models)["chosen"] == 0

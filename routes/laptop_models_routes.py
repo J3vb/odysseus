@@ -31,7 +31,7 @@ HUB = "https://huggingface.co"
 HOST = "host.docker.internal"
 ENDPOINT_NAME = "This laptop"
 OVERHEAD_BYTES = 3 * (1 << 30) // 2
-MODEL_ACTIONS = ("adopt", "cancel", "resume", "delete", "load", "unload")
+MODEL_ACTIONS = ("adopt", "cancel", "resume", "delete", "load", "unload", "reload", "context")
 READY = ("ready", "loading", "loaded", "sleeping")
 REPO = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}")
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -43,12 +43,13 @@ NOT_A_MODEL = re.compile(r"^(mtp|eagle|draft)|imatrix", re.IGNORECASE)
 
 class ModelRequest(BaseModel):
     action: Literal[
-        "install", "adopt", "cancel", "resume", "delete", "load", "unload", "start", "stop", "update"
+        "install", "adopt", "cancel", "resume", "delete", "load", "unload", "reload", "context", "start", "stop", "update"
     ]
     model: str = Field("", max_length=200)
     repo: str = Field("", max_length=200)
     files: list[str] = Field(default_factory=list, max_length=100)
     run: bool = False
+    context: int = Field(0, ge=0, le=1 << 24)
 
 
 def group_versions(siblings: list[dict]) -> list[dict]:
@@ -247,6 +248,8 @@ class LaptopModels:
             if request.model not in {model["id"] for model in known}:
                 raise HTTPException(404, "This model is not on the laptop.")
             content["model"] = request.model
+            if request.action == "context":
+                content["context"] = request.context
         # The time in front keeps the clicks in order.
         name = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.json"
         atomic_write_json(str(self._folder / "requests" / name), content)

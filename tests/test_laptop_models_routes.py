@@ -221,3 +221,15 @@ def test_cookbook_ranks_for_the_laptop_only_while_companion_runs(world):
     assert (system["laptop"], system["gpu_name"]) == (True, "RTX Spark N1X")
     assert (system["gpu_vram_gb"], system["total_ram_gb"]) == (62.5, 64.0)
     assert system["cpu_cores"] == 20
+
+
+def test_length_of_the_conversation_is_passed_on(world):
+    world.tell()
+    world.post(action="context", model="A-Q4", context=65536)
+    world.post(action="reload", model="A-Q4", context=5)
+    assert world.requests() == [
+        {"action": "context", "model": "A-Q4", "context": 65536},
+        {"action": "reload", "model": "A-Q4"},
+    ]
+    assert world.post(action="context", model="A-Q4", context=-1).status_code == 422
+    assert world.post(action="context", model="B").status_code == 404

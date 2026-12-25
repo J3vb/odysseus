@@ -33,7 +33,7 @@ from companion_downloads import (
     engine_files,
     model_files,
 )
-from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_size, needs, overhead
+from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_choices, context_size, needs, overhead
 from laptop_meter import MemoryStatus
 
 PORT = 18460
@@ -203,8 +203,17 @@ class Library:
 
     def set_context(self, name, entry, room):
         need, extra = self.need(name, entry)
-        entry["context"] = context_size(need, extra, room)
-        self.change(name, context=entry["context"])
+        chosen = entry.get("chosen", 0)
+        entry["context"] = context_size(need, extra, room, chosen)
+        self.change(name, context=entry["context"], used=chosen)
+
+    def contexts(self, name, entry, room):
+        """Return what a person can choose for the length of the conversation, for the page."""
+        try:
+            need, extra = self.need(name, entry)
+        except (OSError, ValueError, TypeError, StopIteration):
+            return []
+        return context_choices(need, extra, room)
 
     def presets(self, room):
         lines = []
@@ -539,8 +548,15 @@ class Models:
 
     # What the page sees
 
+    def _room(self, statuses):
+        """Return what one model could have with the others unloaded."""
+        ready = self.library.ready()
+        loaded = [name for name, status in statuses.items() if status.get("value") in IN_MEMORY and name in ready]
+        return self._measure() + sum(self.library.memory(name, ready[name]) or 0 for name in loaded)
+
     def state(self):
         running = self.server.models() if self.server.pid() else None
+        room = self._room(running or {})
         models = []
         for name, entry in sorted(self.library.all().items()):
             status, error = entry["status"], entry.get("error") or ""
@@ -559,6 +575,10 @@ class Models:
                     "memory": self.library.memory(name, entry) if entry["status"] == "ready" else None,
                     "least": self.library.least(name, entry) if entry["status"] == "ready" else None,
                     "context": entry.get("context"),
+                    "chosen": entry.get("chosen", 0),
+                    # A model in memory keeps its length until it loads again.
+                    "again": status in (*IN_MEMORY, "sleeping") and entry.get("chosen", 0) != entry.get("used", 0),
+                    "contexts": self.library.contexts(name, entry, room) if entry["status"] == "ready" else [],
                     "run": bool(entry.get("run")),
                     "repo": entry["repo"],
                     "progress": entry.get("progress"),
@@ -575,9 +595,7 @@ class Models:
             "port": PORT,
             "gpu_use": self._gpu_use,
             "free_bytes": shutil.disk_usage(self.folder).free,
-            # What one model could have with the others unloaded.
-            "room_bytes": self._measure()
-            + sum(model["memory"] or 0 for model in models if model["status"] in IN_MEMORY),
+            "room_bytes": room,
             "models": models,
             "found": [
                 {
@@ -622,6 +640,12 @@ class Models:
             self.load(name)
         elif action == "unload":
             self.server.unload(name)
+        elif action == "context":
+            self.choose_context(name, request.get("context"))
+        elif action == "reload":
+            if name in self.server.active():
+                self.server.unload(name)
+            self.load(name)
         else:
             raise ModelError("Odysseus asked for something that does not exist.")
 
@@ -704,6 +728,24 @@ class Models:
         self._write_presets()
         if self.server.pid():
             self.server.reload()
+
+    def choose_context(self, name, size):
+        """Keep the length that a person chose, 0 for the longest that fits. It counts from the next load."""
+        entry = self.library.ready().get(name)
+        if not entry:
+            raise ModelError("This model is not downloaded yet.")
+        room = self._room(self.server.models() or {} if self.server.pid() else {})
+        sizes = [choice["size"] for choice in self.library.contexts(name, entry, room)]
+        if type(size) is not int or size not in (0, *sizes):
+            raise ModelError("This length is not possible for this model.")
+        self.library.change(name, chosen=size)
+        entry["chosen"] = size
+        if self.server.pid() and name in self.server.active():
+            if entry.get("context") == (size or sizes[0]):
+                self.library.change(name, used=size)
+            return
+        self.library.set_context(name, entry, room)
+        self._renew()
 
     def load(self, name):
         """Load next to the other models when there is room, else in their place."""

@@ -34,6 +34,14 @@
 .lm-help { margin: 8px 0 0; line-height: 1.4; }
 .lm-problem { display: block; margin: 8px 0 0; font-size: 12px; line-height: 1.4; color: var(--color-error); }
 .lm-actions { display: flex; gap: 6px; grid-row: span 2; align-items: center; }
+.lm-soft { opacity: 0.72; margin-right: 2px; }
+.lm-again { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding-top: 8px; }
+.lm-again > span { flex: 1; }
+.lm-again .cookbook-btn { position: static; margin: 0; transform: none; min-height: 28px; padding: 4px 12px; font-size: 12px; }
+.lm-context-menu { width: 290px; box-sizing: border-box; }
+.lm-context-menu .lm-help { margin: 6px 10px 6px; font-size: 11px; }
+.lm-context-menu button:disabled { opacity: 0.5; cursor: default; }
+.lm-context-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .lm-bar { height: 6px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--fg) 14%, transparent); }
 .lm-bar i { display: block; height: 100%; border-radius: 3px; background: var(--accent-primary, var(--red)); }
 

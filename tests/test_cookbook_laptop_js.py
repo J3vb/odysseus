@@ -152,3 +152,23 @@ def test_time_left(tmp_path):
         "about 2 hours left",
         "",
     ]
+
+
+def test_context_button_says_what_runs_and_what_waits(tmp_path):
+    base = {"id": "A", "status": "loaded", "context": 262144, "chosen": 0, "again": False, "contexts": [{"size": 65536}]}
+    models = [
+        {**base, "contexts": None},
+        base,
+        {**base, "status": "ready"},
+        {**base, "chosen": 65536, "again": True},
+        {**base, "chosen": 131072, "context": 49152},
+        {**base, "context": 65536, "again": True},
+    ]
+    found = run(tmp_path, f"{json.dumps(models)}.map(laptop.contextOf)")
+    assert found[0] is None
+    assert [item["label"] for item in found[1:]] == ["262k", "Automatic", "65k", "131k", "Automatic"]
+    assert [item["again"] for item in found[1:]] == [False, False, True, False, True]
+    assert found[1]["note"] == ""
+    assert found[3]["note"].startswith("Now 262k. 65k starts when the model loads again.")
+    assert found[4]["note"] == "131k did not fit in the memory, so this model runs with 49k."
+    assert found[5]["note"].startswith("Now 65k. The longest that fits starts")
