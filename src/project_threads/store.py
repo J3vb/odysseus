@@ -199,6 +199,7 @@ _ADDED_COLUMNS = (
     ("chats", "answer_for", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "folder", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "restarts", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "code_note", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "connections", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "recap", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "recap_until", "INTEGER NOT NULL DEFAULT 0"),

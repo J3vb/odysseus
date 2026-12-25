@@ -696,12 +696,19 @@ class Runner:
                 self.store.update_chat(chat["id"], branch=branch, pr_number=0, pr_state="", pr_note="", pr_problem="", pr_head="",
                                        pr_checks="[]", pr_failure="", pr_tries=0, pr_turn=0, pr_approved=0, pr_heard="")
                 chat = self.store.get_chat(chat["id"])
-            await self.pulls.sync_before_copy(project)
+            problem = await self.pulls.sync_before_copy(project)
             start = await asyncio.to_thread(
                 self.git.clone_for_thread, project["repo_path"], project["base_branch"], clone, chat["branch"])
-            self.store.update_chat(chat["id"], base_commit=start, head_commit=start)
+            start, about = await self.pulls.start_newest(project, clone, start, problem)
+            self.store.update_chat(chat["id"], base_commit=start, head_commit=start, code_note=about)
             self.store.log(project["id"], chat["id"], "copy", branch=chat["branch"], commit=start)
         return clone
+
+    async def _look_for_newer_code(self, chat_id: str, folders: list[dict]) -> str:
+        self.live[chat_id]["activity"] = "looking for newer code"
+        names = code_folders.named(folders)
+        notes = {name: await self.pulls.keep_fresh(folder) for name, folder in names.items()}
+        return "\n".join(f"Folder {name}: {about}" if len(names) > 1 else about for name, about in notes.items() if about)
 
     async def _window(self, target: models.ModelTarget) -> int:
         if self._context_window:
@@ -774,6 +781,7 @@ class Runner:
         rules = await asyncio.to_thread(
             code_rules.prompt_part, self.git, root, self.store.get_chat(chat_id)["base_commit"], window) if kind == "thread" else ""
         earlier = threads_view.earlier(self.store.list_chats(project["id"]), chat) if kind == "thread" else None
+        code_note = self.store.get_chat(chat_id)["code_note"] if kind == "thread" else "" if on_dashboard else await self._look_for_newer_code(chat_id, folders)
         notes = [_RESTART_NOTE] if again else []
         away_since, tries = 0.0, 0
         # The user sees at once that the server is away. Work that started by itself waits for it.
@@ -801,7 +809,7 @@ class Runner:
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
-                extra += [rules, earlier]
+                extra += [rules, earlier, code_note]
                 if documents:
                     extra.append(library.prompt_part(documents))
                 if len(folders) > 1:
