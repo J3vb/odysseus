@@ -98,6 +98,38 @@ def test_the_time_text_on_screen_follows_the_rounds_chosen():
     ]
 
 
+# The rounds choice of a new exam: every number up to the maximum, and what the server sends as the default.
+FORM = """
+const body = new El('div');
+const tab = new ProgressTab(body);
+const info = () => {
+  const select = body.querySelector('[data-key="rounds"]');
+  return {
+    offered: select.children.map(option => option.textContent),
+    chosen: select.children.filter(option => option._attrs.selected !== undefined).map(option => option.textContent),
+  };
+};
+tab.data = { exam: null, models: ['local-model'], model: 'local-model', rounds: 4, max_rounds: 20, has_projects: true, basis: 'old' };
+tab.draw();
+const follows = info();
+tab.data = { ...tab.data, rounds: 1 };
+tab.draw();
+console.log(JSON.stringify({ follows: follows, now: info() }));
+"""
+
+
+def progress_form():
+    lines = SOURCE.read_text(encoding="utf-8").replace("export ", "").splitlines()
+    source = "\n".join(line for line in lines if not line.startswith("import "))
+    return run(f"const window = {{ location: {{ origin: '' }} }};\n{DOM}\n{source}\n{FORM}")
+
+
+def test_the_rounds_field_offers_the_maximum_and_shows_what_the_server_sends():
+    offered = [str(number) for number in range(1, 21)]
+    assert progress_form() == {"follows": {"offered": offered, "chosen": ["4"]},
+                               "now": {"offered": offered, "chosen": ["1"]}}
+
+
 def test_says_only_that_a_way_is_better_when_it_is_clear():
     result = "{ old: 1, new: 6, count: 6, better: '%s', often: '3', is_done: %s }"
     assert progress(f"verdictText({result % ('new', 'true')})")[0] == "The new way is better"

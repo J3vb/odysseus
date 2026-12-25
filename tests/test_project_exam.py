@@ -584,3 +584,71 @@ def test_screen_shows_an_exam_in_every_state():
     beginning = {**state, "runs": [], "tasks": {}, "now": {"activity": "getting the code of the tasks", "at": 1000}}
     assert exam_view.shown(beginning, 1600)["now"]["still"] == 0 and exam_view.shown(beginning, 1600)["total"] == 0
     assert exam_view.shown(made_up([(0, 1)] * 6), 0)["result"]["better"] == "new"
+
+
+# The default of a new exam: one round, and the user can still choose more
+
+def test_a_new_exam_starts_with_one_round_unless_more_is_chosen(tmp_path, monkeypatch):
+    """ROUNDS is the default of a new exam, for the command and the screen. MAX_ROUNDS stays the most one can choose."""
+    assert (exam.ROUNDS, exam.MAX_ROUNDS) == (1, 20)
+    files = exam.Files(str(tmp_path / "exam"))
+    seen = {}
+
+    def sleep(seconds):
+        if files.has_order():
+            seen.update(files.take_order())
+        files.write(made_up([(0, 1)], status="running"))
+
+    monkeypatch.setattr(exam.time, "sleep", sleep)
+    assert exam.main(["start"], str(tmp_path)) == 0
+    assert seen == {"do": "start", "rounds": 1, "model": "", "again": False}
+
+
+async def test_the_screen_starts_a_new_exam_with_one_round(screen):
+    own, client = screen
+    shown = (await client.get("/exam")).json()
+    assert (shown["rounds"], shown["max_rounds"]) == (1, 20)
+    assert (await client.post("/exam", json={"do": "start"})).status_code == 200
+    assert own._files.read()["rounds"] == 1
+    await asyncio.wait_for(asyncio.shield(own._task), 60)
+    state = own._files.read()
+    assert (state["status"], len(state["runs"])) == ("finished", 4)
+
+
+async def test_more_rounds_can_still_be_chosen_up_to_the_maximum(screen):
+    own, client = screen
+    shown = (await client.get("/exam")).json()
+    assert (shown["rounds"], shown["max_rounds"]) == (1, 20)  # the default is one round now, the field still goes up to 20
+    assert (await client.post("/exam", json={"do": "start", "rounds": 7})).status_code == 200
+    assert own._files.read()["rounds"] == 7
+    own._files.give_order({"do": "stop"})
+    await own.look()
+    assert own._files.read()["status"] == "stopped"
+
+
+async def test_an_exam_keeps_the_rounds_it_already_has(school):
+    """The default of one round is for a new exam only; an exam that is running or stopped keeps its own number."""
+    assert exam.ROUNDS == 1
+    begun, go = asyncio.Event(), asyncio.Event()
+
+    async def slow(name, which, step, messages):
+        begun.set()
+        await go.wait()
+        return await only_new_repairs(name, which, step, messages)
+
+    own = school(slow)
+    order(own, rounds=3)
+    await own.look()
+    await asyncio.wait_for(begun.wait(), 30)
+    own._files.give_order({"do": "start", "rounds": 1, "model": "", "again": False})  # a lower order while it runs
+    await own.look()
+    assert own.is_running and own._files.read()["rounds"] == 3
+    own._files.give_order({"do": "stop"})
+    await own.look()
+    assert not own.is_running and own._files.read()["rounds"] == 3
+    go.set()
+    order(own)  # the default rounds, as the screen sends when nothing was chosen
+    await own.look()
+    assert own._files.read()["rounds"] == 3
+    own._files.give_order({"do": "stop"})
+    await own.look()
