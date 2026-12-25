@@ -20,6 +20,14 @@ export function duration(seconds) {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min`;
 }
 
+// 26 turns per round × 20 minutes per turn ≈ 8.7 hours per round.
+export function examTimeText(rounds) {
+  const count = Math.max(1, Math.round(Number(rounds) || 1));
+  const hours = Math.ceil((count * 26 * 20) / 60);
+  const words = { 1: 'one round', 2: 'two rounds' };
+  return `It takes about ${hours} hours with ${words[count] || `${count} rounds`}.`;
+}
+
 export function verdictText(result) {
   if (result.better) {
     return [`The ${result.better} way is better`, `If both were equally good, a difference this big would come up in ${result.often} of 100 exams.`];
@@ -145,7 +153,10 @@ export class ProgressTab {
     const names = models.length ? models : [''];
     const pick = (key, values, name) => h('select', {
       class: 'projects-field-input', 'data-key': key,
-      onchange: event => { this.choice[key] = key === 'rounds' ? Number(event.target.value) : event.target.value; },
+      onchange: event => {
+        this.choice[key] = key === 'rounds' ? Number(event.target.value) : event.target.value;
+        if (key === 'rounds') this.body.querySelector('[data-key="exam-time"]').textContent = examTimeText(this.choice.rounds);
+      },
     }, values.map(value => h('option', { value, selected: value === chosen[key] }, name(value))));
     const problem = !hasProjects ? 'Make a project in Projects first.' : !models.length ? 'Install a local model first.' : exam?.status === 'failed' ? exam.why : '';
     return [h('h1', {}, 'Exam on your own tasks'),
@@ -154,7 +165,8 @@ export class ProgressTab {
         h('label', { class: 'projects-field' }, 'Model', pick('model', names, name => name || 'No local model')),
         h('label', { class: 'projects-field' }, 'Rounds', pick('rounds', Array.from({ length: most }, (_, index) => index + 1), String))),
       problem && h('p', { class: 'is-error', role: 'alert' }, problem),
-      h('p', { class: 'progress-muted' }, 'It takes many hours, probably several nights with three rounds. Your own chats go first, and it goes on after a restart.',
+      h('p', { class: 'progress-muted' }, h('span', { 'data-key': 'exam-time' }, examTimeText(this.choice.rounds || rounds)),
+        ' Your own chats go first, and it goes on after a restart.',
         this.wantsAnother && ' The runs of now are put away and do not count in the new exam.'),
       h('div', { class: 'progress-buttons' },
         this.button('Start', () => this.order({ do: 'start', model: this.choice.model || model, rounds: this.choice.rounds || rounds, again: this.wantsAnother }),
