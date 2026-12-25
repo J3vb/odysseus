@@ -11,6 +11,7 @@ and the page says so.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from typing import Optional
 from src.path_confinement import PathEscape
 
 from .git_ops import remove_folder
-from .commands import LOOKING, split_command
+from .commands import is_only_looking
 from .models import ModelTarget
 from .tools import FileTools, ToolError
 
@@ -46,7 +47,16 @@ _DIFF_CHARS, _FILES_CHARS, _FILE_CHARS, _TASK_CHARS = 60_000, 120_000, 50_000, 2
 _LINES = re.compile(r"\[.*, lines \d+-(\d+) of (\d+)\]\n")
 _MAX_READS = 3
 _GITHUB_CHARS = 10_000
-_LOOKING = LOOKING | {"test", "[", "find", "diff", "cmp", "stat", "file", "sed", "awk", "sort", "egrep", "fgrep", "rg", "false"}
+# An error of Python, pytest or node, and a check that failed.
+_ERROR = re.compile(r"(?:E\s+|\s*Uncaught )?((?:[A-Za-z_][\w.]*(?:Error|Exception|Failure)|Failed)\b(?: \[\w+\])?:.*|Error: .*)")
+_ASSERT = re.compile(r"E\s+(?:assert\b|AssertionError\b)|\s*AssertionError\b|FAIL:")
+_MISSING = re.compile(
+    r"^(?:ImportError|ModuleNotFoundError|FileNotFoundError)\b|^NameError: .*is not defined|^ReferenceError: .*is not defined"
+    r"|^AttributeError: (?!'NoneType').*has no attribute|^AttributeError: .* does not have the attribute"
+    r"|^TypeError: .*(?:is not a function|is not a constructor|unexpected keyword argument|positional arguments? but)"
+    r"|does not provide an export named|Cannot find (?:module|package)")
+_PICTURE_KINDS = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpeg", b"GIF8": "gif"}
+_MAX_PICTURES, _PICTURE_BYTES, _SHOWN_CHARS = 4, 3_500_000, 20_000
 _ANSWER_TOKENS = 4_000
 
 PROVE_POINT = {"type": "function", "function": {
@@ -72,6 +82,8 @@ Answer with JSON only: {{"points": [{{"text": "...", "how": "test"}}], "question
 
 _REVIEW = """You are the checker of work that another, weaker model did. It says that it is done. Compare the task with the work, point by point.
 - That tests pass is not enough. Ask of every test: does it look at what the point says, or only at a part of it? A test of a calculation does not prove what a screen shows.
+- When a test failed on the old code only because something did not exist there yet, that says nothing about the work. Judge then by what the test checks on the new code.
+- Pictures and pages that it showed are what it says the result looks like. A drawing or a page made for it is no proof of the real screen.
 - Follow in the code what happens when the user does it, step by step. Look for cases of the task that are left out, and for claims that are not true.
 - The work is not committed, pushed, merged or in a pull request yet, and has no tests on GitHub. Odysseus or the user does that, only after you approve. That is never a mistake: a point that asks for it is ok, whatever the thread says about it.
 - Only name what is really wrong for this task. No matters of taste, no extra wishes. Say what goes wrong, and when, not how to solve it.
@@ -148,10 +160,20 @@ def clean_review(answer: dict, count: int) -> list[str]:
     return wrong + [_line(item) for item in (others if isinstance(others, list) else []) if _line(item)]
 
 
-def is_only_looking(command: str) -> bool:
-    """If a command only looks at files, so it runs nothing of the project."""
-    parts = split_command(command)
-    return parts is not None and all(words[0] in _LOOKING for words in parts)
+def only_missing(output: str) -> str:
+    """The error when a test failed on the old code only because something does not exist there, else ''."""
+    first = ""
+    for line in output.splitlines():
+        found = _ERROR.match(line)
+        if not found:
+            if _ASSERT.match(line):
+                return ""
+            continue
+        text = found[1].strip()
+        if not _MISSING.search(text):
+            return ""
+        first = first or text
+    return first[:200]
 
 
 def why_weak(how: str, about: dict) -> str:
@@ -159,6 +181,19 @@ def why_weak(how: str, about: dict) -> str:
     if is_only_looking(about["command"]):
         return "it only looks at files and runs nothing. Use a command that runs the code"
     return "it names no test file. Make a real test and name its file in test_files" if how == TEST and not about["tests"] else ""
+
+
+def picture_address(content: bytes) -> str:
+    """A picture as a model gets it, or '' when it is of a kind or size that models refuse."""
+    kind = next((name for start, name in _PICTURE_KINDS.items() if content.startswith(start)), "webp" if content[8:12] == b"WEBP" else "")
+    return f"data:image/{kind};base64,{base64.b64encode(content).decode()}" if kind and len(content) <= _PICTURE_BYTES else ""
+
+
+def without_pictures(messages: list[dict]) -> list[dict]:
+    """For a checker that cannot see. It then knows that there are pictures, but judges by the rest."""
+    note = "You cannot see the pictures. Judge by the code and the tests, and do not count it as a mistake."
+    return [message if isinstance(message["content"], str) else {**message, "content": "\n\n".join(
+        [part["text"] for part in message["content"] if part["type"] == "text"] + [note])} for message in messages]
 
 
 def is_proven(point: dict) -> bool:
@@ -276,7 +311,7 @@ class DoneCheck:
     async def _ask(self, project: dict, chat: dict, messages: list[dict], read, alone: bool = False) -> object:
         """Ask until there is an answer that can be read. A checker that is away is waited for. Alone, the thread is asked itself."""
         from .models import ModelUnavailable
-        from .runner import ModelAway, RunFailed
+        from .runner import _NO_PICTURES, ModelAway, RunFailed
 
         since, tries, unreadable = time.monotonic(), 0, 0
         while True:
@@ -286,6 +321,8 @@ class DoneCheck:
             try:
                 target: ModelTarget = await (asyncio.to_thread(self._runner._target, project, chat) if alone else asyncio.to_thread(
                     self._runner._resolve_model, project["owner"], *self.checker_of(project)))
+                if not target.sees:
+                    messages = without_pictures(messages)
                 text = await self._runner.ask_once(project, chat, target, messages, f"check-{chat['id']}", _ANSWER_TOKENS,
                                                    "" if alone else project["checker_thinking"])
                 return read(read_json(text))
@@ -295,6 +332,9 @@ class DoneCheck:
                     raise RunFailed(f"{exc}. The work is kept, but {'there is no list to prove' if alone else 'nobody checked it'}. "
                                     "Send \"continue\" to try again.") from exc
             except (ModelAway, ModelUnavailable, RunFailed) as exc:
+                if _NO_PICTURES.search(str(exc)) and any(not isinstance(message["content"], str) for message in messages):
+                    messages = without_pictures(messages)
+                    continue
                 if time.monotonic() - since > _PATIENCE_S:
                     if alone:
                         raise
@@ -414,6 +454,12 @@ class DoneCheck:
             if passed:
                 return {**result, "before": _tail(text), "why": "it also passes when your new files are empty, so it only looks if they exist. "
                                                                 "Test what they do"}
+        missing = only_missing(before)
+        if missing:
+            note = f"it fails on the old code only because something does not exist there yet ({missing})"
+            return {**result, "ok": True, "before": f"[Odysseus: {note}]\n{result['before']}", "why":
+                    f"it passes on your code, but {note}. So this shows that it is new, not that it does the right thing. "
+                    "Make sure that the test also checks the result"}
         return {**result, "ok": True, "why": "it fails on the code from before your work and passes on your code"}
 
     def _changed(self, chat: dict) -> tuple[list[str], set[str]]:
@@ -575,17 +621,20 @@ class DoneCheck:
         names = [item["path"] for item in changes["files"]]
         points = "\n\n".join(
             f"{number}. [{point['how']}] {point['text']}" + (
-                f"\nCommand: {point['proof']['command']}\nOn the new code:\n{point['proof']['output']}"
+                f"\nCommand: {point['proof']['command']}\nOdysseus ran it: {point['proof']['why']}\nOn the new code:\n{point['proof']['output']}"
                 + (f"\nOn the old code:\n{point['proof']['before']}" if point["proof"]["before"] else "") if point["proof"] else "")
             for number, point in enumerate(state["points"], 1))
         diff, said_there = changes["diff"], self._github(chat["id"])[1]
-        messages = [{"role": "system", "content": _REVIEW}, {"role": "user", "content": "\n\n".join(filter(None, [
+        shown, pictures = await asyncio.to_thread(self._shown, project, chat, clone, head)
+        about = "\n\n".join(filter(None, [
             f"# The task\n{self._task(self._asked(chat['id']))}", f"# The points\n{points}",
             said_there and f"# What came from GitHub after that\n{said_there}",
             "" if can_run else "Tests cannot run in this project, so you judge by reading alone.",
-            f"# What it says itself\n{said[:_TASK_CHARS]}",
+            f"# What it says itself\n{said[:_TASK_CHARS]}", shown,
             f"# The changes\n{diff[:_DIFF_CHARS]}{'[the rest is left out]' if len(diff) > _DIFF_CHARS else ''}" if diff else "# The changes\nNo file changed.",
-            await asyncio.to_thread(self._files, files, names)]))}]
+            await asyncio.to_thread(self._files, files, names)]))
+        messages = [{"role": "system", "content": _REVIEW},
+                    {"role": "user", "content": [{"type": "text", "text": about}, *pictures] if pictures else about}]
 
         def read(answer: dict):
             wanted = answer.get("read")
@@ -601,6 +650,33 @@ class DoneCheck:
                          {"role": "user", "content": await asyncio.to_thread(self._files, files, answer["read"])}]
         messages.append({"role": "user", "content": "Judge the points now, with what you have."})
         return await self._ask(project, chat, messages, lambda answer: clean_review(answer, len(state["points"])))
+
+    def _shown(self, project: dict, chat: dict, clone: str, head: str) -> tuple[str, list[dict]]:
+        """What the thread showed the user with show_file. That is not part of the code, so the checker cannot find it there."""
+        shown = [item for item in self._store.list_shown_files(project["id"]) if item["chat_id"] == chat["id"] and item["kind"] != "sent"]
+        changed_at = int(self._runner.git.out(clone, "show", "-s", "--format=%ct", head).strip() or 0)
+        lines, texts, pictures, room = [], [], [], _SHOWN_CHARS
+        for item in shown:
+            try:
+                with open(self._store.shown_path(item["id"]), "rb") as handle:
+                    content = handle.read()
+            except OSError:
+                continue
+            about, address = "", picture_address(content)
+            if address and len(pictures) < _MAX_PICTURES:
+                pictures.append({"type": "image_url", "image_url": {"url": address}})
+                about = f"picture {len(pictures)} below this text"
+            elif item["name"].lower().endswith((".svg", ".html")):
+                text = content.decode("utf-8", "replace")
+                about = "its text is below" if room > 0 else "left out"
+                if room > 0:
+                    texts.append(f"## {item['name']}\n{text[:room]}{'[cut off]' if len(text) > room else ''}")
+                    room -= len(text)
+            else:
+                about = "a picture that is left out here"
+            late = ", made before the last change of the code" if item["created_at"] < changed_at else ""
+            lines.append(f"- {item['name']}: {about}{late}")
+        return "\n".join(["# What it showed the user, newest first", *lines, *texts]) if lines else "", pictures
 
     @staticmethod
     def _files(files: FileTools, names: list[str]) -> str:

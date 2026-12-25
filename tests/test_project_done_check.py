@@ -38,7 +38,7 @@ class LocalBoxes:
 
     async def run(self, folder, command, box, seconds, on_text, keys=None):
         self.ran.append((folder, command))
-        done = await asyncio.to_thread(subprocess.run, ["bash", "-c", command], cwd=f"{self.folder}/threads/{folder}/repo", capture_output=True, text=True)
+        done = await asyncio.to_thread(subprocess.run, ["bash", "-o", "pipefail", "-c", command], cwd=f"{self.folder}/threads/{folder}/repo", capture_output=True, text=True)
         on_text(done.stdout + done.stderr)
         return done.returncode, ""
 
@@ -551,3 +551,69 @@ def test_the_words_on_the_screen():
 def test_the_words_when_nobody_checks():
     assert words("pointText({how: 'read'}, {by: 'Qwen4', alone: true, checked: 'x'}, 'Qwen4')") == "Not read by anyone else."
     assert words("pointText({how: 'test', ok: true}, {by: 'Qwen4', alone: true}, 'Qwen4')") == "Test fails on the old code, passes now."
+
+
+@pytest.mark.parametrize("output,missing", [
+    ("E       ImportError: cannot import name 'hours' from 'app'", True),
+    ("E   AttributeError: module 'app' has no attribute 'hours'\nFAILED test_a.py::test_a - AttributeError: module", True),
+    ("Traceback (most recent call last):\n  File \"a.py\", line 1\nModuleNotFoundError: No module named 'hours'", True),
+    ("TypeError: page.hours is not a function\n    at a.js:3", True),
+    ("SyntaxError: The requested module './a.js' does not provide an export named 'hours'", True),
+    ("E       assert 1 == 2\nE        +  where 1 = hours()", False),
+    ("E   AttributeError: 'NoneType' object has no attribute 'text'", False),
+    ("E   ImportError: cannot import name 'x'\nE   assert 1 == 2", False),
+    ("AssertionError [ERR_ASSERTION]: 1 == 2", False), ("E   KeyError: 'hours'", False), ("3 failed", False)])
+def test_failing_only_because_it_is_new(output, missing):
+    assert bool(done_check.only_missing(output)) is missing
+
+
+def test_the_thread_and_the_checker_hear_that_a_test_only_shows_that_something_is_new(work):
+    runner, project, fake = work
+    fake.checker = [POINTS, GOOD]
+    fake.worker = [write("hours.py", "def hours():\n    return 3\n"), write("check_new.py", "from hours import hours\nassert hours()\n"),
+                   prove(1, "python3 check_new.py", "check_new.py"), KEPT_WORKS, {"delta": "Done"}]
+    chat = run(runner, project)
+    assert chat["status"] == "done"
+    told = next(message["content"] for message in runner.store.list_messages(chat["id"]) if message["meta"].get("name") == "prove_point")
+    assert told.startswith("Proven: it passes on your code, but it fails on the old code only because something does not exist there yet")
+    assert "only because something does not exist there yet" in fake.of(CLAUDE[1])[-1][1]["content"]
+    assert "Odysseus: it fails on the old code only" in done_check.proof_of(chat, 1)["before"]
+
+
+PICTURE = b"\x89PNG\r\n\x1a\nscreen"
+
+
+def showing(runner, project, fake):
+    chat = runner.store.create_thread(project["id"], "Hours", "", "")
+    runner.store.update_chat(chat["id"], branch="odysseus/hours")
+    runner.store.show_file(project["id"], chat["id"], "screen.png", "image", PICTURE)
+    runner.store.show_file(project["id"], chat["id"], "sketch.svg", "image", b"<svg>the sketch</svg>")
+    runner.store.show_file(project["id"], runner.store.main_chat(project["id"])["id"], "other.png", "image", PICTURE)
+
+    async def go():
+        runner.send(chat["id"], "Show the hours")
+        await settle(runner)
+        return runner.store.get_chat(chat["id"])
+    return asyncio.run(go())
+
+
+def test_the_checker_sees_what_the_thread_showed(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [POINTS, GOOD], [*WORK, {"delta": "Done, see screen.png"}]
+    assert showing(runner, project, fake)["status"] == "done"
+    text, *pictures = fake.of(CLAUDE[1])[-1][1]["content"]
+    assert "- screen.png: picture 1 below this text" in text["text"] and "<svg>the sketch</svg>" in text["text"]
+    assert "other.png" not in text["text"]
+    assert [picture["image_url"]["url"].startswith("data:image/png;base64,") for picture in pictures] == [True]
+
+
+def test_a_checker_that_cannot_see_judges_the_rest(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [POINTS, {"error": "image input is not supported"}, GOOD], [*WORK, {"delta": "Done"}]
+    assert showing(runner, project, fake)["status"] == "done"
+    last = fake.of(CLAUDE[1])[-1][1]["content"]
+    assert isinstance(last, str) and "You cannot see the pictures" in last and "- screen.png" in last
+
+
+def test_a_picture_that_models_refuse_is_only_named():
+    assert done_check.picture_address(b"BM") == "" and done_check.picture_address(PICTURE + b"x" * 4_000_000) == ""

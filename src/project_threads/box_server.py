@@ -170,12 +170,14 @@ def supervise(repo: str, home: str, temporary: str, command: str, keys: dict[str
         try:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, ready_to_stop)
             os.setsid()
+            # Python ignores this signal, and programs would take that over. With pipefail, cat | head would then fail.
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
             os.nice(5)
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
             os.chdir(repo)
             close_off([repo, home, temporary])
-            os.execve("/bin/bash", ["bash", "-c", command], {**keys, **_environment(home, temporary)})
+            os.execve("/bin/bash", ["bash", "-o", "pipefail", "-c", command], {**keys, **_environment(home, temporary)})
         except BaseException as exc:
             os.write(2, f"The command did not start: {exc}\n".encode())
             os._exit(126)
