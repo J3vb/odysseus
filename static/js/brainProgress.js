@@ -41,6 +41,21 @@ export function canUseNew(exam, basis) {
   return basis === 'old' && (exam.result.better === 'new' || (exam.status !== 'running' && !exam.result.better));
 }
 
+// Plain text of the results, for the "Copy results" button: no HTML, the model, the runs done, the score of both ways, and per task how many runs were right.
+export function resultsText(exam) {
+  const { result } = exam;
+  const score = way => `${WAY_NAMES[way]}: ${result[way]} of ${result.count} right the first time`;
+  const task = item => {
+    const counts = WAYS.map(([way]) => {
+      const runs = item.runs[way].filter(right => right !== null);
+      return `${WAY_NAMES[way].toLowerCase()} ${runs.filter(Boolean).length} of ${runs.length} runs right`;
+    });
+    return `${item.title} — ${counts.join(', ')}`;
+  };
+  return ['Exam on your own tasks', `Model: ${exam.model}`, `Runs done: ${exam.done} of ${exam.total}`, score('old'), score('new'),
+    '', 'Per task:', ...exam.tasks.map(task)].join('\n');
+}
+
 export function nowText(now, tasks) {
   const task = tasks.find(item => item.id === now.task);
   const place = task ? `${task.title}, ${WAY_NAMES[now.basis].toLowerCase()}, round ${now.round}.` : '';
@@ -187,10 +202,11 @@ export class ProgressTab {
       this.draw();
     });
     const goOn = rounds => this.order({ do: 'start', rounds });
+    const copy = button('Copy results', () => uiModule.copyToClipboard(resultsText(exam)), { 'data-key': 'Copy results' });
     const buttons = {
-      running: [this.button('Stop', () => this.order({ do: 'stop' }))],
-      stopped: [again, this.button('Go on', () => goOn(exam.rounds), { kind: 'is-main' })],
-      finished: [again, exam.can_add_rounds && this.button('2 more rounds', () => goOn(exam.rounds + 2))],
+      running: [this.button('Stop', () => this.order({ do: 'stop' })), copy],
+      stopped: [again, copy, this.button('Go on', () => goOn(exam.rounds), { kind: 'is-main' })],
+      finished: [again, copy, exam.can_add_rounds && this.button('2 more rounds', () => goOn(exam.rounds + 2))],
     }[exam.status];
     const isReady = exam.tasks.length > 0 && (exam.done > 0 || Boolean(exam.now?.task) || exam.status !== 'running');
     return [

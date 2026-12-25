@@ -113,6 +113,18 @@ def add_sample_data(folder: str) -> None:
            error="The model server does not answer", summary="The model server does not answer")
     thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")
 
+    # A finished exam on two tasks, so the Progress tab shows its results and the "Copy results" button.
+    runs = [{"task": task, "basis": name, "round": 1, "passed": passed, "seconds": 600, "steps": 12,
+             "ended": True, "tests": True, "questions": 0}
+            for task, old, new in (("0001", True, True), ("0002", False, True)) for name, passed in (("old", old), ("new", new))]
+    exam_dir = os.path.join(DATA_DIR, "project_threads", "exam")
+    os.makedirs(exam_dir)
+    with open(os.path.join(exam_dir, "state.json"), "w", encoding="utf-8") as file:
+        json.dump({"id": "demo-exam", "started_at": time.time(), "status": "finished", "why": "", "rounds": 1,
+                   "about": {"model": MODEL, "bases": {"old": {}, "new": {}}},
+                   "tasks": {"0001": {"title": "Count the hours", "problem": ""}, "0002": {"title": "Fix the login bug", "problem": ""}},
+                   "runs": runs}, file)
+
 
 def serve(folder: str, port: int) -> None:
     sys.path.insert(0, ROOT)

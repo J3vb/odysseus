@@ -149,3 +149,111 @@ def test_what_it_does_now():
     assert progress(f"nowText({{ task: '11', basis: 'old', round: 2, activity: 'thinking', steps: 14, seconds: 720 }}, {tasks})") == [
         "Make the backup work, old way, round 2.", "Step 14, 12 min, thinking."]
     assert progress(f"nowText({{ activity: 'checking task 3 of 13' }}, {tasks})") == ["", "Checking task 3 of 13."]
+
+
+# ── The "Copy results" button ──
+
+UI_JS = Path(__file__).resolve().parents[1] / "static" / "js" / "ui.js"
+
+
+def ui_copy_source():
+    """The shared copy helper the "Copy for Claude" button of problems.js uses, exactly as the browser runs it."""
+    text = UI_JS.read_text(encoding="utf-8")
+    start = text.index("export async function copyToClipboard")
+    end = text.index("\n}", start) + 2
+    return text[start:end].replace("export ", "")
+
+
+# A finished exam with two tasks and two rounds: one run of task 2 was not done in one way.
+EXAM = """{
+  status: 'finished', model: 'demo-model', rounds: 2, done: 3, total: 4, can_add_rounds: false, why: '', now: null, seconds_left: null,
+  tasks: [
+    { id: '1', title: 'Fix the backup', runs: { old: [true, false], new: [true, true] } },
+    { id: '2', title: 'Ship the report', runs: { old: [null, true], new: [true, null] } },
+  ],
+  left_out: [],
+  numbers: {
+    old: { seconds: 600, steps: 12, said_done: 0, unfinished: 0, questions: 1 },
+    new: { seconds: 500, steps: 10, said_done: 0, unfinished: 0, questions: 0 },
+  },
+  result: { old: 2, new: 2, count: 4, better: '', often: '', is_done: true },
+}"""
+
+COPY_TEXT = [
+    "Exam on your own tasks",
+    "Model: demo-model",
+    "Runs done: 3 of 4",
+    "Old way: 2 of 4 right the first time",
+    "New way: 2 of 4 right the first time",
+    "",
+    "Per task:",
+    "Fix the backup — old way 1 of 2 runs right, new way 2 of 2 runs right",
+    "Ship the report — old way 1 of 1 runs right, new way 1 of 1 runs right",
+]
+
+
+def test_the_copy_text_names_the_model_the_runs_and_both_scores():
+    text = progress(f"resultsText({EXAM})")
+    assert text.split("\n") == COPY_TEXT
+    assert "<" not in text and ">" not in text
+
+
+def test_the_copy_text_counts_the_right_runs_per_task_per_way():
+    lines = progress(f"resultsText({EXAM})").split("\n")
+    assert lines[-2:] == [
+        "Fix the backup — old way 1 of 2 runs right, new way 2 of 2 runs right",
+        "Ship the report — old way 1 of 1 runs right, new way 1 of 1 runs right",
+    ]
+
+
+# The button and the real copy helper of ui.js, on a page with and without navigator.clipboard.
+COPY_DOM = DOM + """
+let selected = null; const added = []; const removed = []; const commands = []; const written = [];
+document.body = new El('body');
+document.execCommand = command => { commands.push(command); return true; };
+El.prototype.select = function () { selected = this; };
+El.prototype.appendChild = function (kid) { added.push(kid); };
+El.prototype.removeChild = function (kid) { removed.push(kid); };
+El.prototype.style = {};
+const showToast = () => {};
+uiModule.copyToClipboard = text => copyToClipboard(text);
+""" + ui_copy_source()
+
+COPY_BODY = """
+const body = new El('div');
+const tab = new ProgressTab(body);
+tab.data = { exam: """ + EXAM + """, models: ['demo-model'], model: 'demo-model', rounds: 2, max_rounds: 20, has_projects: true, basis: 'old' };
+tab.draw();
+const click = async () => {
+  const btn = body.querySelector('[data-key="Copy results"]');
+  await btn._listeners.click[0]({ target: btn });
+  return { label: btn.textContent, written, value: selected ? selected.value : null, commands, added: added.length, removed: removed.length };
+};
+console.log(JSON.stringify(await click()));
+"""
+
+CLIPBOARD_ON = "const navigator = { clipboard: { writeText: async text => { written.push(text); } } };"
+CLIPBOARD_OFF = "const navigator = {};"
+
+
+def copy_screen(navigator_stub):
+    lines = SOURCE.read_text(encoding="utf-8").replace("export ", "").splitlines()
+    source = "\n".join(line for line in lines if not line.startswith("import "))
+    script = f"const window = {{ location: {{ origin: '' }} }};\n{COPY_DOM}\n{source}\n{navigator_stub}\n{COPY_BODY}"
+    return run(script)
+
+
+def test_the_button_copies_the_results_with_the_clipboard_of_a_secure_page():
+    found = copy_screen(CLIPBOARD_ON)
+    assert found["label"] == "Copy results"
+    assert found["written"] == ["\n".join(COPY_TEXT)]
+    assert found["commands"] == [] and found["value"] is None
+
+
+def test_the_button_still_copies_without_the_clipboard_on_plain_http():
+    found = copy_screen(CLIPBOARD_OFF)
+    assert found["label"] == "Copy results"
+    assert found["written"] == []
+    assert found["value"] == "\n".join(COPY_TEXT)
+    assert found["commands"] == ["copy"]
+    assert found["added"] == 1 and found["removed"] == 1
