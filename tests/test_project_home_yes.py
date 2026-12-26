@@ -11,6 +11,7 @@ if sys.platform != "linux":
 from src.project_threads import commands, done_check, models
 from src.project_threads.commands import MODE_NUMBERS, NO_INTERNET, RUN_COMMAND, with_home
 from src.project_threads.git_ops import GitError
+from src.project_threads.store import Store
 from src.project_threads.tools import ToolError
 from tests.test_project_commands import box, client, needs_box, places, results, thread, until  # noqa: F401
 from tests.test_project_done_check import GOOD, POINTS, build
@@ -413,9 +414,45 @@ async def test_after_home_the_user_sends_the_work_to_github(world):  # noqa: F81
     assert (chat["status"], chat["pr_state"], chat["pr_problem"]) == ("done", "blocked", "home")
     assert "home network" in chat["pr_note"] and github.head(chat["branch"]) == sent
 
-    await runner.pulls.retry(project, chat["id"])
+    # Only the version that the user looked at goes out.
+    for looked_at, says in (("", "Look at the changes first"), (sent, "changed after you looked")):
+        with pytest.raises(GitError, match=says):
+            await runner.pulls.retry(project, chat["id"], looked_at)
+    assert github.head(chat["branch"]) == sent and runner.store.get_chat(chat["id"])["pr_problem"] == "home"
+    await runner.pulls.retry(project, chat["id"], chat["head_commit"])
     chat = runner.store.get_chat(chat["id"])
     assert chat["pr_state"] == "testing" and github.head(chat["branch"]) not in ("", sent)
+
+    # A closed pull request is not a way around it, and the work goes in a new one.
+    old = chat["pr_number"]
+    await runner.pulls.close(project, chat["id"])
+    await runner.pulls.retry(project, chat["id"])
+    chat = runner.store.get_chat(chat["id"])
+    assert (chat["pr_state"], chat["pr_problem"]) == ("blocked", "home")
+    await runner.pulls.retry(project, chat["id"], chat["head_commit"])
+    chat = runner.store.get_chat(chat["id"])
+    assert chat["pr_state"] == "testing" and chat["pr_number"] not in (0, old)
+
+
+def test_a_thread_from_before_the_update_that_had_the_keys_is_known(tmp_path):
+    store = Store(str(tmp_path / "data"))
+    marks = {}
+    for name, fields, key, ran in (("on", {"commands_home": 1}, False, True), ("off with a key", {}, True, True),
+                                   ("never", {}, False, True), ("no command", {"commands_home": 1}, True, False)):
+        project = store.create_project("me", name, str(tmp_path), "main")
+        store.update_project(project["id"], **fields)
+        if key:
+            store.save_project_key(project["id"], "UNRAID_API_KEY", KEY)
+        chat = store.create_thread(project["id"], name)
+        if ran:
+            store.add_message(chat["id"], "assistant", "", {"tool_calls": [call("run_command", command="ls")]})
+        marks[name] = chat["id"]
+    with store._db() as db:
+        db.execute("ALTER TABLE chats DROP COLUMN home_since")
+    store = Store(str(tmp_path / "data"))
+    assert {name for name, chat in marks.items() if store.get_chat(chat)["home_since"]} == {"on", "off with a key"}
+    first = store.get_chat(marks["on"])["home_since"]
+    assert Store(str(tmp_path / "data")).get_chat(marks["on"])["home_since"] == first
 
 
 @needs_box

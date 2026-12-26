@@ -101,6 +101,7 @@ class MergeRules(BaseModel):
 
 class PullAction(BaseModel):
     action: Literal["retry", "close"]
+    head_commit: str = Field(default="", max_length=64)
 
 
 class CommandRules(BaseModel):
@@ -792,7 +793,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if chat["status"] in OPEN_STATUSES:
             raise HTTPException(409, "This thread is still working, or waits for your answer")
         try:
-            await getattr(service().pulls, body.action)(project, chat_id)
+            if body.action == "retry":
+                await service().pulls.retry(project, chat_id, body.head_commit)
+            else:
+                await service().pulls.close(project, chat_id)
         except (Busy, GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
         return show_chat(service().store.get_chat(chat_id))

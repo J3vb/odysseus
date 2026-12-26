@@ -1812,7 +1812,8 @@ function renderNext(chat) {
     isFree && hasStopped(chat) && button(chat.status === 'error' ? 'Try again' : 'Go on', () => attempt(() => goOn(chat))),
     canMerge && (view === 'changes' ? button('Merge', () => attempt(() => mergeThread(chat.id)), { symbol: 'merge', disabled: !shownCommit })
       : button('Look and merge', () => viewThread('changes'))),
-    problem === 'home' && view !== 'changes' ? button('Look and send', () => viewThread('changes')) : retry && button(retry, () => pullAction(chat, 'retry')),
+    problem === 'home' && view !== 'changes' ? button('Look and send', () => viewThread('changes')) :
+      retry && button(retry, () => pullAction(chat, 'retry', shownCommit), { disabled: problem === 'home' && !shownCommit }),
   ].filter(Boolean);
   buttons[0]?.classList.add('is-main');
   place.hidden = !buttons.length && problem !== 'folder';
@@ -1874,8 +1875,8 @@ function testList(pull) {
   }));
 }
 
-async function pullAction(chat, action) {
-  await attempt(() => api(`/chats/${chat.id}/pull-request`, 'POST', { action }));
+async function pullAction(chat, action, shownCommit = '') {
+  await attempt(() => api(`/chats/${chat.id}/pull-request`, 'POST', { action, head_commit: shownCommit }));
   await attempt(refresh);
 }
 
@@ -1899,7 +1900,7 @@ export function diffNode(diff) {
 async function renderChanges(pane) {
   const changes = await api(`/chats/${pane.chatId}/changes`);
   if (pane !== _threadPane || pane.view !== 'changes') return;
-  // Merging approves exactly the version that is on the screen.
+  // Merging, and sending after the home network was used, approve exactly the version that is on the screen.
   pane.shownCommit = changes.head_commit;
   renderNext(chatById(pane.chatId));
   if (!changes.files.length) {

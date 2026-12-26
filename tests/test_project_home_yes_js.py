@@ -116,3 +116,19 @@ def test_work_that_waits_before_github_is_not_a_failure():
         chat, {**chat, "id": "d", "pull": {**pull, "problem": ""}})
     assert (kind, words, step) == ("ready", "waits for you before GitHub", "Look") and why == "look before it goes to GitHub"
     assert other == ["bad", "not sent to GitHub"]
+
+
+def test_sending_waits_until_the_changes_are_on_the_screen():
+    pull = {"number": 0, "state": "blocked", "note": WAITS_AFTER_HOME, "problem": AFTER_HOME, "failure": "", "url": "", "checks": [], "can_merge": False, "can_retry": True}
+    before, after, calls = screen("""
+        _threadPane = { chatId: 'c', view: 'changes', next: document.createElement('div'), shownCommit: '' };
+        refresh = async () => {};
+        const send = () => { renderNext(_chats[0]); return _threadPane.next.all(node => node.tagName === 'button').map(node => [node.textContent, !node.disabled]); };
+        const before = send();
+        _threadPane.shownCommit = 'abc';
+        const after = send();
+        await press(_threadPane.next, 'Send to GitHub');
+        return [before, after, sent.filter(item => item[0] === 'POST')];""",
+                                  {**CHAT, "status": "done", "has_changes": True, "after_home": True, "pull": pull})
+    assert before == [["Send to GitHub", False]] and after == [["Send to GitHub", True]]
+    assert calls == [["POST", "/chats/c/pull-request", {"action": "retry", "head_commit": "abc"}]]
