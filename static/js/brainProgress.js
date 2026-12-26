@@ -88,7 +88,9 @@ export class ProgressTab {
     this.isBusy = false;
     this.wantsAnother = false;
     this.choice = {};
-    this.run = null;
+    this.run = null; // the run that is open or still loading
+    this.shown = null; // the run that is on the screen, nothing for the overview
+    this.runScroll = 0;
     this.turn = 0;
     this.onVisible = () => !document.hidden && this.load();
   }
@@ -145,6 +147,7 @@ export class ProgressTab {
   // Only when something changed, so a choice that is open on the screen stays open.
   draw() {
     const now = JSON.stringify([this.data, this.isBusy, this.wantsAnother]);
+    if (this.shown) this.updateSteps();
     if (this.run || now === this.drawn) return;
     this.drawn = now;
     const { exam } = this.data;
@@ -289,12 +292,39 @@ export class ProgressTab {
 
   // ── One run ──
 
+  // The finished runs in the order of the table: per task, the old way and then the new way, then the rounds.
+  // A run counts when it is done: in the table only null means it is still busy or not done yet.
+  finishedRuns(exam) {
+    const turns = [];
+    exam.tasks.forEach(task => WAYS.forEach(([way]) => task.runs[way].forEach((right, index) => {
+      if (right !== null) turns.push({ key: `${task.id}/${way}/${index + 1}`, task, way, round: index + 1 });
+    })));
+    return turns;
+  }
+
+  // The finished runs before and after this one. By key and not by the task object, because load() replaces the data.
+  around(key) {
+    const turns = this.data.exam?.tasks ? this.finishedRuns(this.data.exam) : [];
+    const at = turns.findIndex(item => item.key === key);
+    return at < 0 ? {} : { previous: turns[at - 1], next: turns[at + 1] };
+  }
+
+  // A run can become done while another one is being read.
+  updateSteps() {
+    const { previous, next } = this.around(this.shown.key);
+    this.body.querySelector('[data-key="Previous"]')?.toggleAttribute('disabled', !previous);
+    this.body.querySelector('[data-key="Next"]')?.toggleAttribute('disabled', !next);
+  }
+
   async openRun(task, way, round) {
     const own = { key: `${task.id}/${way}/${round}` };
+    // The scroll of the exam overview is kept while you walk from run to run, so "Back to the exam" always lands there.
+    const scrolled = this.shown ? this.runScroll : this.body.scrollTop;
+    this.runScroll = scrolled;
     this.run = own;
-    const scrolled = this.body.scrollTop;
     const back = () => {
       this.run = null;
+      this.shown = null;
       this.drawn = '';
       this.draw();
       this.body.scrollTop = scrolled;
@@ -304,19 +334,28 @@ export class ProgressTab {
     try {
       run = await api(`/runs/${encodeURIComponent(task.id)}/${way}/${round}`);
     } catch (error) {
-      if (this.run === own) this.run = null;
+      // Back to what is on the screen: an open run stays open, and the overview goes on with its updates.
+      if (this.run === own) this.run = this.shown;
       uiModule.showError(error.message);
       return;
     }
     if (this.run !== own || !this.isOpen) {
-      if (this.run === own) this.run = null;
+      if (this.run === own) this.run = this.shown;
       return;
     }
+    this.shown = own;
     const { result } = run;
     const outcome = result.passed ? 'Right the first time' : !result.ended ? `Did not finish: ${result.why}` : 'It said it was done, but the tests fail';
     const did = item => h('li', {}, `${TOOLS[item.tool] || item.tool.replaceAll('_', ' ')} `, item.on && h('code', {}, item.on));
-    const backButton = button('Back to the exam', back, { symbol: 'back' });
-    this.body.replaceChildren(h('div', { class: 'progress-page progress-run' }, h('div', {}, backButton),
+    const backButton = button('Back to the exam', back, { symbol: 'back', 'data-key': 'Back to the exam' });
+    const { previous, next } = this.around(own.key);
+    const step = side => {
+      const to = this.around(own.key)[side]; // looked up at the click, the data can be newer than the page
+      if (to) this.openRun(to.task, to.way, to.round);
+    };
+    const previousButton = button('Previous', () => step('previous'), { symbol: 'back', disabled: !previous, 'data-key': 'Previous' });
+    const nextButton = button('Next', () => step('next'), { symbol: 'right', disabled: !next, 'data-key': 'Next' });
+    this.body.replaceChildren(h('div', { class: 'progress-page progress-run' }, h('div', { class: 'progress-buttons' }, backButton, previousButton, nextButton),
       h('h1', {}, task.title),
       h('p', { class: `progress-outcome ${result.passed ? 'is-right' : 'is-wrong'}` }, `${outcome}.`),
       h('p', { class: 'progress-muted' }, `${WAY_NAMES[way]}, round ${round}, ${duration(result.seconds)}, ${result.steps} steps, questions: ${result.questions}`),

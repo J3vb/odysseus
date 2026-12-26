@@ -62,6 +62,8 @@ def environment(folder: str, port: int) -> dict[str, str]:
 # Inside the server
 
 def add_sample_data(folder: str) -> None:
+    import gzip
+
     from core.auth import AuthManager
     from core.constants import AUTH_FILE, DATA_DIR
     from core.database import ModelEndpoint, SessionLocal
@@ -122,17 +124,36 @@ def add_sample_data(folder: str) -> None:
            error="The model server does not answer", summary="The model server does not answer")
     thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")
 
-    # A finished exam on two tasks, so the Progress tab shows its results and the "Copy results" button.
-    runs = [{"task": task, "basis": name, "round": 1, "passed": passed, "seconds": 600, "steps": 12,
-             "ended": True, "tests": True, "questions": 0}
-            for task, old, new in (("0001", True, True), ("0002", False, True)) for name, passed in (("old", old), ("new", new))]
-    exam_dir = os.path.join(DATA_DIR, "project_threads", "exam")
-    os.makedirs(exam_dir)
-    with open(os.path.join(exam_dir, "state.json"), "w", encoding="utf-8") as file:
-        json.dump({"id": "demo-exam", "started_at": time.time(), "status": "finished", "why": "", "rounds": 1,
-                   "about": {"model": MODEL, "bases": {"old": {}, "new": {}}},
-                   "tasks": {"0001": {"title": "Count the hours", "problem": ""}, "0002": {"title": "Fix the login bug", "problem": ""}},
-                   "runs": runs}, file)
+    # A finished exam on the sample tasks, so the Progress tab of Second brain has results to copy and runs to open. See src/project_threads/exam.py.
+    exam_folder = os.path.join(DATA_DIR, "project_threads", "exam")
+    exam_tasks = {"1": "Show the hours of a run", "2": "Repair the total"}
+    right = {("1", "old"): True, ("1", "new"): True, ("2", "old"): False, ("2", "new"): True}
+    runs = []
+    for number in (1, 2):
+        for task, title in exam_tasks.items():
+            for way in ("old", "new"):
+                result = {"passed": right[task, way], "ended": True, "tests": 3, "count": 3, "seconds": 480.0, "steps": 9, "questions": 0, "why": ""}
+                runs.append({"task": task, "basis": way, "round": number, **result})
+                kept = {
+                    "messages": [
+                        {"role": "user", "content": f"Redo this pull request, the {way} way: {title}."},
+                        {"role": "assistant", "content": "I looked at the code, changed it and ran the tests.",
+                         "meta": {"tool_calls": [{"function": {"name": "run_command", "arguments": '{"command": "python3 test_hours.py"}'}}]}},
+                    ],
+                    "result": result,
+                    "tests": "3 passed in 0.4s" if right[task, way] else "test_hours.py::test_hours FAILED",
+                    "changes": "--- a/hours.py\n+++ b/hours.py\n@@\n-    return run['minutes']\n+    return run['minutes'] / 60\n",
+                }
+                path = os.path.join(exam_folder, "runs", "20261224-000000", f"{task}-{way}-{number}.json.gz")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with gzip.open(path, "wt", encoding="utf-8") as file:
+                    json.dump(kept, file)
+    state = {"id": "20261224-000000", "started_at": time.time() - 7200, "status": "finished", "why": "", "rounds": 2,
+             "about": {"model": MODEL, "bases": {"old": True, "new": True}},
+             "tasks": {task: {"title": title, "problem": ""} for task, title in exam_tasks.items()}, "runs": runs}
+    os.makedirs(exam_folder, exist_ok=True)
+    with open(os.path.join(exam_folder, "state.json"), "w", encoding="utf-8") as file:
+        json.dump(state, file)
 
 
 def keep_laptop(folder: str) -> None:
