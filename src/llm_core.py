@@ -1734,12 +1734,25 @@ def _uses_max_completion_tokens(model: str) -> bool:
 # not a reasoning model and accepts temperature normally.)
 _FIXED_TEMPERATURE_MODELS = ("o1", "o3", "o4", "gpt-5", "kimi-for-coding")
 
+# Anthropic's `claude-fable` line deprecates `temperature` outright: sending the
+# field at all returns HTTP 400 "temperature is deprecated for this model"
+# (reported 26-12-2026 via the dashboard main chat with `claude-fable-5-2`).
+# Anthropic may ship later fable releases, so the whole id family is gated —
+# but only at the id boundary: after stripping any provider prefix, the id must
+# be exactly `claude-fable` or start with `claude-fable` followed by `-`/`_`/`.`,
+# so a name that merely contains "fable" (e.g. `mythical-fable-1`,
+# `claude-fableton-3`) keeps its temperature.
+_CLAUDE_FABLE_FAMILY = re.compile(r"^claude-fable(?:[-_.].*)?$")
+
 def _restricts_temperature(model: str) -> bool:
     """Check if a model rejects any non-default temperature."""
     if not model:
         return False
     m = model.lower()
-    return any(m.startswith(p) or f"/{p}" in m for p in _FIXED_TEMPERATURE_MODELS)
+    if any(m.startswith(p) or f"/{p}" in m for p in _FIXED_TEMPERATURE_MODELS):
+        return True
+    model_id = m.rsplit("/", 1)[-1]
+    return bool(_CLAUDE_FABLE_FAMILY.match(model_id))
 
 
 # The official Moonshot API fixes temperature at 1.0 in thinking mode and 0.6
@@ -1952,7 +1965,10 @@ def _build_anthropic_payload(model, messages, temperature, max_tokens, stream=Fa
     }
     # Opus 4.7+ removed the sampling parameters — sending `temperature` (even 0.0)
     # returns HTTP 400. Omit it for those models; older Claude models still take it.
-    if not _anthropic_rejects_temperature(model):
+    # The `claude-fable` line deprecates `temperature` too (HTTP 400 "temperature
+    # is deprecated for this model"); `_restricts_temperature` knows that family,
+    # so both gates share one source of truth instead of a parallel list.
+    if not (_anthropic_rejects_temperature(model) or _restricts_temperature(model)):
         payload["temperature"] = temperature
     if system_parts:
         system_text = "\n\n".join(system_parts)
