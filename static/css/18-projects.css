@@ -311,6 +311,7 @@ body.projects-open .chat-container { display: none; }
 .projects-time .is-recap { background: var(--time-recap); }
 
 .projects-time[hidden] { display: none; }
+.projects-time > summary .projects-time-copy { flex: none; min-height: 26px; padding: 0 10px; font-size: 12px; }
 .projects-time-bar { display: flex; gap: 2px; height: 14px; margin: 2px 0 10px; }
 .projects-time-bar i { flex: 0 1 0; min-width: 2px; }
 .projects-time-bar i:first-child { border-radius: 4px 0 0 4px; }
