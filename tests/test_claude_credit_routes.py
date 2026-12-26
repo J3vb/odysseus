@@ -313,7 +313,7 @@ def test_without_a_key_it_stays_calm(web, monkeypatch):
 
 def test_an_error_has_no_stacktrace_and_no_numbers(web, monkeypatch):
     seed(web)
-    costs(monkeypatch, error="Anthropic refuses the admin key. Check it in the credit settings.")
+    costs(monkeypatch, error="Anthropic does not recognise this key. Check it in the credit settings.")
     answer = web.get("/api/claude-credit")
     assert answer.status_code == 200
     found = answer.json()
@@ -390,7 +390,7 @@ def test_a_strange_character_in_the_key_is_calm(web):
     answer = web.get("/api/claude-credit")
     assert answer.status_code == 200
     found = answer.json()
-    assert found["status"] == "error" and "refuses the admin key" in found["message"]
+    assert found["status"] == "error" and "strange character" in found["message"]
     assert found["used"] is None and KEY not in answer.text
 
 
@@ -429,13 +429,80 @@ def test_the_cost_request_uses_the_admin_api(web, monkeypatch):
     assert (cost["amount"], cost["currency"]) == (412.80, "USD")
 
 
-@pytest.mark.parametrize("status,message", [(401, "refuses"), (403, "refuses"), (500, "could not be checked")])
+@pytest.mark.parametrize("status,message", [
+    (401, "Anthropic does not recognise this key. Check it in the credit settings."),
+    (403, "This key does not work for the cost API. It may lack the admin role, or API access may be "
+          "off. Check it in the credit settings."),
+    (404, "Anthropic does not know this cost API address (404). The address and the beta are fixed "
+          "in Odysseus, so this is not a problem with your key."),
+    (500, "The credit could not be checked. Try again later.")])
 def test_an_unhappy_answer_stays_a_short_sentence(web, monkeypatch, status, message):
+    """The whole sentence, not just a piece: a message must not send the user to look for something
+    the credit settings do not hold. The address and the beta are fixed in the code, so only 401 and
+    403 — a problem with the key — may point to the credit settings."""
     monkeypatch.setattr(routes.httpx, "get", lambda *a, **k: FakeResponse(status))
     with pytest.raises(routes.CreditError) as problem:
         routes._cost_since(KEY, datetime(2026, 12, 17, tzinfo=timezone.utc))
-    assert message in problem.value.message
+    assert problem.value.message == message
     assert KEY not in problem.value.message
+    if status in (401, 403):
+        assert "credit settings" in problem.value.message  # a problem with the key: the form can fix it
+    else:
+        assert "credit settings" not in problem.value.message  # 404 and 500 are not the key's fault
+
+
+def test_anthropic_gets_a_word_when_its_reason_is_safe(web, monkeypatch):
+    """The status says what kind of problem it is; a short, safe reason of Anthropic is added.
+    The reason here holds nothing that looks like a key: tests use only the placeholder sk-ant-DEMO."""
+    body = {"error": {"type": "authentication_error",
+                      "message": "authentication failed for this organization"}}
+    monkeypatch.setattr(routes.httpx, "get", lambda *a, **k: FakeResponse(401, body))
+    with pytest.raises(routes.CreditError) as problem:
+        routes._cost_since(KEY, datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert problem.value.message == ("Anthropic does not recognise this key. Check it in the credit settings. "
+                                     "Anthropic says: authentication failed for this organization.")
+    assert KEY not in problem.value.message
+
+
+def test_safe_detail_cuts_tokens_that_look_like_a_key():
+    """_safe_detail cuts anything sk-…-shaped out of a reason, and shows nothing at all when the
+    body echoes the stored key. Only the placeholder sk-ant-DEMO is used: no other key-shaped text
+    in tests, because a longer one stops the pull request (see KEY above)."""
+    response = FakeResponse(401, {"error": {"message": "bad token sk-ant-DEMO in there"}})
+    # Another key stored: the token is cut, the rest of the reason stays.
+    assert routes._safe_detail(response, "another-key") == "bad token in there"
+    # The stored key itself echoed back: nothing of it may be shown.
+    assert routes._safe_detail(response, KEY) == ""
+
+
+def test_an_unsafe_or_empty_reason_adds_nothing(web, monkeypatch):
+    """A body without a readable message, or one that echoes the stored key, adds no "Anthropic says"."""
+    for body in ({"error": {"message": f"bad key {KEY} here"}}, {"error": "geen dict"}, ["geen dict"], None):
+        monkeypatch.setattr(routes.httpx, "get", lambda *a, _b=body, **k: FakeResponse(403, _b))
+        with pytest.raises(routes.CreditError) as problem:
+            routes._cost_since(KEY, datetime(2026, 12, 17, tzinfo=timezone.utc))
+        assert "Anthropic says" not in problem.value.message
+        assert "does not work for the cost API" in problem.value.message
+        assert KEY not in problem.value.message
+
+
+def test_a_long_reason_is_cut_short(web, monkeypatch):
+    body = {"error": {"message": "x" * 500}}
+    monkeypatch.setattr(routes.httpx, "get", lambda *a, **k: FakeResponse(401, body))
+    with pytest.raises(routes.CreditError) as problem:
+        routes._cost_since(KEY, datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert len(problem.value.message) < 250
+
+
+def test_the_log_only_gets_the_status_code(web, monkeypatch, caplog):
+    """The key may never reach a log line, not even through the error of the check."""
+    import logging
+
+    monkeypatch.setattr(routes.httpx, "get", lambda *a, **k: FakeResponse(403))
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(routes.CreditError):
+            routes._cost_since(KEY, datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert "403" in caplog.text and KEY not in caplog.text and "DEMO" not in caplog.text
 
 
 def test_no_answer_is_calm(web, monkeypatch):

@@ -52,7 +52,7 @@ class DemoError(Exception):
 
 def environment(folder: str, port: int) -> dict[str, str]:
     """Only what a program needs to start, so no key or address of this computer comes along."""
-    kept = {name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ}
+    kept = {name: os.environ[name] for name in ("PATH", "LANG", "CLAUDE_DEMO_CREDIT") if name in os.environ}
     data = os.path.join(folder, "data")
     return {**kept, "HOME": folder, "TMPDIR": folder, "ODYSSEUS_DATA_DIR": data, "DATABASE_URL": f"sqlite:///{data}/app.db", "AUTH_ENABLED": "true",
             "SECURE_COOKIES": "false", "APP_BIND": "127.0.0.1", "APP_PORT": str(port), "PYTHONDONTWRITEBYTECODE": "1",
@@ -295,13 +295,27 @@ def serve(folder: str, port: int) -> None:
     keep_laptop(folder)
     # The API credit with sample numbers, so both places have something to show without the internet.
     # With a reference date and a starting balance, like the real use: $191.81 on the 26th.
+    # CLAUDE_DEMO_CREDIT switches the picture: "ok" (default), "no_key", or "refused401"/"refused403"/
+    # "refused404" for the message that belongs to that answer of Anthropic. Only sk-ant-DEMO, never a key.
     from src.parameters import save_parameter
 
-    save_parameter("CLAUDE_CREDIT_ADMIN_KEY", "sk-ant-DEMO")
-    save_parameter("CLAUDE_CREDIT_SINCE", "2026-12-20T00:00:00+01:00")
+    scenario = os.environ.get("CLAUDE_DEMO_CREDIT", "ok")
     import routes.claude_credit_routes as credit_routes
 
-    credit_routes._cost_since = lambda key, anchor, now=None: {"amount": 0.0, "currency": "USD", "refreshed_at": None}
+    if scenario != "no_key":
+        save_parameter("CLAUDE_CREDIT_ADMIN_KEY", "sk-ant-DEMO")
+        save_parameter("CLAUDE_CREDIT_SINCE", "2026-12-20T00:00:00+01:00")
+    if scenario == "ok":
+        credit_routes._cost_since = lambda key, anchor, now=None: {"amount": 0.0, "currency": "USD", "refreshed_at": None}
+    elif scenario.startswith("refused"):
+        code = int(scenario[len("refused"):])
+        base = {401: credit_routes._KEY_UNKNOWN, 403: credit_routes._NO_ACCESS,
+                404: credit_routes._NOT_FOUND}[code]
+
+        def refused(key, anchor, now=None, _base=base):
+            raise credit_routes.CreditError(f"{_base} Anthropic says: invalid x-api-key.")
+
+        credit_routes._cost_since = refused
     import uvicorn
 
     from app import app

@@ -15,6 +15,7 @@ not in a log, not in an answer to the page.
 import calendar
 import logging
 import math
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -48,10 +49,40 @@ DEFAULT_DAY = 17
 DEFAULT_EXPIRES = "2027-01-17T06:47:00+01:00"
 
 # Short, calm sentences for the page. Never the error of httpx: that could hold parts of a request.
-_NO_KEY = "Add the Anthropic admin key to see the credit."
+# The key is a Console Admin key or a service account key with the admin role (docs, 2026-12-26),
+# so the texts name both and never a prefix like "sk-ant-admin01-".
+_NO_KEY = ("Add the Anthropic admin key to see the credit. Use a Console Admin key, or a service "
+           "account key with the admin role.")
 _NO_ANSWER = "Anthropic does not answer. Try again later."
-_BAD_KEY = "Anthropic refuses the admin key. Check it in the credit settings."
+_KEY_UNKNOWN = "Anthropic does not recognise this key. Check it in the credit settings."
+_NO_ACCESS = ("This key does not work for the cost API. It may lack the admin role, or API access "
+              "may be off. Check it in the credit settings.")
+_NOT_FOUND = ("Anthropic does not know this cost API address (404). The address and the beta are fixed "
+              "in Odysseus, so this is not a problem with your key.")
+_STRANGE_KEY = "The key has a strange character in it. Copy it again."
 _OWN_ERROR = "The credit could not be checked. Try again later."
+
+
+def _safe_detail(response, key: str) -> str:
+    """A short reason from an Anthropic error body, cleaned so nothing of the key can come along:
+    only printable ASCII, no token that looks like a key, at most 140 characters. "" when there is
+    nothing safe to show. Anthropic can echo parts of the request, so this stays strict."""
+    try:
+        body = response.json()
+    except (ValueError, AttributeError):
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    text = error.get("message") if isinstance(error, dict) else None
+    if not isinstance(text, str):
+        return ""
+    text = "".join(ch for ch in text if ch.isprintable() and ch.isascii())
+    if key and key in text:
+        return ""  # Anthropic echoed the stored key, however it is shaped: show nothing of it
+    text = re.sub(r"sk-[A-Za-z0-9_-]+", "", text)  # anything that looks like a key, however long
+    text = re.sub(r"\s+", " ", text).strip(" -:")[:140]
+    if not text:
+        return ""
+    return text
 
 
 class CreditError(Exception):
@@ -155,11 +186,13 @@ def _cost_since(key: str, starting_at: datetime, now: datetime | None = None) ->
             raise CreditError(_NO_ANSWER) from None
         except UnicodeError:
             # A character that cannot be in a header, such as an invisible space that was pasted along.
-            raise CreditError(_BAD_KEY) from None
-        if response.status_code in (401, 403):
-            raise CreditError(_BAD_KEY)
+            raise CreditError(_STRANGE_KEY) from None
         if response.status_code >= 400:
-            raise CreditError(_OWN_ERROR)
+            # Only the status code goes in the log: never the key, never the request.
+            logger.warning("Claude credit check: Anthropic answered %s", response.status_code)
+            base = {401: _KEY_UNKNOWN, 403: _NO_ACCESS, 404: _NOT_FOUND}.get(response.status_code, _OWN_ERROR)
+            detail = _safe_detail(response, key)
+            raise CreditError(f"{base} Anthropic says: {detail}." if detail else base)
         try:
             body = response.json()
         except (ValueError, AttributeError):
