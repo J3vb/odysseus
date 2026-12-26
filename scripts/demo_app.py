@@ -59,6 +59,29 @@ def environment(folder: str, port: int) -> dict[str, str]:
             "ANONYMIZED_TELEMETRY": "False"}
 
 
+def sample_picture(width: int = 480, height: int = 270) -> bytes:
+    """A small picture of a page with a title and a few lines, as a .png."""
+    import struct
+    import zlib
+
+    def colour(x: int, y: int) -> tuple[int, int, int]:
+        if y < 36:
+            return 38, 50, 72
+        if 60 <= y < 74 and 24 <= x < 190:
+            return 50, 50, 50
+        for line, length in enumerate((300, 250, 320, 180)):
+            if 100 + 28 * line <= y < 110 + 28 * line and 24 <= x < 24 + length:
+                return 150, 150, 150
+        return 246, 246, 244
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\x00" + bytes(value for x in range(width) for value in colour(x, y)) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 # Inside the server
 
 def add_sample_data(folder: str) -> None:
@@ -97,11 +120,12 @@ def add_sample_data(folder: str) -> None:
     store.add_message(main, "user", "Show how long a run took")
     store.add_message(main, "assistant", "I started a thread for that: **Hours of a run**.")
 
-    def thread(title: str, status: str, said: list[tuple[str, str]], **fields) -> None:
+    def thread(title: str, status: str, said: list[tuple[str, str]], **fields) -> str:
         chat = store.create_thread(project["id"], title)["id"]
         store.update_chat(chat, branch=f"odysseus/{title.lower().replace(' ', '-')}", status=status, base_commit=commit, head_commit=commit, **fields)
         for role, text in said:
             store.add_message(chat, role, text)
+        return chat
 
     ok = {"ok": True, "why": "it passes on your code", "command": "python3 test_hours.py", "tests": ["test_hours.py"], "minutes": 10,
           "commit": commit, "output": "2 passed", "before": "1 failed"}
@@ -123,6 +147,18 @@ def add_sample_data(folder: str) -> None:
     thread("Repair the total", "error", [("user", "The total is wrong"), ("assistant", "I look at hours.py first.")],
            error="The model server does not answer", summary="The model server does not answer")
     thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")
+    # A thread whose model looked at a screenshot of its own work. See src/project_threads/eyes.py.
+    looked = thread("Hours on a page", "done", [("user", "Show the hours of a run on a page")], summary="The page shows the hours of a run now.")
+    seen = store.add_seen_picture(project["id"], looked, "screen.png", sample_picture())
+    steps = (("read_file", {"path": "hours.py"}, "def hours(run):"), ("write_file", {"path": "page.html", "content": "<h1>Hours</h1>"}, "Wrote page.html"),
+             ("look_at_picture", {"path": "shots/screen.png"}, "shots/screen.png follows right after this, as a picture."))
+    calls = [{"id": f"call-{number}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+             for number, (name, arguments, _) in enumerate(steps)]
+    store.add_message(looked, "assistant", "", {"tool_calls": calls})
+    for call, (name, _, result) in zip(calls, steps):
+        pictures = {"pictures": [{"id": seen["id"], "name": "shots/screen.png"}]} if name == "look_at_picture" else {}
+        store.add_message(looked, "tool", result, {"call_id": call["id"], "name": name, "ok": True, **pictures})
+    store.add_message(looked, "assistant", "The page shows the hours of a run now. I looked at a screenshot of it: the title and the four lines are there.")
 
     # A finished exam on the sample tasks, so the Progress tab of Second brain has results to copy and runs to open. See src/project_threads/exam.py.
     exam_folder = os.path.join(DATA_DIR, "project_threads", "exam")

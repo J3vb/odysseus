@@ -77,6 +77,7 @@ const ACTIONS = {
   read_project_file: [name => `Read ${name}`, count => `Read ${count} project files`],
   search_project_files: [text => `Searched the project files for "${text}"`, count => `Searched the project files for ${count} words`],
   save_picture: [name => `Put ${name} in the code`, count => `Put ${count} pictures in the code`],
+  look_at_picture: [name => `Looked at ${name}`, count => `Looked at ${count} pictures`],
   copy_project_file: [name => `Copied ${name} into the code`, count => `Copied ${count} files into the code`],
   list_threads: [() => 'Looked at the threads', () => 'Looked at the threads'],
   read_skill: [name => `Read the skill ${name}`, count => `Read ${count} skills`],
@@ -264,7 +265,9 @@ const waitsFor = chat => (chat.memory ? 'waits for free memory' : chat.connectio
   : chat.outgoing || chat.setting ? 'waits for your answer' : 'wants to run a command');
 const isArchived = () => Boolean(_project?.archived_at);
 const isOpen = chat => isBusy(chat) || isAsking(chat) || isWaiting(chat);
-const madeFiles = () => _files.filter(file => file.kind !== 'sent');
+// A picture that you sent, or that a model looked at itself, is not something that a chat made to show.
+const isMade = file => !['sent', 'seen'].includes(file.kind);
+const madeFiles = () => _files.filter(isMade);
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
 const isOnGithub = chat => !isOpen(chat) && ['testing', 'landing'].includes(chat.pull?.state);
 const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
@@ -662,11 +665,13 @@ class ChatPane {
     const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
     const made = message.meta.name === 'make_pictures'
       ? (message.meta.pictures || []).map(picture => _files.find(item => item.id === picture.id)).filter(Boolean) : [];
+    const seen = seenBy(message);
     const isBelow = Boolean(thread) && this.reports.get(thread.id) > message.id && Boolean(needsUser(thread));
-    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), thread && [thread.title, stateText(thread), markKind(thread), isBelow]], () => {
+    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), seen.map(item => item.file.id), thread && [thread.title, stateText(thread), markKind(thread), isBelow]], () => {
       if (thread) return isBelow ? startedLine(thread) : startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
       if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
+      if (seen.length) return h('div', { class: 'projects-strip' }, seen.map(seenCard));
       if (message.meta.passed) return home.passed(message);
       if (message.meta.sent_to) return projectMessages.sent(message, calls.get(message.meta.call_id));
       if (message.meta.ok && message.meta.name === 'remember') {
@@ -936,7 +941,7 @@ function shownBy(message, call, chatId) {
   if (message.meta.name !== 'show_file' || !message.meta.ok) return null;
   try {
     const name = JSON.parse(call.function.arguments).name.split(/[\\/]/).pop().trim().slice(0, 80);
-    return _files.find(item => item.chat_id === chatId && item.name === name && item.kind !== 'sent');
+    return _files.find(item => item.chat_id === chatId && item.name === name && isMade(item));
   } catch {
     return null;
   }
@@ -969,6 +974,20 @@ function toolRow(message, call) {
 function madeCard(file) {
   return h('button', { type: 'button', class: 'projects-card', title: file.name, onclick: () => openFile(file) },
     filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, file.name)));
+}
+
+// The pictures that the model of a thread looked at itself, as far as they are still kept.
+function seenBy(message) {
+  if (message.meta.name !== 'look_at_picture' || !message.meta.ok) return [];
+  return (message.meta.pictures || []).map(picture => ({ file: _files.find(item => item.id === picture.id), name: picture.name }))
+    .filter(item => item.file);
+}
+
+// It says what happened, because a list of planned steps has no line for it. The name is that of the file in the code:
+// the kept copy can have a number in its name.
+function seenCard({ file, name }) {
+  return h('button', { type: 'button', class: 'projects-card is-seen', title: `The model looked at ${name}`, onclick: () => openFile(file) },
+    filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, `Looked at ${name.split('/').pop()}`)));
 }
 
 const inGb = bytes => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`;

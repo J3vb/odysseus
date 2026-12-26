@@ -548,6 +548,10 @@ body.projects-open .chat-container { display: none; }
 .projects-card.is-large { width: min(420px, 100%); }
 .projects-card.is-large .projects-preview { height: auto; }
 .projects-card.is-large img { height: auto; max-height: 320px; object-fit: contain; }
+/* A picture that the model looked at itself: large enough to see what it saw, smaller than one it shows to the user. */
+.projects-card.is-seen { width: min(280px, 100%); }
+.projects-card.is-seen .projects-preview { height: auto; min-height: 82px; }
+.projects-card.is-seen img { height: auto; max-height: 200px; object-fit: contain; }
 .projects-card-name { display: flex; justify-content: space-between; gap: 8px; padding: 7px 10px; font-size: 13px; }
 .projects-card-name > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .projects-preview { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; border-radius: 8px; margin-bottom: 16px; }

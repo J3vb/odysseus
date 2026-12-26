@@ -17,7 +17,8 @@ _SHORT = 300
 PICTURE_TOKENS = 2_100
 MAX_PICTURES = 4
 _REMOVED = re.compile(r"\s*\[removed, \d+ characters\]\s*")
-_WHERE_FROM = {"read_project_file": "[From the project files.]", "make_pictures": "[What you just made. This is not a message from the user.]"}
+_WHERE_FROM = {"read_project_file": "[From the project files.]", "make_pictures": "[What you just made. This is not a message from the user.]",
+               "look_at_picture": "[The picture that you asked to look at. This is not a message from the user.]"}
 
 MAIN_PROMPT = """You are the main chat of the project "{name}". You talk with the user and hand out work to threads.
 - Answer questions yourself. Use the read tools to look in the code when that helps, and read_git for what changed, also in the work of a thread. Never start a thread only to read code or git.
