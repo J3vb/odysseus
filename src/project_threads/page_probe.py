@@ -295,7 +295,7 @@ class Browser:
         while b"\0" not in self._rest:
             if not select.select([self._in], [], [], max(0, until - time.monotonic()))[0]:
                 return False
-            part = os.read(self._in, 1 << 20)
+            part = os.read(self._in, 1 << 16)  # small parts, so a page that says a lot is not copied again for each message
             if not part:
                 raise Gone(f"The browser stopped.{self._said()}")
             self._rest += part
@@ -311,7 +311,8 @@ class Browser:
     def call(self, method: str, **params) -> dict:
         number, until = self._send(method, **params), time.monotonic() + ANSWER_S
         while number not in self._answers:
-            if not self._read(until):
+            # The time counts also while messages come: a page can write to its console without end.
+            if time.monotonic() > until or not self._read(until):
                 if not self._opened:
                     raise Gone(f"The browser did not start in {ANSWER_S} seconds.{self._said()}")
                 raise Stop(f"The browser did not answer in {ANSWER_S} seconds. A script of the page may be stuck.{self._said()}")
@@ -323,7 +324,7 @@ class Browser:
     def listen(self, seconds: float) -> None:
         """Wait, and keep what the page says in the meantime."""
         until = time.monotonic() + seconds
-        while self._read(until):
+        while time.monotonic() < until and self._read(until):
             pass
 
     def run(self, script: str):
@@ -401,10 +402,10 @@ def watch(folder: str, size: tuple[int, int], page: str, wait: float, clicks: li
             browser.listen(AFTER_CLICK_S)
         if clicked:
             browser.listen(wait)
-        heard = browser.heard
-        return {"title": str(browser.run("document.title") or "")[:200], "status": heard.status, "loaded": loaded, "clicked": clicked,
-                "missed": missed, "errors": heard.errors, "error_count": heard.error_count, "outside": heard.outside,
-                "dialogs": heard.dialogs, "picture": browser.picture()}
+        # First the last two questions to the browser, then what was heard, so the count fits the list.
+        title, picture, heard = str(browser.run("document.title") or "")[:200], browser.picture(), browser.heard
+        return {"title": title, "status": heard.status, "loaded": loaded, "clicked": clicked, "missed": missed, "errors": heard.errors,
+                "error_count": heard.error_count, "outside": heard.outside, "dialogs": heard.dialogs, "picture": picture}
     finally:
         browser.close()
 

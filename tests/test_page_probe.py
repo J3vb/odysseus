@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 import pytest
@@ -486,9 +487,10 @@ def test_the_browser_gets_its_pipes_at_3_and_4_whatever_numbers_they_have_here(r
 
 STAND_IN = r"""#!{python}
 # A browser for the tests. It speaks over the two pipes as Chromium does, and writes down what it was asked.
-import json, os, sys, time
+import json, os, sys, threading, time
 
 how, notes = os.environ.get("STAND_IN"), os.environ["STAND_IN_NOTES"]
+one_at_a_time = threading.Lock()
 
 
 def note(line):
@@ -496,8 +498,20 @@ def note(line):
         file.write(line + "\n")
 
 
-def tell(message):
-    os.write(4, json.dumps(message).encode() + b"\0")
+def tell(message, times=1):
+    with one_at_a_time:
+        os.write(4, (json.dumps(message).encode() + b"\0") * times)
+
+
+def said(text):
+    return {"method": "Runtime.consoleAPICalled", "sessionId": "S", "params": {"type": "error", "args": [{"type": "string", "value": text}]}}
+
+
+def talk():
+    # As a page that writes to its console without end: faster than anyone reads it.
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        tell(said("again"), 20)
 
 
 note("started " + " ".join(word for word in sys.argv[1:] if "gpu" in word or "swiftshader" in word or "window-size" in word))
@@ -520,11 +534,12 @@ while part := os.read(3, 65536):
         elif method == "Target.attachToTarget":
             result = {"sessionId": "S"}
         elif method == "Page.navigate":
-            if how == "hangs":
+            if how in ("talks", "talks and hangs"):
+                threading.Thread(target=talk, daemon=True).start()
+            if how in ("hangs", "talks and hangs"):
                 time.sleep(60)
             note("opened " + params["url"])
-            tell({"method": "Runtime.consoleAPICalled", "sessionId": "S",
-                  "params": {"type": "error", "args": [{"type": "string", "value": "boom"}]}})
+            tell(said("boom"))
             tell({"method": "Page.javascriptDialogOpening", "sessionId": "S", "params": {"message": "Sure?"}})
         elif method == "Runtime.evaluate":
             script = params["expression"]
@@ -586,6 +601,25 @@ def test_a_page_that_hangs_in_the_browser_is_not_tried_again(stand_in, monkeypat
     result = page_probe.look({})
     assert result["ok"] is False and result["why"] == "The browser did not answer in 5 seconds. A script of the page may be stuck."
     assert stand_in() == [f"started {DRAWS_3D} --window-size=1280,800"]
+
+
+def test_a_page_that_keeps_talking_does_not_hold_the_check(stand_in, monkeypatch):
+    """The page writes to its console for twelve seconds, faster than it can be read. The check takes as long as it was asked to."""
+    monkeypatch.setenv("STAND_IN", "talks")
+    started = time.monotonic()
+    result = page_probe.look({"wait": 0.3})
+    assert result["ok"] and result["title"] == "Stand-in" and result["picture"] == "cGljdHVyZQ=="
+    assert sorted(error["text"] for error in result["errors"]) == ["again", "boom"] and result["error_count"] > 100
+    assert time.monotonic() - started < 6
+
+
+def test_a_page_that_hangs_and_keeps_talking_is_stopped_too(stand_in, monkeypatch):
+    monkeypatch.setenv("STAND_IN", "talks and hangs")
+    monkeypatch.setattr(page_probe, "ANSWER_S", 4)
+    started = time.monotonic()
+    result = page_probe.look({})
+    assert result["ok"] is False and result["why"] == "The browser did not answer in 4 seconds. A script of the page may be stuck."
+    assert time.monotonic() - started < 9
 
 
 def test_a_browser_that_cannot_be_started_tells_why(stand_in, monkeypatch, tmp_path):
