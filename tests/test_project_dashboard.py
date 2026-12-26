@@ -175,6 +175,19 @@ async def test_lists_and_reads_the_projects(desk):
     assert "A server at home" in read and "Home server" in wrong
 
 
+@pytest.mark.parametrize("state,kind", [
+    ("", "ready"), ("green", "ready"), ("held", "ready"), ("failed", "stuck"), ("conflict", "stuck"), ("blocked", "stuck"), ("testing", None)])
+async def test_work_that_cannot_be_merged_yet_is_not_called_ready(desk, state, kind):
+    desk.script["thread"] = [[call("write_file", path="a.txt", content="1\n")], [{"delta": "Done"}]]
+    thread = desk.runner.start_thread(desk.game, "Prices", "Get them")
+    await settle(desk.runner)
+    desk.store.update_chat(thread["id"], pr_state=state, pr_note="Why it waits")
+    assert [item["kind"] for item in desk.now()["needs"]] == ([kind] if kind else [])
+    told, listed = desk.runner.dashboard.in_message("me"), desk.runner.dashboard._list("me")
+    assert ("ready" in told, "cannot be merged yet" in told) == (kind == "ready", kind == "stuck")
+    assert ("cannot be merged yet: Why it waits" in listed) == (kind == "stuck") and "Why it waits" not in told
+
+
 async def test_threads_let_the_dashboard_go_first(desk):
     order, gate = [], asyncio.Event()
 
