@@ -33,7 +33,7 @@ SERVICE = "odysseus"
 SEARCH = "chromadb"
 HELPER = "odysseus-update-helper"
 # These run the commands of threads in Projects, and Claude Code. Odysseus works without them.
-BOXES = ("thread-commands", "thread-commands-online", "thread-home-gate", "thread-commands-home", "claude-code")
+BOXES = ("thread-commands", "thread-online-gate", "thread-commands-online", "thread-home-gate", "thread-commands-home", "claude-code")
 # Docker mounts these folders one by one and would follow a link that the container put there.
 MOUNTED = (
     "ssh", "huggingface", "local", "project_threads", "project_threads/threads", "project_threads/run",

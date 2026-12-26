@@ -200,11 +200,37 @@ services:
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/t
       - ${APP_DATA_DIR:-./data}/project_threads/run/offline:/run/box
 
-  # Only for a command that the user approved with internet, such as installing packages.
-  thread-commands-online:
-    <<: *thread-commands
+  # Only for a command that the user approved with internet, such as installing packages. It runs in
+  # thread-commands-online, which has the network of thread-online-gate. That one refuses the addresses of a home network
+  # and of this computer, so such a command reaches the internet and nothing at home. See src/project_threads/online_gate.py.
+  thread-online-gate:
+    image: *image
+    entrypoint: ["python", "-I", "/box/online_gate.py"]
+    command: []
+    user: "0:0"
+    working_dir: /
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 16
+    mem_limit: 128m
+    stop_grace_period: 1s
+    restart: unless-stopped
     networks:
       - thread-commands
+    volumes:
+      - ./src/project_threads:/box:ro
+
+  thread-commands-online:
+    <<: *thread-commands
+    entrypoint: ["python", "-I", "/box/box_server.py", "/app/data/project_threads/threads", "/run/box", "online"]
+    network_mode: "service:thread-online-gate"
+    depends_on:
+      - thread-online-gate
     volumes:
       - ./src/project_threads:/box:ro
       - ${APP_DATA_DIR:-./data}/project_threads/threads:/app/data/project_threads/threads
@@ -299,4 +325,6 @@ networks:
   claude-code:
   thread-home:
     enable_ipv6: false
+  # Only thread-online-gate is in it.
   thread-commands:
+    enable_ipv6: false
