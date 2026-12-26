@@ -2,8 +2,10 @@
 // The page of Anthropic gives a code. Claude Code, in its own container, turns that into the login.
 
 import { buildUsageViewModel, renderUsageCardHtml } from './chatgptSubscriptionUsage.js';
+import { CREDIT_NOTE, creditBarHtml, creditFormValues, creditSettingsHtml, creditViewModel } from './claudeCredit.js';
 
 const API = '/api/claude-subscription';
+const CREDIT_API = '/api/claude-credit';
 
 export function isClaudeSubscription(ep) {
   try {
@@ -228,6 +230,83 @@ async function _wireVersion(box, reload) {
   }
 }
 
+async function _creditCall(path, options = {}) {
+  const response = await fetch(CREDIT_API + path, { credentials: 'same-origin', ...options });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof body.detail === 'string' ? body.detail : 'The credit request failed.');
+  }
+  return body;
+}
+
+/** The block with the API credit below the bars of the subscription: a bar in the same style,
+ * a small note, and a settings form the admin can open. It works without the Claude subscription. */
+async function showCredit(place) {
+  const box = _make('div', 'adm-chatgpt-usage');
+  const body = _make('div', '');
+  body.setAttribute('role', 'status');
+  body.innerHTML = creditBarHtml(creditViewModel({ status: 'error', message: 'loading' }));
+  const hint = _make('div', 'adm-chatgpt-usage-meta', '');
+  hint.hidden = true;
+  const note = _make('div', 'adm-chatgpt-usage-meta', CREDIT_NOTE);
+  const toggle = _make('button', 'admin-btn-sm', 'Credit settings');
+  toggle.type = 'button';
+  const formPlace = _make('div', '');
+  formPlace.hidden = true;
+  box.append(body, hint, note, toggle, formPlace);
+  place.append(box);
+
+  async function draw() {
+    let found;
+    try {
+      found = creditViewModel(await _creditCall(''));
+    } catch (error) {
+      found = creditViewModel({ status: 'error', message: error.message });
+    }
+    body.innerHTML = creditBarHtml(found);
+    hint.textContent = found.hint;
+    hint.hidden = !found.hint;
+  }
+
+  toggle.addEventListener('click', async () => {
+    if (!formPlace.hidden) {
+      formPlace.hidden = true;
+      return;
+    }
+    if (!formPlace.childElementCount) {
+      toggle.disabled = true;
+      try {
+        formPlace.innerHTML = creditSettingsHtml(await _creditCall('/settings'));
+      } catch (error) {
+        body.innerHTML = creditBarHtml(creditViewModel({ status: 'error', message: error.message }));
+        toggle.disabled = false;
+        return;
+      }
+      toggle.disabled = false;
+      // Only for a new form: one that was closed and opened again still has its listener.
+      const form = formPlace.querySelector('[data-credit-settings]');
+      const save = form.querySelector('[data-credit-save]');
+      save.addEventListener('click', async () => {
+        const status = form.querySelector('[data-credit-status]');
+        status.textContent = 'Saving...';
+        save.disabled = true;
+        try {
+          await _creditCall('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(creditFormValues(form)) });
+          formPlace.hidden = true;
+          formPlace.replaceChildren();
+          await draw();
+        } catch (error) {
+          status.textContent = error.message;
+          save.disabled = false;
+        }
+      });
+    }
+    formPlace.hidden = false;
+  });
+
+  await draw();
+}
+
 export function wireClaudeControls(box, { esc, reload }) {
   const usage = box.querySelector('[data-claude-usage]');
   const again = box.querySelector('[data-claude-again]');
@@ -249,18 +328,26 @@ export function wireClaudeControls(box, { esc, reload }) {
 
   async function showUsage() {
     setOpen(true);
+    // The usage card gets its own place, so the credit block below it stays while this loads.
+    const card = _make('div', '');
+    place.replaceChildren(card);
+    place.hidden = false;
+    showCredit(place);
+    function say(text, isError = false) {
+      card.replaceChildren(_make('div', isError ? 'admin-error' : 'adm-chatgpt-usage-status', text));
+    }
     say('Loading usage...');
     try {
       const found = await _call('/usage');
       const view = buildUsageViewModel(found);
       if (found.reason === 'reauth') view.message = 'Claude is signed out. Use "Sign in again".';
-      place.innerHTML = renderUsageCardHtml(view, { esc, includeReconnect: false });
+      card.innerHTML = renderUsageCardHtml(view, { esc, includeReconnect: false });
       const account = found.account || {};
       const ends = account.login_expires_at ? new Date(account.login_expires_at) : null;
       const lines = [account.name, ends && !Number.isNaN(ends.getTime()) ? `Login valid until ${ends.toLocaleDateString()}` : ''];
       const about = lines.filter(Boolean).join(' · ');
-      if (about) place.prepend(_make('div', 'adm-chatgpt-usage-status', about));
-      const refresh = place.querySelector('[data-adm-chatgpt-usage-refresh]');
+      if (about) card.prepend(_make('div', 'adm-chatgpt-usage-status', about));
+      const refresh = card.querySelector('[data-adm-chatgpt-usage-refresh]');
       if (refresh) refresh.addEventListener('click', showUsage);
     } catch (error) {
       say(error.message, true);
