@@ -372,6 +372,60 @@ def test_an_answer_without_changes_needs_no_test(work):
     assert chat["status"] == "done" and len(show(chat)["points"]) == 1
 
 
+ANALYSIS = {"points": [{"text": "It names what is missing", "how": "test"}, {"text": "No file is written", "how": "kept"}], "changes": False}
+
+
+def from_check(runner, chat):
+    return [message["content"] for message in runner.store.list_messages(chat["id"]) if message["meta"].get("from") == "check"]
+
+
+def test_a_task_that_only_asks_for_an_answer_needs_no_test(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [ANALYSIS, BAD, GOOD], [{"delta": "Nothing is missing"}, {"delta": "The hours are missing"}]
+    chat = run(runner, project, "What is missing? Only an analysis, write no files")
+    seen, asked = show(chat), fake.of("claude-opus")
+    assert chat["status"] == "done" and not fake.worker and not fake.checker, chat["error"]
+    assert seen["answer"] and seen["proven"] == 2 and chat["head_commit"] == chat["base_commit"]
+    assert '"changes": true' in asked[0][0]["content"] and "No file changed." in asked[1][1]["content"]
+    prompt = fake.of("qwen")[0][0]["content"]
+    assert "do not make tests" in prompt and "Make a real test" not in prompt
+    told = from_check(runner, chat)
+    assert len(told) == 1 and "Do not write files or tests" in told[0] and "prove" not in told[0]
+
+
+def test_a_first_question_needs_no_test(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [{**POINTS, "question": True}, GOOD], [{"delta": "In app.py"}]
+    chat = run(runner, project, "Where are the hours?")
+    assert chat["status"] == "done" and show(chat)["proven"] == 2 and not from_check(runner, chat)
+
+
+def test_work_after_an_answer_needs_tests_again(work):
+    runner, project, fake = work
+    fake.checker, fake.worker = [ANALYSIS, GOOD], [{"delta": "The hours are missing"}]
+    chat = run(runner, project, "What is missing?")
+    fake.checker, fake.worker = [{**POINTS, "changes": True}, GOOD], [{"delta": "Done"}, *WORK, {"delta": "Ready"}]
+
+    async def build_it():
+        runner.send(chat["id"], "Build it")
+        await settle(runner)
+    asyncio.run(build_it())
+    chat = runner.store.get_chat(chat["id"])
+    assert chat["status"] == "done" and not show(chat)["answer"] and not fake.worker, chat["error"]
+    assert "there is no proof yet" in from_check(runner, chat)[0]
+
+
+def test_an_answer_that_nobody_checks_needs_no_test_until_files_change(work):
+    runner, project, fake = alone(work)
+    fake.worker = [{"delta": json.dumps(ANALYSIS)}, write("app.py", "one\nhours\nthree\n"), {"delta": "The hours are missing"},
+                   write("app.py", "one\ntwo\nthree\n"), {"delta": "The hours are missing"}]
+    chat = run(runner, project, "What is missing?")
+    told = from_check(runner, chat)
+    assert chat["status"] == "done" and not fake.worker, chat["error"]
+    assert len(told) == 1 and "Put every file back" in told[0] and done_check.ANY_TEST in told[0]
+    assert [point["how"] for point in show(chat)["points"]] == ["read", "read"]
+
+
 def test_changed_code_needs_a_test_when_the_checker_is_switched_off_halfway(work, monkeypatch):
     runner, project, fake = work
     fake.checker = [{"points": [{"text": "The page shows the hours", "how": "read"}]}]
@@ -551,6 +605,8 @@ def test_the_words_on_the_screen():
 def test_the_words_when_nobody_checks():
     assert words("pointText({how: 'read'}, {by: 'Qwen4', alone: true, checked: 'x'}, 'Qwen4')") == "Not read by anyone else."
     assert words("pointText({how: 'test', ok: true}, {by: 'Qwen4', alone: true}, 'Qwen4')") == "Test fails on the old code, passes now."
+    assert words("pointText({how: 'read', ok: true}, {by: 'Claude', answer: true}, 'Qwen4')") == "Read by Claude in the answer."
+    assert words("countText({alone: true, answer: true, proven: 0, points: [1]})") == ""
 
 
 @pytest.mark.parametrize("output,missing", [
