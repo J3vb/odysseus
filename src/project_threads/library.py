@@ -8,7 +8,7 @@ import textwrap
 from typing import Optional
 
 from .store import Store
-from .tools import FileTools, ToolError, _cut, _is_blocked_name, _schema, _text
+from .tools import FileTools, ToolError, _cut, _is_blocked_name, _schema, _text, lines_part
 
 MAX_FILE_BYTES = 50_000_000
 MAX_FILES = 500
@@ -150,12 +150,7 @@ class LibraryTools:
             return f"{document['name']} is a picture. It follows in the next message."
         if document["kind"] != "text":
             raise ToolError(f"There is no text in {document['name']} that can be read. The user can see it.")
-        lines = self._lines(document)
-        first = max(1, int(start_line))
-        part = lines[first - 1:first - 1 + max(1, min(int(line_count), _MAX_LINES))]
-        header = f"[{document['name']}, lines {first}-{first + len(part) - 1} of {len(lines)}]" if part \
-            else f"[{document['name']} has {len(lines)} lines]"
-        return header + "\n" + "\n".join(part)
+        return lines_part(document["name"], self._lines(document), start_line, line_count)
 
     def search(self, text: str) -> str:
         if not isinstance(text, str) or not text.strip() or "\n" in text:
