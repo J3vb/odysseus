@@ -75,7 +75,7 @@ export function timeParts({ h, api, attempt, copy }) {
   let shown = null;
 
   function draw(data) {
-    const { total, shares } = sharesOf(data.parts);
+    const { shares } = sharesOf(data.parts);
     const swatch = key => h('i', { class: `projects-time-swatch is-${key}`, 'aria-hidden': 'true' });
     const tools = data.tools.slice(0, TOOLS_SHOWN);
     return [
@@ -95,48 +95,37 @@ export function timeParts({ h, api, attempt, copy }) {
   }
 
   async function load(view) {
-    if (view.loading || Date.now() - view.at < 1000) return;
+    if (view.loading) return;
     view.loading = true;
     try {
       const data = await api(`/chats/${view.id}/timing`);
       view.at = Date.now();
       const { total } = sharesOf(data.parts);
-      view.node.hidden = !total;
-      if (!total) return;
       view.data = data;
-      view.short.textContent = `${timeText(total)}, ${rereadText(data.rereads.length)}`;
-      view.body.replaceChildren(...draw(data));
+      view.head.hidden = !total;
+      view.total.textContent = timeText(total);
+      view.body.replaceChildren(...(total ? draw(data) : [h('p', { class: 'projects-muted' }, 'No time is measured yet.')]));
     } finally {
       view.loading = false;
     }
   }
 
-  // The same element stays, so it does not close or blink when the head of the thread changes.
   function panel(chat) {
-    if (shown?.id !== chat.id) {
-      const body = h('section', {});
-      const short = h('span', { class: 'projects-muted' });
-      const view = { id: chat.id, title: chat.title, data: null, body, short, at: 0, loading: false };
-      // A button inside a summary would open or close the block when clicked, so it stops the click.
-      const copyButton = h('button', { type: 'button', class: 'projects-btn projects-time-copy', 'data-key': 'Copy time', title: 'Copy all of this as text',
-        onclick: event => {
-          event.stopPropagation();
-          event.preventDefault();
-          if (view.data) attempt(() => copy(copyText(view.title, view.data)));
-        } }, 'Copy');
-      view.node = h('details', { class: 'projects-done projects-time', hidden: true, ontoggle: () => { if (view.node.open) attempt(() => load(view)); } },
-        h('summary', {}, h('strong', {}, 'Where the time went'), short, copyButton), body);
-      shown = view;
-      attempt(() => load(view));
-    } else shown.title = chat.title;
-    return shown.node;
+    const view = { id: chat.id, title: chat.title, data: null, total: h('strong', {}), body: h('section', {}), at: 0, loading: false, busy: false };
+    view.head = h('header', { class: 'projects-time-head', hidden: true }, h('p', {}, view.total, ' in total'),
+      h('button', { type: 'button', class: 'projects-btn is-small', 'data-key': 'Copy time', title: 'Copy all of this as text',
+        onclick: () => attempt(() => copy(copyText(view.title, view.data))) }, 'Copy'));
+    view.node = h('div', { class: 'projects-time' }, view.head, view.body);
+    shown = view;
+    attempt(() => load(view));
+    return view.node;
   }
 
   function refresh(chat, isBusy) {
-    if (shown?.id !== chat.id) return;
+    if (shown?.id !== chat.id || !shown.node.isConnected) return;
     const ended = shown.busy && !isBusy;
-    shown.busy = isBusy;
-    if (ended || isBusy && (shown.node.open || shown.node.hidden) && Date.now() - shown.at > REFRESH_MS) attempt(() => load(shown));
+    [shown.busy, shown.title] = [isBusy, chat.title];
+    if (ended || isBusy && Date.now() - shown.at > REFRESH_MS) attempt(() => load(shown));
   }
 
   return { panel, refresh };

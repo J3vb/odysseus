@@ -368,7 +368,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     def show_chat(chat: dict) -> dict:
         shown = {key: chat[key] for key in (
             "id", "kind", "title", "error", "endpoint_id", "model", "thinking", "folder", "branch", "summary", "change_count",
-            "created_at", "updated_at")}
+            "head_commit", "created_at", "updated_at")}
         shown["status"] = service().display_status(chat)
         shown["has_changes"] = bool(chat["base_commit"]) and chat["head_commit"] != chat["base_commit"]
         shown["resolved"] = is_resolved(chat)

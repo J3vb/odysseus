@@ -3,7 +3,7 @@
 // The server and the network at home come from dashboardModules.js.
 
 import uiModule from './ui.js?v=20260916largetoolscroll1';
-import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openHome, refreshHome, homeVoice, openProjectThread, whyReady } from './projects.js';
+import { h, icon, button, iconButton, hideSidebarOnPhone, closeProjects, openHome, refreshHome, homeVoice, openProjectThread, whyReady, needMark, capital, withCode } from './projects.js';
 import { emblem } from './dashboardChat.js';
 import { Dictation } from './projectVoice.js';
 import { MODULES, REFRESH_MS, call, many, messageRow } from './dashboardModules.js';
@@ -70,14 +70,11 @@ function perProject(items) {
   return [...groups.values()];
 }
 
+const needWord = item => ({ question: 'asks you something', approval: 'waits for your approval', error: 'stopped with an error' }[item.kind] || whyReady(item.pull));
+
 function needText(items) {
   const [first] = items;
-  if (items.length === 1) {
-    return {
-      question: first.is_main ? 'asks you something' : `asks about ${first.title}`, approval: 'waits for your approval',
-      ready: whyReady(first.pull), stuck: whyReady(first.pull), error: 'stopped with an error',
-    }[first.kind];
-  }
+  if (items.length === 1) return first.kind === 'question' && !first.is_main ? `asks about ${first.title}` : needWord(first);
   const counts = Object.entries(COUNTED).map(([kind, words]) => [items.filter(item => item.kind === kind).length, words]).filter(([count]) => count);
   return counts.map(([count, words]) => many(count, ...words)).join(', ');
 }
@@ -102,9 +99,13 @@ function show(name) {
   if (name) part('details').querySelector('button')?.focus();
 }
 
-function row(key, name, state, text, open, sign) {
-  return h('li', {}, h('button', { type: 'button', class: 'dash-row', 'data-row': key, onclick: open }, emblem(name, state, sign),
-    h('span', {}, h('strong', {}, name), h('small', {}, text))));
+// Under a project stand the threads that wait, so the useful ones are one click away.
+function row(key, name, state, text, open, sign, items = []) {
+  return h('li', { class: items.length ? 'has-needs' : '' }, h('button', { type: 'button', class: 'dash-row', 'data-row': key, onclick: open }, emblem(name, state, sign),
+    h('span', {}, h('strong', {}, name), h('small', {}, text))),
+    items.length > 0 && h('ul', { class: 'dash-needs' }, items.map(item => h('li', {},
+      h('button', { type: 'button', 'data-row': `need ${item.chat_id}`, onclick: () => openNeed([item]) }, needMark(item.kind),
+        h('span', {}, h('strong', {}, item.is_main ? 'Main chat' : item.title), h('small', {}, withCode(item.question?.question || item.why || capital(needWord(item))))))))));
 }
 
 function columnRows() {
@@ -116,7 +117,7 @@ function columnRows() {
   const atHome = notes.length > 0 && !problems.length && !waits;
   return [
     ['Needs you', [
-      ...perProject(needs).map(items => [`need-${items[0].project_id}`, items[0].project, items.every(item => item.kind === 'error') ? 'wrong' : 'ask', needText(items), () => openNeed(items)]),
+      ...perProject(needs).map(items => [`need-${items[0].project_id}`, items[0].project, items.every(item => item.kind === 'error' || item.kind === 'stuck') ? 'wrong' : 'ask', needText(items), () => openProjectThread(items[0].project_id, ''), undefined, items]),
       ...(waits ? [['trust', 'Your server', 'ask', _read[waits.id].waits, () => show('home'), 'server']] : []),
     ]],
     ['Found something', [
@@ -235,10 +236,10 @@ function drawQuestion() {
   place.replaceChildren(...[
     h('header', {}, emblem(item.project, 'ask'), h('div', {}, h('h2', {}, `${item.project} needs you`), h('small', {}, item.is_main ? 'from its main chat' : `from the thread ${item.title}`)),
       iconButton('Close', 'close', () => closeQuestion(item))),
-    h('p', {}, question ? question.question : item.why || 'It waits for your approval.'),
+    h('p', {}, withCode(question ? question.question : item.why || 'It waits for your approval.')),
     question && h('div', { class: 'dash-options' }, question.options.map(option => h('button', {
       type: 'button', class: `projects-btn ${option.recommended ? 'is-main' : ''}`, onclick: () => passOn(item, option.label, place),
-    }, h('span', {}, option.label, option.detail && h('small', {}, option.detail))))),
+    }, h('span', {}, withCode(option.label), option.detail && h('small', {}, withCode(option.detail)))))),
     question && answerForm(item, place),
     question ? h('button', { type: 'button', class: 'dash-go', onclick: () => goTo(item) }, 'Go to the project') : button('Go to the project', () => goTo(item), { kind: 'is-main' }),
   ].filter(Boolean));

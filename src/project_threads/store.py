@@ -396,12 +396,15 @@ class Store:
         with self._db() as db:
             rows = db.execute(
                 "SELECT p.*, COALESCE(SUM(c.status IN ('queued', 'running')), 0) AS active, "
-                "COALESCE(SUM(c.kind = 'thread' AND c.status IN ('queued', 'running')), 0) AS working, "
-                "COALESCE(SUM((c.status IN ('asking', 'waiting') OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
+                "COALESCE(SUM(c.kind = 'thread' AND (c.status IN ('queued', 'running') OR c.resolved_at = 0 AND ("
+                "c.status IN ('done', 'stopped') AND c.pr_state IN ('testing', 'landing') OR c.status = 'done' AND c.pr_state = 'red'))), 0) AS working, "
+                "COALESCE(SUM((c.status IN ('asking', 'waiting') "
+                "OR c.kind = 'thread' AND c.status = 'error' AND (c.head_commit != c.base_commit OR c.updated_at >= ?) "
+                "OR c.status = 'done' AND c.base_commit != '' AND c.head_commit != c.base_commit "
                 "AND c.pr_state NOT IN ('testing', 'landing', 'red', 'closed')) AND c.resolved_at = 0), 0) AS ready "
                 "FROM projects p LEFT JOIN chats c ON c.project_id = p.id WHERE p.owner = ? AND p.is_dashboard = 0 GROUP BY p.id "
                 "ORDER BY p.position, MAX(p.updated_at, COALESCE(MAX(c.updated_at), 0)) DESC, p.name COLLATE NOCASE",
-                (owner,)).fetchall()
+                (time.time() - RESOLVE_AFTER_S, owner)).fetchall()
         return [dict(row) for row in rows]
 
     def all_projects(self) -> list[dict]:

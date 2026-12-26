@@ -263,6 +263,31 @@ def test_project_list_is_last_used_first_with_counts(tmp_path):
         ("New", 1, 0, 0), ("Old", 1, 1, 1), ("Empty", 0, 0, 0)]
 
 
+def test_the_counts_of_a_project_match_its_groups_on_the_screen(tmp_path, monkeypatch):
+    """The numbers next to a project count what stands under "Working" and "Needs you" in its list, see GROUPS in static/js/projects.js."""
+    store = Store(str(tmp_path / "data"))
+    project = store.create_project("me", "A", "/code", "main")
+
+    def counts(status, **fields):
+        thread = store.create_thread(project["id"], "a")
+        store.mark_chat(thread["id"], **{"status": status, "base_commit": "1", "head_commit": "2", **fields})
+        [row] = store.list_projects("me")
+        store.delete_thread(thread["id"])
+        return row["working"], row["ready"]
+
+    for state in ("testing", "landing", "red"):
+        assert counts("done", pr_state=state) == counts("running", pr_state=state) == (1, 0), state
+        assert counts("error", pr_state=state) == (0, 1), state
+        assert counts("done", pr_state=state, resolved_at=5) == (0, 0), state
+    assert counts("stopped", pr_state="testing") == (1, 0)
+    for state in ("", "green", "held", "failed", "conflict", "blocked"):
+        assert counts("done", pr_state=state) == (0, 1), state
+    assert counts("error", resolved_at=5) == counts("done", pr_state="closed") == counts("stopped") == counts("done", head_commit="1") == (0, 0)
+    assert counts("error", head_commit="1") == (0, 1)
+    monkeypatch.setattr("src.project_threads.store.RESOLVE_AFTER_S", -60)
+    assert (counts("error", head_commit="1"), counts("error")) == ((0, 0), (0, 1)), "after a week only a thread with work still waits"
+
+
 def test_search_finds_only_the_own_projects(tmp_path):
     store = Store(str(tmp_path / "data"))
     mine, other = store.create_project("me", "Unraid tools", "/code", "main"), store.create_project("you", "Unraid", "/code", "main")
@@ -1564,6 +1589,7 @@ def test_api_create_project_thread_and_merge(client, repo):
         time.sleep(0.02)
     assert state["chat"]["has_changes"] and state["messages"][-1]["content"] == "Made a.txt"
     head = api.get(f"{base}/chats/{thread['id']}/changes").json()["head_commit"]
+    assert state["chat"]["head_commit"] == head, "the screen draws the changes again when this is new"
     assert api.post(f"{base}/chats/{thread['id']}/merge", json={"head_commit": "0" * 40}).status_code == 409
     assert api.post(f"{base}/chats/{thread['id']}/merge", json={"head_commit": head}).status_code == 200
     with open(os.path.join(project["repo_path"], "a.txt")) as handle:

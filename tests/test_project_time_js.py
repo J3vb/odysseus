@@ -1,4 +1,4 @@
-"""The "Copy" button in the header row of "Where the time went" in the Projects view."""
+"""The "Copy" button in the header row of the tab Time of a thread, which says where the time went."""
 from pathlib import Path
 
 from tests.test_project_voice_js import run
@@ -105,7 +105,7 @@ const copies = [];
 const view = timeParts({ h, api, attempt, copy: text => copies.push(text) });
 const node = view.panel({ id: 'c1', title: 'Fix the login' });
 await pending;
-const summary = node.children[0];
+const header = node.children[0];
 const table = node.children[1].children.find(kid => kid.tagName === 'table');
 const rows = table.children[0].children.map(tr => tr.children.map(td => td.textContent));
 // What the block shows besides the table: the fact lines, the re-reads and the tools, as plain paragraphs.
@@ -114,12 +114,15 @@ const plain = factsBox.children.filter(kid => kid.tagName === 'p' && !kid.classN
 const facts = plain.filter(kid => !kid.textContent.startsWith('Tools:')).map(kid => kid.textContent);
 const tools = plain.map(kid => kid.textContent).filter(text => text.startsWith('Tools:'));
 const rereads = factsBox.children.filter(kid => kid.tagName === 'ul').flatMap(ul => ul.children.map(li => li.textContent));
-const copyButton = summary.querySelector('[data-key="Copy time"]');
-let stopped = 0, prevented = 0;
-copyButton._listeners.click[0]({ target: copyButton, stopPropagation: () => { stopped += 1; }, preventDefault: () => { prevented += 1; } });
+const copyButton = header.querySelector('[data-key="Copy time"]');
+copyButton._listeners.click[0]({ target: copyButton });
 await pending;
-console.log(JSON.stringify({ closed: !node.open, visible: !node.hidden, inHeader: summary.children.includes(copyButton),
-                             label: copyButton.textContent, rows, facts, rereads, tools, copies, stopped, prevented }));
+node.isConnected = true;
+view.refresh({ id: 'c1', title: 'Fix the sign-in' }, false);
+copyButton._listeners.click[0]({ target: copyButton });
+await pending;
+console.log(JSON.stringify({ visible: header.hidden === false, inHeader: header.children.includes(copyButton), total: header.children[0].textContent,
+                             label: copyButton.textContent, rows, facts, rereads, tools, copies }));
 """
 
 
@@ -127,10 +130,10 @@ def screen():
     return run(f"{DOM}\nconst DATA = {DATA};\n{time_source()}\n{SCREEN}")
 
 
-def test_the_copy_button_sits_in_the_header_row_and_stays_closed_when_it_is_clicked():
+def test_the_copy_button_sits_in_the_header_row_and_knows_the_new_name_of_a_thread():
     found = screen()
-    assert found["closed"] and found["visible"] and found["inHeader"] and found["label"] == "Copy"
-    assert found["stopped"] == 1 and found["prevented"] == 1  # the click does not reach the block to open or close it
+    assert found["visible"] and found["inHeader"] and found["label"] == "Copy" and found["total"] == "4 min in total"
+    assert [text.split("\n")[0] for text in found["copies"]] == [COPY_LINES[0], "Fix the sign-in: where the time went"]
 
 
 def test_the_copied_text_is_word_for_word_what_the_screen_shows():
@@ -176,7 +179,7 @@ const view = timeParts({ h, api, attempt, copy: text => { copies.push(text); ret
 const node = view.panel({ id: 'c1', title: 'Fix the login' });
 await pending;
 const copyButton = node.querySelector('[data-key="Copy time"]');
-copyButton._listeners.click[0]({ target: copyButton, stopPropagation: () => {}, preventDefault: () => {} });
+copyButton._listeners.click[0]({ target: copyButton });
 await pending;
 console.log(JSON.stringify({ value: selected ? selected.value : null, commands, added: added.length, removed: removed.length, copies }));
 """
