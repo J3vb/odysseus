@@ -237,7 +237,7 @@ const doneCheck = doneParts({
     }
   }),
 });
-const timeView = timeParts({ h, api, attempt });
+const timeView = timeParts({ h, api, attempt, copy: uiModule.copyToClipboard });
 const projectMessages = messageParts({ h, api, attempt });
 const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
 const brain = brainParts({ h, button, attempt });
