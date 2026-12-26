@@ -113,7 +113,7 @@ def test_the_guarded_files_exist():
     """A file that got another name would silently lose its guard."""
     folder = ROOT / "src" / "project_threads"
     names = {"basis", "box_server", "commands", "done_check", "exam", "exam_runner", "git_ops", "github", "github_login", "guarded", "home",
-             "home_gate", "models", "own_settings", "pulls", "runner", "store", "connections", "web", "tools"}
+             "home_gate", "online_gate", "models", "own_settings", "pulls", "runner", "store", "connections", "web", "tools"}
     paths = [folder / f"{name}.py" for name in names] + [ROOT / name for name in (
         "routes/project_thread_routes.py", "routes/odysseus_update_routes.py", "routes/auth_routes.py", "scripts/odysseus_update.py",
         "scripts/companion_updates.py", "scripts/companion_models.py", "scripts/laptop_meter.py", "app.py", "src/llm_core.py",

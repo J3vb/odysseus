@@ -216,6 +216,28 @@ def has_way_out(routes: str, routes_v6: str) -> bool:
     return any(line.split()[1] == "00" and line.split()[-1] != "lo" for line in routes_v6.splitlines())
 
 
+# The addresses of a home network, those of Tailscale, and those that a device gives itself. See online_gate.py.
+_NOT_FOR_INTERNET = (("10.0.0.0", "255.0.0.0"), ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
+                     ("100.64.0.0", "255.192.0.0"), ("169.254.0.0", "255.255.0.0"))
+_REFUSES = 0x0200
+
+
+def is_kept_away(routes: str, routes_v6: str) -> bool:
+    """If this container cannot reach the home network or the computer it runs on, by its own tables in /proc/net."""
+    def address(value: str) -> str:
+        return socket.inet_ntoa(int(value, 16).to_bytes(4, sys.byteorder))
+
+    refused, out = set(), set()
+    for line in routes.splitlines()[1:]:
+        _, target, via, flags, _, _, _, mask = line.split()[:8]
+        if int(flags, 16) & _REFUSES:
+            refused.add((address(target), address(mask)))
+        elif target == mask == "00000000":
+            out.add((address(via), "255.255.255.255"))
+    # With IPv6 a device gives itself an address, and with that the computer next to it can be reached.
+    return {*_NOT_FOR_INTERNET, *out} <= refused and not any(line.split()[-1] != "lo" for line in routes_v6.splitlines())
+
+
 def _table(name: str) -> str:
     try:
         with open(f"/proc/net/{name}", encoding="ascii") as handle:
@@ -258,7 +280,7 @@ def _remove(folder: str) -> None:
 
 class Box:
     def __init__(self, threads: str, folder: str, kind: str = "", short: str = SHORT) -> None:
-        self.at_home = kind == "home"
+        self.at_home, self.online = kind == "home", kind == "online"
         self.threads = os.path.realpath(threads)
         self.folder = folder
         self.short = short
@@ -309,6 +331,8 @@ class Box:
                     self._send(connection, {"error": "wrong key"})
                 elif self.at_home and has_way_out(_table("route"), _table("ipv6_route")):
                     self._send(connection, {"error": "the network at home is not closed off yet"})
+                elif self.online and not is_kept_away(_table("route"), _table("ipv6_route")):
+                    self._send(connection, {"error": "the home network is not closed off yet for a command with internet"})
                 elif "command" not in request:
                     self._send(connection, {"ready": True})
                 else:
@@ -467,7 +491,7 @@ def main(arguments: list[str]) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    if box.at_home:
+    if box.at_home or box.online:
         threading.Thread(target=_follow_the_gate, daemon=True).start()
     print("Ready for commands", flush=True)
     box.serve()

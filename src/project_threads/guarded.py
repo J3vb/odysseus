@@ -21,7 +21,7 @@ _SKIPS = re.compile(r"\bskip|\bxfail\b|\bpytestmark\b|\bcollect_ignore|__test__|
 # Odysseus itself: the lock on "done", the exam, merging, updating, logins and keys, and the fence around commands.
 _MARK = "src/project_threads/done_check.py"
 _CORE = re.compile("|".join((
-    r"src/project_threads/(?:basis|box_server|commands|done_check|exam\w*|git_ops|github|github_login|guarded|home|home_gate|models|own_settings|pulls|runner|store|connections|web|tools)\.\w+",
+    r"src/project_threads/(?:basis|box_server|commands|done_check|exam\w*|git_ops|github|github_login|guarded|home|home_gate|online_gate|models|own_settings|pulls|runner|store|connections|web|tools)\.\w+",
     r"routes/(?:project_thread|odysseus_update|auth)_routes\.py",
     # The Companion runs on Windows itself, with no fence around it.
     r"scripts/(?:odysseus_update|companion_\w+|laptop_meter\w*)\.\w+",
