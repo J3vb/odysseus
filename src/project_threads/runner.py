@@ -1172,10 +1172,23 @@ class Runner:
                                      usage.get("input_tokens") or 0, usage.get("output_tokens") or 0)
         keep = models.wants_thoughts(target) or target.is_local and own_basis.keeps_thoughts
         return text, thoughts if calls and keep else "", [{
-            "id": call.get("id") or f"call_{step}_{index}", "type": "function",
+            "id": call_id, "type": "function",
             "function": {"name": str(call.get("name") or ""), "arguments": str(call.get("arguments") or "{}")},
             **({"extra_content": call["extra_content"]} if call.get("extra_content") else {}),
-        } for index, call in enumerate(calls)]
+        } for call_id, call in zip(self._own_ids(chat["id"], calls), calls)]
+
+    def _own_ids(self, chat_id: str, calls: list[dict]) -> list[str]:
+        """An id for each call that no other call in this chat has. An answer of the user is kept under this id, so two
+        calls with the same one would share that answer. Some model servers give no id, or count from 0 in every answer."""
+        taken = {call["id"] for message in self.store.list_messages(chat_id) for call in message["meta"].get("tool_calls", [])}
+        ids = []
+        for call in calls:
+            call_id = str(call.get("id") or "")
+            if not call_id or call_id in taken:
+                call_id = f"call_{uuid.uuid4().hex[:16]}"
+            taken.add(call_id)
+            ids.append(call_id)
+        return ids
 
     async def _call_tool(self, project: dict, chat: dict, files: FileTools, web: WebTools,
                          added: library.LibraryTools, call: dict, made: list[dict],
