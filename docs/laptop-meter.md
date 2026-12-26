@@ -54,6 +54,11 @@ Klaar: je ziet het icoontje naast de klok verschijnen.
   programma gestart heeft als dat nog te zien is. Ook lopende downloads staan er, met een
   balk. Alleen namen en cijfers gaan naar Odysseus, nooit de opdrachtregel van een programma.
 
+- **Snelheidstest**: in de Cookbook, tab Laptop, meet "Run test" hoe snel het geladen
+  model leest en schrijft, met 1 antwoord en met 2 tegelijk. De Companion zegt daarbij of
+  het scherm aan is en of de laptop aan de stroom hangt. Zonder die twee is de GPU traag
+  en telt de meting niet. Tijdens de test valt de laptop niet in slaap.
+
 Meldingen en wakker houden zet je aan of uit in Odysseus, bij Settings, System, Laptop.
 
 De meter meet door totdat je hem stopt. Er is maar één exemplar tegelijk actief;

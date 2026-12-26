@@ -187,3 +187,10 @@ def test_context_button_says_what_runs_and_what_waits(tmp_path):
     assert found[3]["note"].startswith("Now 262k. 65k starts when the model loads again.")
     assert found[4]["note"] == "131k did not fit in the memory, so this model runs with 49k."
     assert found[5]["note"].startswith("Now 65k. The longest that fits starts")
+
+
+def test_answers_at_once_go_as_far_as_the_model_has_places(tmp_path):
+    models = [{"slots": {"count": 4, "context": 262144}}, {"slots": {"count": 2, "context": 1000}},
+              {"slots": {"count": 1, "context": 1000}}, {"slots": None}, {}]
+    found = run(tmp_path, f"{json.dumps(models)}.map(laptop.answerChoices)")
+    assert found == [[1, 2, 4], [1, 2], [1], [1, 2, 4], [1, 2, 4]]

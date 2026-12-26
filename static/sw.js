@@ -7,7 +7,7 @@
 //   - Other static assets (images/fonts/libs): cache-first with bg refresh.
 //   - API / non-GET: never cached.
 // Bump CACHE_NAME whenever the precache list or SW logic changes.
-const CACHE_NAME = 'odysseus-v676-context';
+const CACHE_NAME = 'odysseus-v677-speed';
 
 // KaTeX resolves these from its own stylesheet, so caching the CSS without them
 // gives offline math fallback glyphs instead of proper typesetting.
@@ -92,6 +92,7 @@ const PRECACHE = [
   '/static/js/cookbook.js',
   '/static/js/cookbookLaptop.js',
   '/static/js/cookbookPictures.js',
+  '/static/js/cookbookSpeed.js',
   '/static/js/cookbookVoice.js',
   '/static/js/search-chat.js',
   '/static/js/compare/index.js?v=20260909mobilepaneaddscroll1',

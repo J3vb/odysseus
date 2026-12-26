@@ -35,6 +35,7 @@ from companion_downloads import (
     model_files,
 )
 from companion_gguf import CONTEXTS, GB, OVERHEAD_BYTES, context_choices, context_size, needs, overhead
+from companion_power import Power
 from laptop_meter import MemoryStatus
 
 PORT = 18460
@@ -539,7 +540,7 @@ def hermes_options(presets, name):
 
 
 class Models:
-    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory, ram=free_ram):
+    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory, ram=free_ram, power=None):
         local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
         self.folder = Path(folder or local / "Odysseus")
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -552,6 +553,7 @@ class Models:
         self.server = server or Server(self.folder, self.engine, self._read_key())
         self._memory = memory
         self._ram = ram
+        self._power = power or Power()
         self._slots = {}
         self._settings_path = self.folder / "settings.json"
         self._settings = read_json(self._settings_path, {})
@@ -630,6 +632,8 @@ class Models:
             "build": self.server.build() or next(iter(self.engine.builds()), None),
             "engine": self._engine_state,
             "port": PORT,
+            # For the speed test in Odysseus: the GPU is slow with the screen off or on battery.
+            **self._power.state(),
             "gpu_use": self._gpu_use,
             "free_bytes": shutil.disk_usage(self.folder).free,
             "room_bytes": room,
@@ -1036,5 +1040,6 @@ class Models:
             time.sleep(LOOK_SECONDS)
 
     def run(self):
+        self._power.watch()
         for work in (self._fetch_all, self._watch, self._watch_gpu, self._tell):
             threading.Thread(target=work, daemon=True).start()

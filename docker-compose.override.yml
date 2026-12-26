@@ -76,12 +76,16 @@ services:
       # Local models; scripts/companion_models.py runs them on Windows.
       - ./routes/laptop_models_routes.py:/app/routes/laptop_models_routes.py:ro
       - ./routes/laptop_pictures_routes.py:/app/routes/laptop_pictures_routes.py:ro
+      - ./routes/laptop_speed_routes.py:/app/routes/laptop_speed_routes.py:ro
+      - ./src/laptop_speed.py:/app/src/laptop_speed.py:ro
+      - ./src/local_answers.py:/app/src/local_answers.py:ro
       - ./src/laptop_switch.py:/app/src/laptop_switch.py:ro
       - ./routes/hwfit_routes.py:/app/routes/hwfit_routes.py:ro
       - ./static/js/cookbook.js:/app/static/js/cookbook.js:ro
       - ./static/js/cookbook-hwfit.js:/app/static/js/cookbook-hwfit.js:ro
       - ./static/js/cookbookLaptop.js:/app/static/js/cookbookLaptop.js:ro
       - ./static/js/cookbookPictures.js:/app/static/js/cookbookPictures.js:ro
+      - ./static/js/cookbookSpeed.js:/app/static/js/cookbookSpeed.js:ro
       - ./static/js/cookbookVoice.js:/app/static/js/cookbookVoice.js:ro
       - ./static/css/cookbook-laptop.css:/app/static/css/cookbook-laptop.css:ro
       # Projects screen.

@@ -22,7 +22,7 @@ from core.database import ModelEndpoint, SessionLocal
 from core.middleware import require_admin
 from routes.laptop_meter_routes import LaptopMeter
 from routes.odysseus_update_routes import require_person
-from src import laptop_switch
+from src import laptop_switch, local_answers
 from src.constants import DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -43,13 +43,15 @@ NOT_A_MODEL = re.compile(r"^(mtp|eagle|draft)|imatrix", re.IGNORECASE)
 
 class ModelRequest(BaseModel):
     action: Literal[
-        "install", "adopt", "cancel", "resume", "delete", "load", "unload", "reload", "context", "start", "stop", "update"
+        "install", "adopt", "cancel", "resume", "delete", "load", "unload", "reload", "context", "answers", "start", "stop",
+        "update",
     ]
     model: str = Field("", max_length=200)
     repo: str = Field("", max_length=200)
     files: list[str] = Field(default_factory=list, max_length=100)
     run: bool = False
     context: int = Field(0, ge=0, le=1 << 24)
+    answers: int = Field(1, ge=1, le=max(local_answers.CHOICES))
 
 
 def group_versions(siblings: list[dict]) -> list[dict]:
@@ -169,6 +171,8 @@ class LaptopModels:
         self._register = register
         self._registered = None
         self._switch = switch
+        # The same file as llm_core reads through local_answers, when this is the data folder of Odysseus.
+        self._answers = local_answers.Answers(self._folder / "answers.json")
 
     def _keep_registered(self, state: dict) -> None:
         if state.get("server") != "running":
@@ -203,6 +207,31 @@ class LaptopModels:
             logger.warning("Could not look for chats that use another server", exc_info=True)
             return None
 
+    def server(self) -> tuple[str, str] | None:
+        """The address and the key of our model server, while Odysseus Companion says it runs."""
+        state = self._companion.read()
+        if not state["available"] or state["stale"] or state.get("server") != "running" or not self._name(state):
+            return None
+        try:
+            key = (self._folder / "key").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return (f"http://{HOST}:{state['port']}/v1", key) if key else None
+
+    def conditions(self) -> dict:
+        """If the screen is on and the laptop is on mains power. None is: Odysseus Companion does not say."""
+        state = self._companion.read()
+        working = state["available"] and not state["stale"]
+        return {name: state.get(name) if working else None for name in ("screen", "power")}
+
+    @staticmethod
+    def _name(state: dict) -> str:
+        """How src/local_answers.py calls our model server, or "" while its port is not known."""
+        port = state.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            return ""
+        return local_answers.server_of(f"http://{HOST}:{port}/v1")
+
     def move_here(self) -> None:
         state = self._companion.read()
         here = self._here(state) if state["available"] and not state["stale"] else None
@@ -217,6 +246,7 @@ class LaptopModels:
         if working:
             self._keep_registered(state)
         gpu = meter.get("gpu") if meter["available"] and not meter["stale"] else None
+        answers = self._answers.of(self._name(state)) if working else {}
         return {
             "companion": working,
             "server": state.get("server", "stopped") if working else "stopped",
@@ -226,8 +256,10 @@ class LaptopModels:
             "engine": state.get("engine"),
             "free_bytes": state.get("free_bytes"),
             "room_bytes": state.get("room_bytes"),
-            "models": state.get("models", []),
+            "models": [{**model, "answers": answers.get(model["id"], 1)} for model in state.get("models", [])],
             "found": state.get("found", []),
+            "screen": state.get("screen") if working else None,
+            "power": state.get("power") if working else None,
             "gpu": gpu,
             "gpu_use": state.get("gpu_use"),
             "elsewhere": self._elsewhere(state) if working else None,
@@ -250,9 +282,26 @@ class LaptopModels:
             content["model"] = request.model
             if request.action == "context":
                 content["context"] = request.context
+        elif request.action == "answers":
+            # Nothing for Odysseus Companion: llama.cpp already has the places, Odysseus only uses more of them.
+            return self._choose_answers(request, now)
         # The time in front keeps the clicks in order.
         name = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.json"
         atomic_write_json(str(self._folder / "requests" / name), content)
+
+    def _choose_answers(self, request: ModelRequest, now: dict) -> None:
+        model = next((item for item in now["models"] if item["id"] == request.model), None)
+        if model is None:
+            raise HTTPException(404, "This model is not on the laptop.")
+        places = (model.get("slots") or {}).get("count")
+        if request.answers not in local_answers.CHOICES:
+            raise HTTPException(422, "Choose 1, 2 or 4 answers.")
+        if places and request.answers > places:
+            raise HTTPException(422, f"This model makes at most {places} answers at the same time.")
+        name = self._name(self._companion.read())
+        if not name:
+            raise HTTPException(409, "Odysseus Companion is not running on the laptop.")
+        self._answers.choose(name, request.model, request.answers)
 
     async def versions(self, repo: str) -> dict:
         if not REPO.fullmatch(repo):

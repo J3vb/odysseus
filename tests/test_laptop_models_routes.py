@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from core.middleware import INTERNAL_TOOL_HEADER, require_admin
 from routes import laptop_models_routes as routes
+from src import llm_core, local_answers
 
 GB = 1 << 30
 MODEL = {"id": "A-Q4", "status": "ready"}
@@ -87,6 +88,64 @@ def test_wrong_requests_are_refused(world, body, status):
     world.tell()
     assert world.post(**body).status_code == status
     assert world.requests() == []
+
+
+LOADED = {**MODEL, "status": "loaded", "slots": {"count": 4, "context": 262144}}
+
+
+def test_answers_at_once_are_chosen_here_and_not_by_the_companion(world):
+    world.tell(models=[LOADED, {"id": "B", "status": "ready"}])
+    assert [model["answers"] for model in world.models.read()["models"]] == [1, 1]
+    chosen = world.post(action="answers", model="A-Q4", answers=2)
+    assert chosen.status_code == 200
+    assert [model["answers"] for model in chosen.json()["models"]] == [2, 1]
+    assert world.requests() == [] and chosen.json()["waiting"] is False
+    # The chats find the choice under the name their gate gives this server.
+    gate = llm_core._local_model_gate_key("http://host.docker.internal:18460/v1/chat/completions")
+    assert json.loads((world.folder / "answers.json").read_text()) == {gate: {"A-Q4": 2}}
+    assert local_answers.Answers(world.folder / "answers.json").limit(gate, "A-Q4") == 2
+    assert world.post(action="answers", model="A-Q4", answers=1).json()["models"][0]["answers"] == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"model": "A-Q4", "answers": 3}, 422),
+        ({"model": "A-Q4", "answers": 8}, 422),
+        ({"model": "A-Q4", "answers": 0}, 422),
+        ({"model": "nobody", "answers": 2}, 404),
+        ({"model": "two", "answers": 4}, 422),
+    ],
+)
+def test_wrong_numbers_of_answers_are_refused(world, body, status):
+    world.tell(models=[LOADED, {**LOADED, "id": "two", "slots": {"count": 2, "context": 131072}}])
+    assert world.post(action="answers", **body).status_code == status
+    assert not (world.folder / "answers.json").exists()
+
+
+def test_the_speed_test_hears_the_address_the_screen_and_the_power(world):
+    assert world.models.server() is None
+    assert world.models.conditions() == {"screen": None, "power": None}
+    world.tell(screen="on", power="battery")
+    assert world.models.server() is None
+    (world.folder / "key").write_text("secret\n")
+    assert world.models.server() == ("http://host.docker.internal:18460/v1", "secret")
+    assert world.models.conditions() == {"screen": "on", "power": "battery"}
+    now = world.models.read()
+    assert (now["screen"], now["power"]) == ("on", "battery")
+    world.tell(server="stopped", screen="off", power="mains")
+    assert world.models.server() is None
+    assert world.models.conditions() == {"screen": "off", "power": "mains"}
+    # A state without a real port is no address, and no reason to stop showing the models.
+    for port in (None, "18460@example.test", True, 0, 70000):
+        world.tell(port=port, models=[LOADED])
+        assert world.models.server() is None
+        assert world.models.read()["models"][0]["answers"] == 1
+        assert world.post(action="answers", model="A-Q4", answers=2).status_code == 409
+    # A Companion that stopped does not know how the screen is now.
+    world.now = 60
+    assert world.models.conditions() == {"screen": None, "power": None}
+    assert world.models.read()["screen"] is None
 
 
 def test_models_cannot_use_this_route(world):
