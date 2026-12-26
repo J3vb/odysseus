@@ -123,7 +123,7 @@ class Pictures:
                 raise ToolError("Only a thread can change files")
             return await asyncio.to_thread(self._save, chat, files, arguments), []
         description, name, count, shape = self._read(arguments)
-        asked = self._asked(chat)
+        asked = self._asked(self._store.get_chat(chat["id"]))
         answer = asked.get("answer") if asked.get("call_id") == call["id"] else None
         if answer:
             self._store.update_chat(chat["id"], asked="")

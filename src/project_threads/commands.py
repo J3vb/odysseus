@@ -297,8 +297,12 @@ class Commands:
         rule = is_refused(command, never)
         if rule:
             raise ToolError(f"The user never allows {rule} in this project. Do not try it another way.")
-        asked = self.asked(chat)
-        answer = asked.get("answer") if asked.get("call_id") == call["id"] else None
+        # Read again, because the chat that the run holds is from its start: an answer that was used up would come back.
+        # And a yes counts only for the command that the user saw.
+        asked = self.asked(self._store.get_chat(chat["id"]))
+        is_this = (not asked.get("kind") and asked.get("call_id") == call["id"]
+                   and (asked.get("command"), bool(asked.get("internet"))) == (command, internet))
+        answer = asked.get("answer") if is_this else None
         if answer:
             # Used up before it runs, so a yes never counts twice.
             self._store.update_chat(chat["id"], asked="")
