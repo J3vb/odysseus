@@ -374,6 +374,9 @@ body.projects-open .chat-container { display: none; }
   overflow-wrap: anywhere;
 }
 .projects-command-risk { color: var(--warn); font-size: 13px; }
+.projects-home-label { padding: 1px 8px; border: 1px solid var(--border); border-radius: 10px; font-size: 12px; }
+.projects-home-label.is-open { border-color: var(--warn); color: var(--warn); }
+.projects-home-label button { padding: 0 0 0 8px; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
 .projects-command-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .projects-command-buttons .projects-btn { flex-wrap: wrap; gap: 0 6px; padding: 6px 14px; white-space: normal; text-align: left; }
 .projects-view :is(.projects-command, .projects-rules, .projects-step-text, .projects-row-now, .projects-ask, .projects-next-line, .projects-done, .projects-page, summary) code { padding: 0; border: 0; background: none; color: inherit; font: 12.5px/1.5 'Fira Code', monospace; overflow-wrap: anywhere; }

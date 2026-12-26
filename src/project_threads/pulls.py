@@ -51,6 +51,10 @@ MERGEABLE = ("green", "landing", "held")
 RETRY = ("failed", "conflict", "blocked", "closed", "")
 # A thread that the user put aside comes back for these.
 NEEDS_USER = ("green", "held", "failed", "conflict", "blocked")
+AFTER_HOME = "home"
+CHANGED_SINCE = "The thread changed after you looked at it. Check the changes again."
+WAITS_AFTER_HOME = ("This thread used your home network and keys. Look at its changes first: after that you can send them to GitHub "
+                    "yourself.")
 
 
 def _quiet(text: str) -> str:
@@ -199,14 +203,25 @@ class PullRequests:
 
     # Sending work to GitHub
 
-    async def publish(self, project: dict, chat_id: str) -> None:
-        """Send the finished work of a thread. What goes wrong is told to the user and never ends the thread."""
+    async def publish(self, project: dict, chat_id: str, by_user: bool = False, looked_at: str = "") -> None:
+        """Send the finished work of a thread. What goes wrong is told to the user and never ends the thread.
+        looked_at is the version that was on the screen of the user: a newer one is not sent."""
         project, chat = self._store.fresh(project), self._store.get_chat(chat_id)
         if not project or not chat:
             return
         if not project["github_repo"] or not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
             return
+        if chat["home_since"] and not by_user:
+            # On GitHub others can read the work, and its tests run there with internet. A key that the thread hid in
+            # its work would be out. So the user looks first.
+            # A closed pull request stays closed: the work goes in a new one.
+            number = 0 if chat["pr_state"] == "closed" else chat["pr_number"]
+            self._set(chat, pr_state="blocked", pr_turn=0, pr_number=number, pr_problem=AFTER_HOME, pr_note=WAITS_AFTER_HOME)
+            self.wake()
+            return
         async with self._runner.lock(project):
+            if looked_at and self._store.get_chat(chat_id)["head_commit"] != looked_at:
+                raise GitError(CHANGED_SINCE)
             try:
                 await self._publish(project, chat)
             except (GithubError, GitError) as exc:
@@ -621,7 +636,7 @@ class PullRequests:
         async with self._runner.lock(project):
             chat = self._store.get_chat(chat_id)
             if chat["head_commit"] != expected_head or chat["pr_state"] not in MERGEABLE:
-                raise GitError("The thread changed after you looked at it. Check the changes again.")
+                raise GitError(CHANGED_SINCE)
             chat = self._set(chat, pr_approved=1)
             await self._land(project, chat, self._client(project))
             chat = self._store.get_chat(chat_id)
@@ -630,7 +645,7 @@ class PullRequests:
             raise GitError(chat["pr_note"])
         return chat["merged_commit"] if chat["pr_state"] == "merged" else ""
 
-    async def retry(self, project: dict, chat_id: str) -> None:
+    async def retry(self, project: dict, chat_id: str, looked_at: str = "") -> None:
         chat = self._store.get_chat(chat_id)
         if chat["pr_state"] not in RETRY:
             raise GitError("There is nothing to try again")
@@ -638,8 +653,12 @@ class PullRequests:
             await self._solve_conflict(project, chat)
         elif chat["pr_state"] == "failed":
             self._set(chat, pr_tries=0, pr_state="testing", pr_since=time.time() - START_WAIT_S)
+        elif chat["home_since"] and chat["pr_problem"] == AFTER_HOME and not looked_at:
+            raise GitError("Look at the changes first")
         else:
-            await self.publish(project, chat_id)
+            # Work that was never sent waits until the user looked at it.
+            unseen = chat["home_since"] and chat["pr_state"] in ("closed", "") and not looked_at
+            await self.publish(project, chat_id, by_user=not unseen, looked_at=looked_at if chat["home_since"] else "")
         self.wake()
 
     async def _solve_conflict(self, project: dict, chat: dict) -> None:
@@ -658,7 +677,8 @@ class PullRequests:
                 added = await asyncio.to_thread(git.added_lines, clone, base_head, commit)
                 files = _with_markers(added)
         if not files:
-            await self.publish(project, chat["id"])
+            # Only the user starts this, with the button.
+            await self.publish(project, chat["id"], by_user=True)
             return
         self._runner.send(chat["id"], (
             f"Since you started, {project['base_branch']} changed in the same place as your work: {', '.join(files)}. "

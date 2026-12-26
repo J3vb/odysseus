@@ -101,12 +101,14 @@ class MergeRules(BaseModel):
 
 class PullAction(BaseModel):
     action: Literal["retry", "close"]
+    head_commit: str = Field(default="", max_length=64)
 
 
 class CommandRules(BaseModel):
     on: Optional[bool] = None
     mode: Optional[Literal["ask", "approve", "full"]] = None
     home: Optional[bool] = None
+    home_always: Optional[bool] = None
     always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
     never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
 
@@ -137,6 +139,11 @@ class WithoutPictures(BaseModel):
 class CommandAnswer(BaseModel):
     id: str = Field(max_length=64)
     answer: Literal["once", "always", "no"]
+
+
+class RunAnswer(CommandAnswer):
+    """For a command there are two more: the home network and the keys always for this thread, or for the whole project."""
+    answer: Literal["once", "always", "no", "thread", "project"]
 
 
 class ExamOrder(BaseModel):
@@ -207,6 +214,7 @@ class ChatUpdate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=300)
     title: Optional[str] = Field(default=None, max_length=80)
     resolved: Optional[bool] = None
+    home_always: Optional[bool] = None
     thinking: Optional[Union[Effort, Literal[""]]] = None
 
 
@@ -348,6 +356,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
                 **{key: shown[0][key] for key in CODE_FIELDS}, "folders": shown,
                 "commands": {"on": bool(project["commands_on"]), "mode": commands.mode_of(project),
                              "always": always, "never": never, "home": bool(project["commands_home"]),
+                             "home_always": bool(project["commands_home_always"]),
                              "addresses": service().store.home_addresses(),
                              "keys": list(service().store.project_keys(project["id"]))},
                 "skills": memory.chosen_skills(project)}
@@ -380,8 +389,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         shown["pull"] = show_pull(chat)
         shown["done_check"] = done_check.show(chat)
         asked = commands.Commands.asked(chat)
-        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} | {"home": asked.get("home", [])} \
-            if chat["status"] == WAITING and asked and not asked.get("kind") else None
+        shown["asked"] = {key: asked[key] for key in ("id", "command", "internet", "always", "since")} | {
+            "home": asked.get("home", []), "access": bool(asked.get("access")), "once": bool(asked.get("once", True)),
+            "keys": asked.get("keys", [])} if chat["status"] == WAITING and asked and not asked.get("kind") else None
+        shown["after_home"], shown["home_always"] = bool(chat["home_since"]), bool(chat["home_always"])
         shown["memory"] = service().pictures.shown(chat)
         shown["connection"] = service().connections.question(chat)
         shown["outgoing"] = service().messages.question(chat)
@@ -607,6 +618,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             fields["commands_ask"] = commands.MODE_NUMBERS[body.mode]
         if body.home is not None:
             fields["commands_home"] = int(body.home)
+        if body.home_always is not None:
+            fields["commands_home_always"] = int(body.home_always)
+        if body.home_always and not fields.get("commands_home", service().store.get_project(project_id)["commands_home"]):
+            raise HTTPException(400, "Open the home network for this project first")
         try:
             for name in ("always", "never"):
                 if getattr(body, name) is not None:
@@ -614,6 +629,8 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         service().store.update_project(project_id, **fields)
+        if body.home is False:
+            service().commands.close_home(project_id)
         service().commands.ask_again(project_id)
         return show_project(service().store.get_project(project_id))
 
@@ -654,7 +671,7 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         return show_project(project)
 
     @router.post("/chats/{chat_id}/command")
-    async def answer_command(request: Request, chat_id: str, body: CommandAnswer):
+    async def answer_command(request: Request, chat_id: str, body: RunAnswer):
         project, _ = chat_for(request, chat_id)
         try:
             service().commands.answer(project, chat_id, body.id, body.answer)
@@ -776,7 +793,10 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         if chat["status"] in OPEN_STATUSES:
             raise HTTPException(409, "This thread is still working, or waits for your answer")
         try:
-            await getattr(service().pulls, body.action)(project, chat_id)
+            if body.action == "retry":
+                await service().pulls.retry(project, chat_id, body.head_commit)
+            else:
+                await service().pulls.close(project, chat_id)
         except (Busy, GitError, GithubError) as exc:
             raise HTTPException(409, redact(str(exc))) from exc
         return show_chat(service().store.get_chat(chat_id))
@@ -1160,8 +1180,13 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
     async def update_chat(request: Request, chat_id: str, body: ChatUpdate):
         project, chat = chat_for(request, chat_id)
         store = service().store
-        if chat["kind"] != "thread" and (body.title is not None or body.resolved is not None):
+        if chat["kind"] != "thread" and (body.title is not None or body.resolved is not None or body.home_always is not None):
             raise HTTPException(400, "This is only for threads")
+        if body.home_always is not None:
+            try:
+                service().commands.set_home_always(chat_id, body.home_always)
+            except GitError as exc:
+                raise HTTPException(400, str(exc)) from exc
         if body.endpoint_id is not None and body.model is not None:
             await asyncio.to_thread(check_model, project["owner"], body.endpoint_id, body.model)
             store.mark_chat(chat_id, endpoint_id=body.endpoint_id, model=body.model)

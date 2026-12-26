@@ -62,7 +62,8 @@ def test_always_allow_proposes_a_rule(command, rules):
 
 @pytest.mark.parametrize("box,known,has_keys,asks", [
     ("offline", False, False, ["ask"]), ("offline", True, False, []), ("offline", False, True, ["ask"]),
-    ("home", False, False, ["ask", "approve"]), ("home", True, True, []), ("home", False, True, ["ask", "approve"]),
+    # Until the user marks the thread or the project. What changes then: tests/test_project_home_yes.py
+    ("home", False, False, ["ask", "approve"]), ("home", True, True, ["ask", "approve"]), ("home", False, True, ["ask", "approve"]),
     ("online", False, False, ["ask", "approve"]), ("online", True, False, ["ask", "approve"]),
     ("online", True, True, ["ask", "approve", "full"])])
 def test_what_each_mode_asks(box, known, has_keys, asks):
@@ -70,13 +71,13 @@ def test_what_each_mode_asks(box, known, has_keys, asks):
 
 
 def test_wider_changes_are_for_the_user():
-    project = {"commands_on": 1, "commands_ask": 0, "commands_home": 0,
+    project = {"commands_on": 1, "commands_ask": 0, "commands_home": 0, "commands_home_always": 0,
                "commands_always": '["npm test", "pytest"]', "commands_never": '["sudo"]'}
     assert commands.mode_of(project) == "approve" and commands.mode_of({"commands_ask": 7}) == "ask"
-    for change in ({"mode": "full"}, {"home": True}, {"always": ["npm test", "make"]}, {"never": []},
+    for change in ({"mode": "full"}, {"home": True}, {"home_always": True}, {"always": ["npm test", "make"]}, {"never": []},
                    {"mode": "ask", "never": ["git push"]}):
         assert commands.is_wider(project, change), change
-    for change in ({}, {"on": True}, {"on": False}, {"mode": "ask"}, {"mode": "approve"}, {"home": False},
+    for change in ({}, {"on": True}, {"on": False}, {"mode": "ask"}, {"mode": "approve"}, {"home": False}, {"home_always": False},
                    {"always": ["npm  test"]}, {"never": ["sudo", "git push"]}):
         assert not commands.is_wider(project, change), change
     assert commands.is_wider({**project, "commands_on": 0}, {"on": True})
@@ -630,7 +631,7 @@ def test_api_rules(client):
     assert api.get(f"{project}/commands").json() == {"ready": True, "internet_ready": True, "home_ready": False}
     rules = api.get(project).json()["project"]["commands"]
     assert rules == {"on": True, "mode": "ask", "always": list(ALWAYS), "never": list(NEVER),
-                     "home": False, "addresses": [], "keys": []}
+                     "home": False, "home_always": False, "addresses": [], "keys": []}
     changed = api.patch(f"{project}/commands", json={"mode": "approve", "always": ["make  check", "make check"]}).json()["commands"]
     assert changed == {**rules, "mode": "approve", "always": ["make check"]}
     assert api.patch(f"{project}/commands", json={"always": ["npm test && id"]}).status_code == 400

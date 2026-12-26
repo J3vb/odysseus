@@ -28,6 +28,10 @@ try:
     import src.database
 except ImportError:
     pass  # not installed - the stubs below will handle it
+else:
+    # The database in memory lives in the connection of one thread. The pool keeps five and closes any one of them
+    # when a sixth thread comes, so now and then the tables of the main thread were gone for the rest of the run.
+    core.database.engine.pool.size = sys.maxsize
 
 def _has_module(mod_name: str) -> bool:
     try:

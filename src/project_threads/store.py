@@ -194,6 +194,8 @@ _ADDED_COLUMNS = (
     ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("projects", "commands_home", "INTEGER NOT NULL DEFAULT 0"),
+    # The user marked this project: its threads use the home network and the keys without a question.
+    ("projects", "commands_home_always", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
@@ -237,7 +239,19 @@ _ADDED_COLUMNS = (
     ("chats", "pr_heard", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "page_command", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "page_address", "TEXT NOT NULL DEFAULT ''"),
+    # When this thread first used the home network and the keys of the user. From then on it has no way out.
+    ("chats", "home_since", "REAL NOT NULL DEFAULT 0"),
+    # The user marked this thread: it uses the home network and the keys without a question.
+    ("chats", "home_always", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+# Until this column came, every command without internet of a project with the home network on got the network and the
+# keys. Those threads can know a key too.
+_USED_HOME_BEFORE = """
+UPDATE chats SET home_since = ? WHERE kind = 'thread'
+    AND (project_id IN (SELECT id FROM projects WHERE commands_home = 1) OR project_id IN (SELECT project_id FROM project_keys))
+    AND EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id AND (meta LIKE '%"run_command"%' OR meta LIKE '%"prove_point"%'))
+"""
 
 # What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
 CODE_FIELDS = ("repo_path", "base_branch", "github_repo", "github_public", "github_note", "github_problem", "auto_merge",
@@ -342,6 +356,8 @@ class Store:
             for table, column, kind in _ADDED_COLUMNS:
                 if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                    if column == "home_since":
+                        db.execute(_USED_HOME_BEFORE, (time.time(),))
         with self._log_db() as db:
             if not db.execute("PRAGMA page_count").fetchone()[0]:
                 db.execute("PRAGMA auto_vacuum=INCREMENTAL")

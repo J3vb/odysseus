@@ -36,6 +36,8 @@ OFFLINE, AT_HOME, ONLINE = BOXES = ("offline", "home", "online")
 # When the user gets a question, from strict to wide. The numbers are what projects.commands_ask holds: it began as
 # a switch, so 1 still means asking, and a version of Odysseus from before "full" reads that as asking too.
 ASK, APPROVE, FULL = MODES = ("ask", "approve", "full")
+# Two more answers to a question about the home network and the keys: always for this thread, or for the whole project.
+THREAD, PROJECT = "thread", "project"
 MODE_NUMBERS = {ASK: 1, APPROVE: 0, FULL: 2}
 
 # Looking around in its own copy is something a thread may always do.
@@ -57,16 +59,30 @@ _STOPPED = {
 RUN_COMMAND = {"type": "function", "function": {
     "name": "run_command",
     "description": "Run a command with bash in the top folder of your copy of the code, such as its tests. "
-                   "It has no internet. The user decides which commands may run, so some wait for a yes. "
+                   "It has no internet and no network. The user decides which commands may run, so some wait for a yes. "
                    "Everything it starts ends with the command. $TMPDIR is an empty folder with a short path, only for this "
                    "command. Programs cannot start in /tmp. With a | the command fails when any program in it fails, "
                    "so tests | tail tells the truth.",
     "parameters": {"type": "object", "required": ["command"], "properties": {
         "command": {"type": "string", "description": "The command, as simple as possible"},
-        "internet": {"type": "boolean", "description": "Only for installing packages, or to reach a device on the home network of the user "
-                                    "that you cannot reach without it. The user mostly has to say yes first."},
+        "internet": {"type": "boolean", "description": "Only for installing packages. The user mostly has to say yes first. "
+                                    "It cannot reach the home network of the user."},
         "minutes": {"type": "integer",
                     "description": f"Time limit, at most {MAX_SECONDS // 60}. Normally {_DEFAULT_MINUTES}."}}}}}
+_HOME = {"type": "boolean", "description": "Only when this command has to reach a device on the home network of the user, or needs one "
+                                           "of their keys. The user mostly has to say yes first. After the first such command this "
+                                           "thread has no internet any more, so install and look up what you need first."}
+NO_INTERNET = ("This thread used the home network and the keys of the user, so it has no internet any more: a key could be "
+               "sent away with it. Go on without, or tell the user what is missing. A new thread can get that first.")
+
+
+def with_home(schema: dict, is_open: bool) -> dict:
+    """The tool with the choice for the home network, for a project where the user opened that."""
+    if not is_open:
+        return schema
+    function = schema["function"]
+    parameters = function["parameters"]
+    return {**schema, "function": {**function, "parameters": {**parameters, "properties": {**parameters["properties"], "home": _HOME}}}}
 
 
 class WaitForUser(Exception):
@@ -165,14 +181,18 @@ def mode_of(project: dict) -> str:
     return next((mode for mode, number in MODE_NUMBERS.items() if number == project["commands_ask"]), ASK)
 
 
-def needs_yes(mode: str, box: str, known: bool, has_keys: bool) -> bool:
-    """If the user has to say yes first. Not a guess about the command, but about what its box can reach."""
+def needs_yes(mode: str, box: str, known: bool, has_keys: bool, home_always: bool = False) -> bool:
+    """If the user has to say yes first. Not a guess about the command, but about what its box can reach.
+    home_always: the user marked the thread or the project, so the home network and the keys are no reason to ask any more."""
     if box == ONLINE:
-        # An earlier command at home can have put a key in a file, and this one could send that away.
+        # A key can have come into the code another way, such as by a note, and this command could send it away.
         return mode != FULL or has_keys
-    if known:
-        return False
-    return mode == ASK or (box == AT_HOME and mode != FULL)
+    if box == AT_HOME and not home_always:
+        # Every time, because no one can see in a command what its script does with a key.
+        # A command from the list asks too: the thread writes the tests that such a command runs.
+        return mode != FULL
+    # Without a network, or at home where the user said always: only what this mode asks of any command.
+    return mode == ASK and not known
 
 
 def is_wider(project: dict, change: dict) -> bool:
@@ -182,6 +202,7 @@ def is_wider(project: dict, change: dict) -> bool:
         (change.get("on") and not project["commands_on"])
         or (change.get("mode") is not None and MODES.index(change["mode"]) > MODES.index(mode_of(project)))
         or (change.get("home") and not project["commands_home"])
+        or (change.get("home_always") and not project["commands_home_always"])
         or (change.get("always") is not None and set(clean_rules(change["always"])) - set(always))
         or (change.get("never") is not None and set(never) - set(clean_rules(change["never"]))))
 
@@ -287,62 +308,82 @@ class Commands:
     async def available(self, project: dict) -> bool:
         return bool(project["commands_on"]) and await self.boxes.ready()
 
-    async def call(self, project: dict, chat: dict, call: dict, arguments: dict) -> tuple[str, bool]:
-        """Run the command of a tool call, or raise WaitForUser when the user has to say yes first."""
-        command, internet, minutes = self._read(arguments)
+    async def call(self, project: dict, chat: dict, call: dict, arguments: dict, again: bool = False) -> tuple[str, bool]:
+        """Run the command of a tool call, or raise WaitForUser when the user has to say yes first.
+        again: Odysseus runs this command again later by itself, as with a proof. A yes for one time is not enough then."""
+        command, box, minutes = self._read(arguments)
         project = self._store.get_project(project["id"])
+        # Read again, because the chat that the run holds is from its start: an answer that was used up would come back.
+        chat = self._store.get_chat(chat["id"])
         if not project["commands_on"]:
             raise ToolError("The user switched commands off in this project")
         always, never = rules_of(project)
         rule = is_refused(command, never)
         if rule:
             raise ToolError(f"The user never allows {rule} in this project. Do not try it another way.")
-        # Read again, because the chat that the run holds is from its start: an answer that was used up would come back.
-        # And a yes counts only for the command that the user saw.
-        asked = self.asked(self._store.get_chat(chat["id"]))
+        # A yes counts only for the command that the user saw.
+        asked = self.asked(chat)
         is_this = (not asked.get("kind") and asked.get("call_id") == call["id"]
-                   and (asked.get("command"), bool(asked.get("internet"))) == (command, internet))
+                   and (asked.get("command"), asked.get("box", ONLINE if asked.get("internet") else OFFLINE)) == (command, box))
         answer = asked.get("answer") if is_this else None
         if answer:
             # Used up before it runs, so a yes never counts twice.
             self._store.update_chat(chat["id"], asked="")
         if answer == "no":
             raise ToolError("The user does not want this command to run. Go on without it, or say why you need it.")
-        if not answer and self._needs_yes(project, command, internet):
-            self._ask(project, chat, call["id"], command, internet, always)
+        # What the user closed in the meantime stays closed, also after a yes.
+        if box == AT_HOME and not self.home.places(project):
+            raise ToolError("The user did not open the home network for this project. Go on without it and say so.")
+        if box == ONLINE and chat["home_since"]:
+            raise ToolError(NO_INTERNET)
+        if not answer and self._needs_yes(project, chat, command, box):
+            self._ask(project, chat, call["id"], command, box, always, again)
             raise WaitForUser()
-        box = self._box(project, internet)
+        if box == AT_HOME and not chat["home_since"]:
+            # Before it runs: from here on this thread can know a key.
+            self._store.update_chat(chat["id"], home_since=time.time())
+            self._store.log(chat["project_id"], chat["id"], "command", text="Uses the home network and the keys from now on, and has no internet any more")
         return await self._run(chat, command, box, minutes)
 
-    def _box(self, project: dict, internet: bool) -> str:
-        return ONLINE if internet else AT_HOME if self.home.places(project) else OFFLINE
-
-    def _needs_yes(self, project: dict, command: str, internet: bool) -> bool:
-        return needs_yes(mode_of(project), self._box(project, internet), is_known(command, rules_of(project)[0]),
-                         bool(self._store.project_keys(project["id"])))
+    def _needs_yes(self, project: dict, chat: dict, command: str, box: str) -> bool:
+        return needs_yes(mode_of(project), box, is_known(command, rules_of(project)[0]),
+                         bool(self._store.project_keys(project["id"])), self._home_always(project, chat))
 
     @staticmethod
-    def _read(arguments: dict) -> tuple[str, bool, int]:
-        command, internet = arguments.get("command"), arguments.get("internet", False)
+    def _home_always(project: dict, chat: dict) -> bool:
+        """If the user marked this thread or its project for the home network and the keys."""
+        return bool(chat["home_always"] or project["commands_home_always"])
+
+    @staticmethod
+    def _read(arguments: dict) -> tuple[str, str, int]:
+        """The command, the box it asks for, and its minutes."""
+        command, internet, home = arguments.get("command"), arguments.get("internet", False), arguments.get("home", False)
         minutes = arguments.get("minutes", _DEFAULT_MINUTES)
         if not isinstance(command, str) or not command.strip():
             raise ToolError("command is required")
         if len(command) > MAX_COMMAND_CHARS or "\0" in command:
             raise ToolError("The command is too long. Put it in a script file first.")
-        if not isinstance(internet, bool):
-            raise ToolError("internet must be true or false")
+        if not isinstance(internet, bool) or not isinstance(home, bool):
+            raise ToolError("internet and home must be true or false")
+        if internet and home:
+            raise ToolError("Use internet or home, not both. A command with internet cannot reach the home network of the user.")
         if isinstance(minutes, bool) or not isinstance(minutes, int):
             raise ToolError("minutes must be a whole number")
-        return command.strip(), internet, max(1, min(minutes, MAX_SECONDS // 60))
+        return command.strip(), ONLINE if internet else AT_HOME if home else OFFLINE, max(1, min(minutes, MAX_SECONDS // 60))
 
     async def run_at(self, project: dict, chat: dict, arguments: dict, place: str = "") -> tuple[str, Optional[bool]]:
-        """Run a command again that was allowed before, also in another copy. Nothing when it could not run there."""
-        command, _, minutes = self._read(arguments)
-        project = self._store.get_project(project["id"])
+        """Run a command again that was allowed before, also in another copy. Nothing when it could not run there.
+        It never asks, so it never opens more than the thread may reach without a question: no internet, and the home network
+        only where the thread was there before and the user marked it or its project, or chose full access."""
+        command, box, minutes = self._read(arguments)
+        project, chat = self._store.get_project(project["id"]), self._store.get_chat(chat["id"])
         rule = is_refused(command, rules_of(project)[1])
         if rule or not project["commands_on"]:
             raise ToolError(f"The user never allows {rule} in this project" if rule else "The user switched commands off in this project")
-        text, code = await self._run_in(chat, command, self._box(project, False), minutes, place)
+        lasts = mode_of(project) == FULL or self._home_always(project, chat)
+        if box == ONLINE or box == AT_HOME and not (lasts and chat["home_since"] and self.home.places(project)):
+            raise ToolError("This command cannot run again by itself, because it needs more than this thread may reach now")
+        text, code = await self._run_in(chat, command, box, minutes, place)
         return text, None if code in (None, *_NOT_THERE) else code == 0
 
     async def _run(self, chat: dict, command: str, box: str, minutes: int) -> tuple[str, bool]:
@@ -358,6 +399,8 @@ class Commands:
         """What it prints, and the exit code when it was not stopped."""
         live = self._runner.live[chat["id"]]
         live.update(activity=f"running {' '.join(command.split())[:80]}", since=time.time())
+        if box == AT_HOME and not self._store.get_chat(chat["id"])["home_since"]:
+            raise ToolError("This thread may not use the home network yet")
         # A key goes only to a command that cannot send it to the internet.
         keys = await asyncio.to_thread(self.home.read_keys, chat["project_id"]) if box == AT_HOME else {}
         output, started = Output(), time.monotonic()
@@ -380,12 +423,17 @@ class Commands:
     def asked(chat: dict) -> dict:
         return json.loads(chat["asked"]) if chat["asked"] else {}
 
-    def _ask(self, project: dict, chat: dict, call_id: str, command: str, internet: bool, always: list[str]) -> None:
+    def _ask(self, project: dict, chat: dict, call_id: str, command: str, box: str, always: list[str], again: bool = False) -> None:
+        at_home = box == AT_HOME
+        # A question about the home network and the keys themselves, not about this one command.
+        access = at_home and not self._home_always(project, chat)
         self._store.update_chat(chat["id"], asked=json.dumps({
-            "id": uuid.uuid4().hex, "call_id": call_id, "command": command, "internet": internet,
-            "home": [] if internet else self.home.places(project),
-            "always": [] if internet else suggest(command, always), "since": time.time()}))
-        self._store.log(chat["project_id"], chat["id"], "command", text=f"Asks the user: {command}", internet=internet)
+            "id": uuid.uuid4().hex, "call_id": call_id, "command": command, "box": box, "internet": box == ONLINE,
+            "home": self.home.places(project) if at_home else [], "access": access, "once": not (access and again),
+            "keys": list(self._store.project_keys(project["id"])) if at_home else [],
+            "always": [] if box == ONLINE or access else suggest(command, always), "since": time.time()}))
+        self._store.log(chat["project_id"], chat["id"], "command", text=f"Asks the user: {command}", internet=box == ONLINE,
+                        home=at_home)
 
     def answer(self, project: dict, chat_id: str, question: str, answer: str) -> None:
         """The user pressed a button. The thread goes on where it stopped."""
@@ -401,9 +449,46 @@ class Commands:
             always, _ = rules_of(self._store.get_project(project["id"]))
             self._store.update_project(
                 project["id"], commands_always=json.dumps(clean_rules([*always, *asked["always"]])))
-        self._store.update_chat(chat_id, asked=json.dumps({**asked, "answer": answer}))
-        self._store.log(project["id"], chat_id, "command", text=f"The user said {answer}: {asked['command']}")
+        elif answer in (THREAD, PROJECT):
+            if not asked.get("access"):
+                raise GitError("This question is about one command")
+            self._home_is_open(project["id"])
+            if answer == THREAD:
+                self._store.mark_chat(chat_id, home_always=1)
+            else:
+                self._store.update_project(project["id"], commands_home_always=1)
+        elif answer == "once" and not asked.get("once", True):
+            raise GitError("Odysseus runs this command again later by itself, so it needs the home network for the whole thread")
+        self._go_on(project["id"], chat, asked, answer)
+        if answer == PROJECT:
+            # Other threads of this project that wait with the same question go on too.
+            self.ask_again(project["id"])
+
+    def _go_on(self, project_id: str, chat: dict, asked: dict, answer: str) -> None:
+        self._store.update_chat(chat["id"], asked=json.dumps({**asked, "answer": answer}))
+        self._store.log(project_id, chat["id"], "command", text=f"The user said {answer}: {asked['command']}")
         self._runner.resume(chat)
+
+    def _home_is_open(self, project_id: str) -> None:
+        """Always is only for a project with the home network open. Closing it takes every always back, see close_home."""
+        if not self._store.get_project(project_id)["commands_home"]:
+            raise GitError("The home network is closed for this project. Open it first, in the settings of the project.")
+
+    def set_home_always(self, chat_id: str, always: bool) -> None:
+        """The user marks a thread, or takes that back."""
+        project_id = self._store.get_chat(chat_id)["project_id"]
+        if always:
+            self._home_is_open(project_id)
+        self._store.mark_chat(chat_id, home_always=int(always))
+        if always:
+            self.ask_again(project_id)
+
+    def close_home(self, project_id: str) -> None:
+        """The user closed the home network for this project. That takes back every "always" in it."""
+        self._store.update_project(project_id, commands_home_always=0)
+        for chat in self._store.list_chats(project_id):
+            if chat["home_always"]:
+                self._store.mark_chat(chat["id"], home_always=0)
 
     def ask_again(self, project_id: str) -> None:
         """The user changed the rules. A question that is not needed any more is answered by that."""
@@ -413,8 +498,9 @@ class Commands:
             asked = self.asked(chat)
             if chat["status"] != WAITING or asked.get("kind") or asked.get("answer") or self._runner.is_working(chat["id"]):
                 continue
-            if not is_refused(asked["command"], never) and not self._needs_yes(project, asked["command"], asked["internet"]):
-                self.answer(project, chat["id"], asked["id"], "once")
+            box = asked.get("box", ONLINE if asked["internet"] else OFFLINE)
+            if not is_refused(asked["command"], never) and not self._needs_yes(project, chat, asked["command"], box):
+                self._go_on(project_id, chat, asked, "once")
 
     def open_calls(self, chat: dict) -> list[dict]:
         """The calls of the last model answer that have no result yet, when the user just answered."""

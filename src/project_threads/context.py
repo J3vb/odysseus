@@ -68,8 +68,7 @@ NOT_READY = "the part of Odysseus that runs them is not ready on this computer. 
 NO_COMMANDS = "You cannot run commands or tests."
 COMMANDS = ("You can run commands with run_command. After a change, run the tests that belong to it and repair what you "
             "broke. Do not remove or weaken a test to make it pass. A command has no internet, except when the user "
-            "approves that for one command with internet=true, for example to install packages or to reach a device on "
-            "the home network of the user. Change files with the file tools, not with "
+            "approves that for one command with internet=true, for example to install packages. Change files with the file tools, not with "
             "a command. Do not commit, that happens by itself. Never say that tests pass when you did not see it.")
 TESTS_BY_HAND = "Say so when something still has to be tested."
 TESTS_ON_GITHUB = ("Odysseus sends your work to GitHub, where the tests run. You get their output when they are red. "

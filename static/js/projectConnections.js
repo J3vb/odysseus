@@ -83,11 +83,12 @@ export function connectionParts({ h, api, attempt, bindMenuDismiss, openSettings
     const values = Object.entries(asked.arguments);
     const node = h('section', { class: 'projects-ask', 'aria-label': 'Question about a connection' },
       h('div', { class: 'projects-ask-text' }, asked.reads
-        ? `May this thread send a web address to ${asked.server}?` : `May this thread change something in ${asked.server}?`),
+        ? chat.after_home ? `May this thread ask something of ${asked.server}?` : `May this thread send a web address to ${asked.server}?` : `May this thread change something in ${asked.server}?`),
       h('div', { class: 'projects-ask-what', tabIndex: 0 }, h('strong', {}, capital(asked.tool)),
         values.length > 0 && h('dl', {}, values.flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, shown(value))]))),
+      chat.after_home && h('div', { class: 'projects-command-risk' }, 'This thread used your home network and keys. Look at what it sends.'),
       option('Allow once', 'once', true),
-      option(`Always allow "${capital(asked.tool)}" in this project`, 'always'),
+      !chat.after_home && option(`Always allow "${capital(asked.tool)}" in this project`, 'always'),
       option('Do not allow', 'no'));
     return node;
   }
