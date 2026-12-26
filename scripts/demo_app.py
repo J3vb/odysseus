@@ -208,6 +208,9 @@ def add_sample_data(folder: str) -> None:
             "call_id": check["id"], "name": "check_page", "ok": True, "page": found, "pictures": [{"id": shot["id"], "name": "page.png"}], "seconds": 9 - number})
         store.add_message(game, "assistant", answer)
 
+    # A page with a script in it, that a thread shows.
+    store.show_file(project["id"], looked, "hours.html", "page", b"<h1>Hours of a run</h1><p id='n'>Press Run scripts for the total</p>"
+                    b"<script>document.getElementById('n').textContent = '3 hours'</script>")
     # A finished exam on the sample tasks, so the Progress tab of Second brain has results to copy and runs to open. See src/project_threads/exam.py.
     exam_folder = os.path.join(DATA_DIR, "project_threads", "exam")
     exam_tasks = {"1": "Show the hours of a run", "2": "Repair the total"}

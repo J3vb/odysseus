@@ -132,3 +132,15 @@ def test_sending_waits_until_the_changes_are_on_the_screen():
                                   {**CHAT, "status": "done", "has_changes": True, "after_home": True, "pull": pull})
     assert before == [["Send to GitHub", False]] and after == [["Send to GitHub", True]]
     assert calls == [["POST", "/chats/c/pull-request", {"action": "retry", "head_commit": "abc"}]]
+
+
+def test_a_page_runs_scripts_only_after_the_button():
+    work = """
+      const holder = new El('span');
+      const frames = [pageFrame({ id: 'f', name: 'p.html' }, false), pageFrame({ id: 'f', name: 'p.html' }, true)].map(node => [node.attributes.sandbox, node.src]);
+      return [frames, _chats.map(chat => buttons(scriptBar({ id: 'f', name: 'p.html', chat_id: chat.id }, holder))),
+        ['<script>1</script>', '<p onclick="x()">', '<h1>Only text</h1>'].map(text => HAS_SCRIPTS.test(text))];"""
+    frames, shown, found = screen(work, CHAT, {**CHAT, "id": "d", "after_home": True})
+    assert frames[0][0] == "" and not frames[0][1].endswith("scripts=1")
+    assert frames[1][0] == "allow-scripts" and frames[1][1].endswith("/render?scripts=1")
+    assert shown == [["Run scripts"], []] and found == [True, True, False]
