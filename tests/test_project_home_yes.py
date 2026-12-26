@@ -20,7 +20,7 @@ from tests.test_project_pulls import linked, work, world  # noqa: F401
 from tests.test_project_threads import call, repo, settle, setup  # noqa: F401
 
 KEY = "abcdef0123456789"
-LISTED = "pytest --version"  # on the list of commands that run without a question
+LISTED = "ls -a"  # on the list of commands that run without a question, and there on every computer
 
 
 def at_home(runner, project, box, mode):  # noqa: F811
