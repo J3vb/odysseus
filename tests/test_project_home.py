@@ -90,15 +90,20 @@ async def test_thread_reaches_home_with_a_key(thread, box, places):  # noqa: F81
     # Switched off: no key, and nothing about it in the prompt.
     runner.store.update_project(project["id"], commands_ask=MODE_NUMBERS["full"])
     ask = [call("run_command", command="echo key=$UNRAID_API_KEY")]
-    fake.script["thread"] = [ask, [{"delta": "Done"}], ask, [{"delta": "Done"}]]
+    at_home = [call("run_command", command="echo key=$UNRAID_API_KEY", home=True)]
+    fake.script["thread"] = [ask, at_home, [{"delta": "Done"}], ask, at_home, [{"delta": "Done"}]]
     first = runner.start_thread(project, "Off", "do it")
     await settle(runner)
-    assert results(runner, first)[-1].endswith("\nkey=") and "192.168.0.215" not in fake.requests[0][1][0]["content"]
+    answers = results(runner, first)
+    assert answers[0].endswith("\nkey=") and "did not open the home network" in answers[1]
+    assert "192.168.0.215" not in fake.requests[0][1][0]["content"]
 
+    # Switched on: only a command that asks for it gets the key.
     runner.store.update_project(project["id"], commands_home=1)
     second = runner.start_thread(project, "On", "do it")
     await settle(runner)
-    assert results(runner, second)[-1].endswith("\nkey=[UNRAID_API_KEY]")
+    answers = results(runner, second)
+    assert answers[0].endswith("\nkey=") and answers[1].endswith("\nkey=[UNRAID_API_KEY]")
     prompt = fake.requests[-1][1][0]["content"]
     assert "192.168.0.215 (tower), host.docker.internal" in prompt and "UNRAID_API_KEY" in prompt and key not in prompt
 
@@ -109,12 +114,12 @@ async def test_question_says_what_can_be_reached(thread, box):  # noqa: F811
     runner.commands.home.set_addresses([{"address": "192.168.0.215"}, {"address": "laptop"}])
     runner.commands.home.save_key(project["id"], "SOME_KEY", "abcdef0123456789")
     runner.store.update_project(project["id"], commands_home=1)
-    fake.script["thread"] = [[call("run_command", command="touch a.txt")],
+    fake.script["thread"] = [[call("run_command", command="touch a.txt", home=True)],
                              [call("run_command", command="env", internet=True)], [{"delta": "Done"}]]
     chat = runner.start_thread(project, "Ask", "do it")
     await settle(runner)
     asked = runner.commands.asked(runner.store.get_chat(chat["id"]))
-    assert asked["home"] == ["192.168.0.215", "this laptop"]
+    assert asked["home"] == ["192.168.0.215", "this laptop"] and asked["keys"] == ["SOME_KEY"] and asked["access"]
     runner.commands.answer(project, chat["id"], asked["id"], "no")
     await settle(runner)
     asked = runner.commands.asked(runner.store.get_chat(chat["id"]))

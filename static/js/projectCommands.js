@@ -9,7 +9,7 @@ const LAPTOP = 'laptop';
 const MODES = {
   ask: ['Ask for approval', 'Asks before every command that is not in your list'],
   approve: ['Approve for me', 'Only asks when a command can reach something outside its own copy of the code'],
-  full: ['Full access', 'Does not ask. Commands can use the internet and your whole home network'],
+  full: ['Full access', 'Does not ask. Commands can use the internet, and your home network and keys where you opened that'],
 };
 
 export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current }) {
@@ -48,18 +48,25 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
   // The question. The answer goes to the thread, which then goes on where it stopped.
   function question(chat, done) {
     const { asked } = chat;
+    const places = asked.home.join(' and ');
+    const hasKeys = asked.keys.length > 0;
     const buttons = [];
     const shown = performance.now();
-    const answer = value => async () => {
+    const answer = (value, sure) => async () => {
       // The second half of a double click belongs to the question before this one.
       if (performance.now() - shown < DOUBLE_CLICK_MS) return;
+      if (sure && !await sure()) return;
       for (const item of buttons) item.disabled = true;
       if (!await attempt(() => api(`/chats/${chat.id}/command`, 'POST', { id: asked.id, answer: value }))) {
         for (const item of buttons) item.disabled = false;
       }
       await done();
     };
-    buttons.push(button(asked.internet ? 'Run once with internet' : 'Run once', answer('once'), { kind: 'is-main' }));
+    if (asked.once) buttons.push(button(asked.internet ? 'Run once with internet' : 'Run once', answer('once'), { kind: 'is-main' }));
+    if (asked.access) {
+      buttons.push(button('Always in this thread', answer('thread')),
+        button('Always in this project', answer('project', () => sureForProject(confirmLines))));
+    }
     if (asked.always.length) {
       const always = button('Always allow', answer('always'));
       asked.always.forEach((rule, index) => always.append(index ? ' and ' : '', code(rule)));
@@ -67,14 +74,21 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
     }
     buttons.push(button("Don't run", answer('no')));
     return h('section', { class: 'projects-command', 'aria-label': 'Question about a command' },
-      h('h3', {}, asked.internet ? 'Run this command with internet?' : 'Run this command?'),
+      h('h3', {}, asked.internet ? 'Run this command with internet?'
+        : asked.access ? `Let this command use your home network${hasKeys ? ' and keys' : ''}?` : 'Run this command?'),
       h('pre', { tabIndex: 0 }, asked.command),
       asked.internet
         ? h('div', { class: 'projects-command-risk' }, 'With internet, a command can also send your code to someone else.',
           current()?.commands.mode === 'full' && ' Full access still asks this, because the project has a key.')
-        : h('div', { class: 'projects-muted' }, asked.home.length
-          ? `In its own copy of the code. It can reach ${asked.home.join(' and ')}. No internet.`
-          : 'In its own copy of the code. No internet.'),
+        : asked.access
+          ? h('div', { class: 'projects-command-risk' }, `It can reach ${places}. `,
+            hasKeys && ['It gets your ', asked.keys.length > 1 ? 'keys ' : 'key ', ...asked.keys.flatMap((name, index) => [index ? ', ' : '', code(name)]),
+              '. A thread can do everything that a key allows. '],
+            !chat.after_home && 'After this the thread has no internet any more.',
+            !asked.once && ' Odysseus runs this proof again later by itself, so once is not enough.')
+          : h('div', { class: 'projects-muted' }, places
+            ? `With your home network${hasKeys ? ' and keys' : ''}: ${places}. No internet.`
+            : 'In its own copy of the code. No network.'),
       h('div', { class: 'projects-command-buttons' }, buttons));
   }
 
@@ -92,13 +106,20 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
     },
   }, inputs, h('button', { type: 'submit', class: 'projects-btn' }, 'Add'));
 
+  // How the user hears what "always" means for a whole project, also with the question of a thread.
+  const sureForProject = ask => ask([
+    'Every thread of this project then uses your home network and keys without asking, also new threads and scheduled tasks.',
+    'A thread can do everything that a key allows.',
+  ], { title: 'Always allow this in the whole project?', confirmText: 'Always allow' });
+
   // The addresses at home that commands can reach, and the keys of this project.
   function home(project, send) {
     const { addresses, keys } = project.commands;
     const change = (list, focus) => send('/home', 'PUT', { addresses: list }, focus);
     const hasLaptop = addresses.some(item => item.address === LAPTOP);
     const places = h('div', { class: 'projects-rules', 'data-rules': 'home' }, h('strong', {}, 'Can be reached'),
-      h('div', { class: 'projects-muted' }, 'This list is the same for all projects.'),
+      h('div', { class: 'projects-muted' }, 'This list is the same for all projects, also where you said always. Do not add your router, or a device '
+        + 'that looks up names for your network such as Pi-hole. A thread could send a key away through it.'),
       h('ul', {}, addresses.map(item => {
         const shown = item.address === LAPTOP ? 'This laptop' : [item.address, item.name].filter(Boolean).join('  ');
         return removable(item.address === LAPTOP ? h('span', {}, shown) : code(shown), shown,
@@ -108,8 +129,8 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
         (address, name) => change([...addresses, { address, name }], 'home')),
       hasLaptop ? null : h('div', {}, button('Add this laptop', () => change([...addresses, { address: LAPTOP }]))));
     const secrets = h('div', { class: 'projects-rules', 'data-rules': 'keys' }, h('strong', {}, 'Keys'),
-      h('div', { class: 'projects-muted' }, 'For this project only. A script finds the key under its name in the environment. '
-        + 'A thread can do everything that the key allows, so use one that can only read.'),
+      h('div', { class: 'projects-muted' }, 'For this project only. A command gets them only after you said yes, or where you said always. '
+        + 'A script finds the key under its name in the environment. A thread can do everything that the key allows, so use one that can only read.'),
       h('ul', {}, keys.map(name => removable(code(name), name, () => send(`/keys/${name}`, 'DELETE')))),
       adding([typed('UNRAID_API_KEY', 'Name of the key', { autocapitalize: 'characters' }),
         typed('Key', 'The key itself', { type: 'password', maxLength: 4000, autocomplete: 'new-password' })],
@@ -136,7 +157,7 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
   async function setMode(project, mode) {
     if (mode === project.commands.mode) return null;
     if (mode === 'full' && !await confirmLines([
-      'Threads then run every command without asking, also with internet. A command can send your code to someone else and reach every device on your home network.',
+      'Threads then run every command without asking, also with internet. A command can send your code to someone else. A thread can use your home network and keys without asking, where you opened that.',
       'Your "Never allowed" list still counts. With a key in this project, internet still asks.',
     ], { title: 'Turn on full access for this project?', confirmText: 'Turn on' })) return null;
     return attempt(() => api(`/projects/${project.id}/commands`, 'PATCH', { mode }));
@@ -162,7 +183,7 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
 
   // The part "Commands" of the project settings. Every change is saved at once.
   function settings(section, project, changed) {
-    const { on, mode, always, never, home: atHome } = project.commands;
+    const { on, mode, always, never, home: atHome, home_always: atHomeAlways } = project.commands;
     const send = async (path, method, change, focus = '') => {
       const fresh = await attempt(() => api(`/projects/${project.id}${path}`, method, change));
       if (fresh) changed(fresh);
@@ -191,6 +212,18 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
       Object.entries(MODES).map(([value, [label, detail]]) => h('label', { class: value === 'full' ? 'is-full' : '' },
         h('input', { type: 'radio', name: 'projects-mode', value, checked: value === mode, onchange: () => pickMode(value) }),
         h('span', {}, h('strong', {}, label), h('span', { class: 'projects-field' }, detail)))));
+    const pickAccess = async value => {
+      if (value && !await sureForProject(confirmLines)) {
+        if (section.isConnected) settings(section, project, changed);
+        return;
+      }
+      await save({ home_always: value });
+    };
+    const access = h('fieldset', { class: 'projects-modes' }, h('legend', {}, 'Using the home network and keys'),
+      [[false, 'Ask me each time', 'You see which devices and which keys. You can also say always for one thread.'],
+        [true, 'Always allowed in this project', 'Every thread uses them without asking, also new threads and scheduled tasks.']].map(([value, label, detail]) =>
+        h('label', {}, h('input', { type: 'radio', name: 'projects-access', checked: value === atHomeAlways, onchange: () => pickAccess(value) }),
+          h('span', {}, h('strong', {}, label), h('span', { class: 'projects-field' }, detail)))));
     const always_ = list('Always allowed', 'Also with more words behind it, such as npm test -- meter. Looking at files in the copy is always allowed.', 'always', always, save);
     const never_ = list('Never allowed', 'The thread hears that it may not do this, and you get no question.', 'never', never, save);
     always_.dataset.rules = 'always';
@@ -203,8 +236,9 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
         h('div', { class: 'projects-muted' }, 'A command that needs internet asks every time. Only with Full access it does not, unless this project has a key.'),
         always_, never_,
         choice('Let commands reach my home network',
-          'Only the addresses in the list, and still no internet. A command then asks first, unless it is in your list or you chose Full access.', atHome, 'home'),
-        ...(atHome ? home(project, send) : []),
+          'Only the addresses in the list. A command asks you before it uses them and your keys, unless you said always for its thread or for this project, '
+          + 'or chose Full access. After the first one the thread has no internet any more.', atHome, 'home'),
+        ...(atHome ? [access, ...home(project, send)] : []),
       ] : []),
     ]);
     if (on) {

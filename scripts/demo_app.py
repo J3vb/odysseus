@@ -96,6 +96,7 @@ def add_sample_data(folder: str) -> None:
     from core.auth import AuthManager
     from core.constants import AUTH_FILE, DATA_DIR
     from core.database import ModelEndpoint, SessionLocal
+    from src.project_threads.pulls import AFTER_HOME, WAITS_AFTER_HOME
     from src.project_threads.store import Store
 
     if os.path.realpath(DATA_DIR) != os.path.realpath(os.path.join(folder, "data")):
@@ -118,6 +119,28 @@ def add_sample_data(folder: str) -> None:
 
     store = Store(os.path.join(DATA_DIR, "project_threads"))
     chosen = {"main_endpoint_id": "demo", "main_model": MODEL, "thread_endpoint_id": "demo", "thread_model": MODEL}
+    # A project that opened the home network: the questions about it, and a thread that used it. See src/project_threads/commands.py.
+    house = store.create_project(USER, "House project", repo, "main", **chosen)["id"]
+    store.set_home_addresses([{"address": "192.168.1.10", "name": "Unraid"}])
+    store.save_project_key(house, "UNRAID_API_KEY", "sample")
+    store.update_project(house, commands_on=1, commands_home=1, github_repo="demo/sample")
+    asks = {"id": "ask", "call_id": "home-1", "box": "home", "internet": False, "home": ["192.168.1.10 (Unraid)"], "keys": ["UNRAID_API_KEY"],
+            "access": True, "once": True, "always": [], "since": time.time()}
+    for title, task, extra in (
+            ("Read the disks", "Show how full the disks are", {"command": "python3 disks.py --server 192.168.1.10"}),
+            ("Prove the disks", "Prove that the disks are read", {"command": "python3 -m pytest -q test_disks.py", "once": False}),
+            ("Look at the shares", "Show the shares", {"command": "python3 shares.py", "access": False, "always": ["python3 shares.py"]})):
+        chat = store.create_thread(house, title)["id"]
+        store.update_chat(chat, branch=f"odysseus/{title.lower().replace(' ', '-')}", status="waiting", base_commit=commit, head_commit=commit,
+                          asked=json.dumps({**asks, **extra}), **({} if extra.get("access", True) else {"home_since": time.time(), "home_always": 1}))
+        store.add_message(chat, "user", task)
+        store.add_message(chat, "assistant", "The script is ready. I try it on your server now.")
+    used = store.create_thread(house, "Warn when a disk is full")["id"]
+    store.update_chat(used, branch="odysseus/warn-when-a-disk-is-full", status="done", base_commit=commit, head_commit="0" * 40, change_count="2 48 3",
+                      home_since=time.time(), pr_state="blocked", pr_problem=AFTER_HOME, pr_note=WAITS_AFTER_HOME, summary="The page warns when a disk is full.")
+    store.add_message(used, "user", "Warn when a disk is almost full")
+    store.add_message(used, "assistant", "The page warns when a disk is more than 90% full. I tried it on your server: disk 3 gives the warning.")
+
     project = store.create_project(USER, "Sample project", repo, "main", **chosen)
     store.create_project(USER, "Second project", repo, "main", **chosen)
     store.update_project(project["id"], overview="A small program that counts hours. Only sample data.")

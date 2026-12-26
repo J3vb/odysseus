@@ -51,6 +51,9 @@ MERGEABLE = ("green", "landing", "held")
 RETRY = ("failed", "conflict", "blocked", "closed", "")
 # A thread that the user put aside comes back for these.
 NEEDS_USER = ("green", "held", "failed", "conflict", "blocked")
+AFTER_HOME = "home"
+WAITS_AFTER_HOME = ("This thread used your home network and keys. Look at its changes first: after that you can send them to GitHub "
+                    "yourself.")
 
 
 def _quiet(text: str) -> str:
@@ -199,12 +202,18 @@ class PullRequests:
 
     # Sending work to GitHub
 
-    async def publish(self, project: dict, chat_id: str) -> None:
+    async def publish(self, project: dict, chat_id: str, by_user: bool = False) -> None:
         """Send the finished work of a thread. What goes wrong is told to the user and never ends the thread."""
         project, chat = self._store.fresh(project), self._store.get_chat(chat_id)
         if not project or not chat:
             return
         if not project["github_repo"] or not chat["base_commit"] or chat["head_commit"] == chat["base_commit"]:
+            return
+        if chat["home_since"] and not by_user:
+            # On GitHub others can read the work, and its tests run there with internet. A key that the thread hid in
+            # its work would be out. So the user looks first.
+            self._set(chat, pr_state="blocked", pr_turn=0, pr_problem=AFTER_HOME, pr_note=WAITS_AFTER_HOME)
+            self.wake()
             return
         async with self._runner.lock(project):
             try:
@@ -639,7 +648,7 @@ class PullRequests:
         elif chat["pr_state"] == "failed":
             self._set(chat, pr_tries=0, pr_state="testing", pr_since=time.time() - START_WAIT_S)
         else:
-            await self.publish(project, chat_id)
+            await self.publish(project, chat_id, by_user=True)
         self.wake()
 
     async def _solve_conflict(self, project: dict, chat: dict) -> None:
@@ -658,7 +667,8 @@ class PullRequests:
                 added = await asyncio.to_thread(git.added_lines, clone, base_head, commit)
                 files = _with_markers(added)
         if not files:
-            await self.publish(project, chat["id"])
+            # Only the user starts this, with the button.
+            await self.publish(project, chat["id"], by_user=True)
             return
         self._runner.send(chat["id"], (
             f"Since you started, {project['base_branch']} changed in the same place as your work: {', '.join(files)}. "

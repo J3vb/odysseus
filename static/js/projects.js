@@ -59,10 +59,13 @@ const PULLS = {
   failed: { dot: 'error', now: 'The tests stay red', words: 'tests stay red', why: 'its tests stay red', retry: 'Let the thread try again', short: 'Try again' },
   conflict: { dot: 'error', now: 'In conflict with newer code', words: 'conflict', why: 'it conflicts with newer code', retry: 'Let the thread solve it', short: 'Solve' },
   blocked: { dot: 'error', now: 'Could not be sent to GitHub', words: 'not sent to GitHub', why: 'its work could not be sent to GitHub', retry: 'Send it again', short: 'Send again' },
+  // Not sent, because the thread used the home network and the keys of the user. See src/project_threads/pulls.py.
+  home: { dot: 'done', now: 'Waits for you before it goes to GitHub', words: 'waits for you before GitHub', why: 'look before it goes to GitHub', retry: 'Send to GitHub' },
   red: { dot: 'running', now: 'The thread is repairing the tests', words: 'repairing the tests' },
   closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', words: 'pull request closed', why: 'its pull request was closed', retry: 'Open a new pull request' },
   merged: { dot: 'merged', now: 'Merged', words: 'merged' },
 };
+const pullWords = pull => PULLS[pull?.problem === 'home' ? 'home' : pull?.state];
 const STEP_MARKS = { done: ['check', 'done'], doing: ['busy', 'working on it'], todo: ['open', 'not done'], failed: ['cross', 'failed'] };
 const ACTIONS = {
   prove_point: [number => `Proved point ${number}`, count => `Proved ${count} points`],
@@ -320,7 +323,7 @@ function needsUser(chat) {
   if (!chat || isArchived() || isBusy(chat) || isResolved(chat)) return '';
   if (isAsking(chat)) return `question ${chat.question?.message_id}`;
   if (isWaiting(chat)) return waitsFor(chat);
-  if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
+  if (isReady(chat)) return pullWords(chat.pull)?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
   if (isSeen(chat) || isAtWork(chat) || chat.status === 'merged') return '';
   if (chat.pull?.state === 'closed') return PULLS.closed.why;
   if (chat.status === 'error') return 'it stopped with an error';
@@ -352,7 +355,7 @@ function markKind(chat) {
   if (chat.status === 'error') return ['alert', 'bad'];
   if (chat.status === 'queued') return ['dots', 'busy'];
   if (isAtWork(chat)) return ['turn', 'busy'];
-  if (isReady(chat)) return PULLS[chat.pull?.state]?.dot === 'error' ? ['alert', 'bad'] : ['check', 'ready'];
+  if (isReady(chat)) return pullWords(chat.pull)?.dot === 'error' ? ['alert', 'bad'] : ['check', 'ready'];
   return ['dots', 'quiet'];
 }
 
@@ -362,13 +365,13 @@ const stateMark = (chat, size = 16) => markNode(markKind(chat), size);
 // The small dot in the search of Odysseus. Blue is only for work that can be merged and for a question.
 function dotKind(chat) {
   if (isAsking(chat)) return 'done';
-  if (chat.pull && !isOpen(chat) && (isReady(chat) || isAtWork(chat))) return PULLS[chat.pull.state].dot;
+  if (chat.pull && !isOpen(chat) && (isReady(chat) || isAtWork(chat))) return pullWords(chat.pull).dot;
   return isDone(chat) ? 'stopped' : chat.status;
 }
 
 // What a thread does or waits for, in a few words.
 function stateText(chat) {
-  if (chat.pull && !isOpen(chat) && !hasStopped(chat)) return PULLS[chat.pull.state].words;
+  if (chat.pull && !isOpen(chat) && !hasStopped(chat)) return pullWords(chat.pull).words;
   if (chat.memory) return 'waits for memory';
   if (!isReady(chat)) return STATUS_LABELS[chat.status];
   return needsPull(chat) ? 'not on GitHub yet' : 'ready to merge';
@@ -1517,6 +1520,7 @@ function nextStep(chat) {
   if (chat.status === 'error') return ['Try again', 'Let the thread go on where it stopped', () => goOn(chat)];
   if (!isReady(chat)) return null;
   const { problem, can_retry: canRetry, state } = chat.pull || {};
+  if (problem === 'home') return ['Look', 'Look at the changes before they go to GitHub', () => openThread(chat.id, 'changes')];
   if (problem) return ['Solve', 'See what is wrong', () => openThread(chat.id)];
   if (canRetry) return [PULLS[state].short, PULLS[state].retry, () => pullAction(chat, 'retry')];
   if (needsPull(chat)) return ['Send', 'Open a pull request', () => pullAction(chat, 'retry')];
@@ -1537,7 +1541,7 @@ function lineText(chat) {
   if (hasStopped(chat)) return chat.error || capital(STATUS_LABELS[chat.status]);
   if (chat.status === 'merged') return sentences('Merged', changeText(chat));
   const { state, note } = chat.pull || {};
-  if (state && state !== 'green') return note || PULLS[state].now;
+  if (state && state !== 'green') return note || pullWords(chat.pull).now;
   if (!isReady(chat)) return chat.summary || capital(STATUS_LABELS[chat.status]);
   return sentences(state ? PULLS.green.now : needsPull(chat) ? 'Ready, but not on GitHub yet' : 'Ready to merge',
     [changeText(chat), countText(chat.done_check)].filter(Boolean).join(', '));
@@ -1604,6 +1608,9 @@ function threadMenuButton(id) {
       popMenu(event, [
         isResolved(chat) ? ['Reopen', () => resolveThread(chat, false)] : !isBusy(chat) && ['Move to Finished', () => resolveThread(chat, true)],
         ['Rename', () => renameThread(chat)],
+        _project.commands.on && _project.commands.home && !_project.commands.home_always && !isArchived() && (chat.home_always
+          ? ['Ask again for home network and keys', () => attempt(() => allowHome(chat, false))]
+          : ['Always allow home network and keys', () => attempt(() => allowHome(chat, true))]),
         canClose && ['Close the pull request', () => closePull(chat)],
         ['Delete', () => deleteThread(chat), true],
       ]);
@@ -1717,6 +1724,29 @@ function headText(chat) {
     !isOpen(chat) && ['testing', 'landing', 'red'].includes(state) && note);
 }
 
+// Where the user said that commands always may use the home network and the keys: 'thread', 'project' or nothing.
+function homeAlways(chat) {
+  const { home, home_always: inProject } = _project.commands;
+  return !home ? '' : inProject ? 'project' : chat.home_always ? 'thread' : '';
+}
+
+function homeLabels(chat) {
+  const always = homeAlways(chat);
+  return [
+    chat.after_home && h('span', { class: 'projects-home-label', title: 'It could know a key, so it cannot send anything out by itself any more' }, 'Used your home network, no internet any more'),
+    always && h('span', { class: 'projects-home-label is-open' }, `Home network always allowed in this ${always}`,
+      always === 'thread' && !isArchived() && h('button', { type: 'button', onclick: () => attempt(() => allowHome(chat, false)) }, 'Ask again')),
+  ];
+}
+
+async function allowHome(chat, always) {
+  if (always && !await confirmLines([
+    'This thread then uses your home network and keys without asking.', 'A thread can do everything that a key allows.',
+  ], { title: `Always allow this for ${chat.title}?`, confirmText: 'Always allow' })) return;
+  await api(`/chats/${chat.id}`, 'PATCH', { home_always: always });
+  await refresh();
+}
+
 function renderThreadHead() {
   const head = part('thread-head');
   const chat = chatById(_threadPane.chatId);
@@ -1725,7 +1755,7 @@ function renderThreadHead() {
   renderThreadLine(chat);
   const { view } = _threadPane;
   const state = JSON.stringify([view, isArchived(), isResolved(chat), chat.title, chat.status, chat.error, chat.summary, Boolean(chat.memory), chat.question,
-    chat.has_changes, chat.change_count, chat.head_commit, chat.pull, chat.done_check, _project.folders]);
+    chat.has_changes, chat.change_count, chat.head_commit, chat.pull, chat.done_check, _project.folders, chat.after_home, homeAlways(chat)]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
   const focused = head.contains(document.activeElement) && document.activeElement.dataset.view;
@@ -1734,7 +1764,8 @@ function renderThreadHead() {
       h('div', {}, h('h2', { title: chat.title }, chat.title), h('div', { class: 'projects-thread-meta' }, stateMark(chat, 14),
         h('span', {}, headText(chat)),
         chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer', title: `Into ${codeOf(chat).base_branch}` }, `Pull request #${chat.pull.number}`),
-        _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`))),
+        _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`),
+        homeLabels(chat))),
       threadMenuButton(chat.id)),
     h('div', { class: 'projects-views', role: 'tablist' }, viewsOf(chat, view).map(([name, number]) => h('button', {
       type: 'button', role: 'tab', class: `projects-view-tab${name === view ? ' is-active' : ''}`, 'aria-selected': String(name === view), 'data-view': name,
@@ -1773,7 +1804,7 @@ function renderNext(chat) {
   const isFree = !isOpen(chat) && !isArchived();
   const problem = isFree && pull?.problem;
   const canMerge = isFree && chat.has_changes && (pull ? pull.can_merge : !needsPull(chat));
-  const retry = isFree && problem !== 'folder' && (pull ? pull.can_retry && PULLS[pull.state].retry : needsPull(chat) && 'Open a pull request');
+  const retry = isFree && problem !== 'folder' && (pull ? pull.can_retry && pullWords(pull).retry : needsPull(chat) && 'Open a pull request');
   const buttons = [
     isAsking(chat) && view !== 'chat' && button('Answer', () => viewThread('chat')),
     problem === 'login' && signInButton(),
@@ -1781,7 +1812,7 @@ function renderNext(chat) {
     isFree && hasStopped(chat) && button(chat.status === 'error' ? 'Try again' : 'Go on', () => attempt(() => goOn(chat))),
     canMerge && (view === 'changes' ? button('Merge', () => attempt(() => mergeThread(chat.id)), { symbol: 'merge', disabled: !shownCommit })
       : button('Look and merge', () => viewThread('changes'))),
-    retry && button(retry, () => pullAction(chat, 'retry')),
+    problem === 'home' && view !== 'changes' ? button('Look and send', () => viewThread('changes')) : retry && button(retry, () => pullAction(chat, 'retry')),
   ].filter(Boolean);
   buttons[0]?.classList.add('is-main');
   place.hidden = !buttons.length && problem !== 'folder';

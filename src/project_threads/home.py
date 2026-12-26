@@ -96,11 +96,15 @@ class Home:
             return []
         if kind == "main":
             return [f"Commands of threads can reach these places on the home network of the user: {', '.join(places)}."]
-        text = ("Your commands can reach these places on the home network of the user, without internet=true: "
-                f"{', '.join(places)}. Nothing else there can be reached. Try your code against them yourself, look at what "
-                "comes back and repair it, instead of asking the user to run it. Only read there, unless the task asks for a change.")
+        text = ("A command with home=true can reach these places on the home network of the user: "
+                f"{', '.join(places)}. Nothing else there can be reached, and a command without home=true reaches none of them. "
+                "A command with home=true mostly waits for a yes of the user. After the first one that ran, this thread has no "
+                "internet any more, not for commands and not for web_search or read_page, so install and look up what you need "
+                "before your first command with home=true. "
+                "Try your code against these places yourself, look at what comes back and repair it, instead of asking the user "
+                "to run it. Only read there, unless the task asks for a change.")
         names = list(self._store.project_keys(project["id"]))
         if names:
-            text += (f" These environment variables hold keys of the user: {', '.join(names)}. Let your code read them from the "
-                     "environment. Never print them or write their value in a file.")
+            text += (f" With home=true these environment variables hold keys of the user: {', '.join(names)}. Let your code read "
+                     "them from the environment. Never print them or write their value in a file.")
         return [text]

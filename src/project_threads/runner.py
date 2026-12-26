@@ -18,7 +18,7 @@ from src import model_effort
 from . import (basis, code_folders, code_rules, context, edit_help, gallery, git_view, library, memory, models, recap, text_tools,
                threads_view, timing)
 from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
-from .commands import RUN_COMMAND, Commands, WaitForUser
+from .commands import NO_INTERNET, RUN_COMMAND, Commands, WaitForUser, with_home
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
 from .done_check import FROM as CHECK, PROVE_POINT, TOOL as PROVE_TOOL, DoneCheck
@@ -880,7 +880,8 @@ class Runner:
         is_patient = kind == "thread" or self.last_from_user(chat_id)["meta"].get("from") == "schedule"
         seen: dict[str, int] = {}
         if can_run and kind == "thread":
-            schemas = [*schemas, RUN_COMMAND, *([PROVE_POINT] if is_checked else [])]
+            at_home = bool(self.commands.home.places(project))
+            schemas = [*schemas, with_home(RUN_COMMAND, at_home), *([with_home(PROVE_POINT, at_home)] if is_checked else [])]
             await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
         open_calls, text = self.commands.open_calls(chat), ""
         if kind == "main" and not open_calls:
@@ -923,6 +924,10 @@ class Runner:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
                     tools = [*tools, *offer.schemas]
                     extra.append(offer.prompt())
+                if self.store.get_chat(chat_id)["home_since"]:
+                    # No way out for a thread that can know a key of the user.
+                    tools = [tool for tool in tools if tool["function"]["name"] not in web.names]
+                    extra.append(NO_INTERNET)
                 tools = self.offered(tools)
                 prompt = context.dashboard_prompt(DASHBOARD_PROMPT, project, filter(None, extra)) if on_dashboard else \
                     self.prompt(project, kind, can_run, filter(None, extra))
@@ -1218,6 +1223,8 @@ class Runner:
             elif name in added.names:
                 result = await asyncio.to_thread(added.call, name, arguments)
             elif name in web.names:
+                if self.store.get_chat(chat["id"])["home_since"]:
+                    raise ToolError(NO_INTERNET)
                 result = await web.call(name, arguments)
             elif name in self.brain.names:
                 result, shown = await asyncio.to_thread(self.brain.call, project, chat, name, arguments)

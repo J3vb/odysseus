@@ -95,7 +95,7 @@ class ExamRunner(Runner):
             function = tool["function"]
             if function["name"] == "run_command":
                 parameters = function["parameters"]
-                known = {name: about for name, about in parameters["properties"].items() if name != "internet"}
+                known = {name: about for name, about in parameters["properties"].items() if name not in ("internet", "home")}
                 tool = {**tool, "function": {**function, "parameters": {**parameters, "properties": known}}}
             if function["name"] in _TOOLS:
                 result.append(tool)

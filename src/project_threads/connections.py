@@ -141,8 +141,10 @@ class Connections:
             raise ToolError("The user does not want this. Go on without it, or say why you need it.")
         rule = {"server": server["id"], "tool": tool["name"]}
         always = json.loads(self._store.get_project(project["id"])["connections_always"])
+        # A thread that used the keys of the user asks every time: a connection is a way out for a key.
+        after_home = bool(self._store.get_chat(chat["id"])["home_since"])
         # An address in a reading tool could carry your data to someone else, so that asks too.
-        if not answer and rule not in always and (not tool["reads"] or _has_address(arguments)):
+        if not answer and (after_home or rule not in always and (not tool["reads"] or _has_address(arguments))):
             self._ask(chat, call["id"], rule, about, arguments)
         self._runner.live[chat["id"]].update(activity=f"using {server['name']}", since=time.time())
         try:
@@ -183,7 +185,7 @@ class Connections:
             raise GitError("This question is already answered")
         if self._runner.is_working(chat_id):
             raise Busy("This thread is still busy. Try again.")
-        if answer == "always":
+        if answer == "always" and not chat["home_since"]:
             rules = json.loads(self._store.get_project(project["id"])["connections_always"])
             if asked["rule"] not in rules:
                 self._store.update_project(project["id"], connections_always=json.dumps([*rules, asked["rule"]][-MAX_ALWAYS:]))

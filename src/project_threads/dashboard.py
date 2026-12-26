@@ -16,7 +16,7 @@ from . import models, recap, threads_view
 from .brain import SCHEMAS as BRAIN_TOOLS
 from .memory import MEMORY_TOOLS
 from .project_messages import SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL
-from .pulls import Busy
+from .pulls import AFTER_HOME, Busy
 from .store import ACTIVE_STATUSES, WAITING, is_resolved
 from .tools import ASK_TOOLS, SHOW_TOOLS, ToolError, _cut, _schema, _text
 from .web import WEB_TOOLS
@@ -133,6 +133,9 @@ class Dashboard:
             for chat in self._store.list_chats(project["id"]):
                 shown = {"project_id": project["id"], "project": project["name"], "chat_id": chat["id"], "kind": "", "at": chat["updated_at"],
                          "title": chat["title"], "is_main": chat["kind"] == "main", "pull": chat["pr_state"], "question": None}
+                if chat["pr_problem"] == AFTER_HOME:
+                    # Not a failure: the user looks before the work goes to GitHub.
+                    shown["pull"] = AFTER_HOME
                 kind, why = self._state(chat)
                 if kind == "working":
                     working.append({**shown, "kind": kind})

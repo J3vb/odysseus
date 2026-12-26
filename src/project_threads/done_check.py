@@ -421,9 +421,10 @@ class DoneCheck:
         if not isinstance(tests, list) or not all(isinstance(name, str) and name for name in tests):
             raise ToolError("test_files must be a list of paths")
         await self._runner._commit(chat, "before a proof")
-        about = {"command": arguments.get("command"), "tests": tests, "minutes": arguments.get("minutes", 10)}
+        about = {"command": arguments.get("command"), "tests": tests, "minutes": arguments.get("minutes", 10),
+                 "home": arguments.get("home", False)}
         # This asks the user first when the rules for commands say so.
-        now = await self._runner.commands.call(project, chat, call, {key: about[key] for key in ("command", "minutes")})
+        now = await self._runner.commands.call(project, chat, call, {key: about[key] for key in ("command", "minutes", "home")}, again=True)
         proof = await self._prove(project, chat, point["how"], about, now)
         point["proof"] = proof
         self._save(chat["id"], state)
@@ -608,7 +609,7 @@ class DoneCheck:
             if point["how"] == READ or not proof or not proof["ok"] or proof["commit"] == head:
                 continue
             try:
-                about = {key: proof[key] for key in ("command", "tests", "minutes")}
+                about = {**{key: proof[key] for key in ("command", "tests", "minutes")}, "home": proof.get("home", False)}
                 now, passes = await self._runner.commands.run_at(project, chat, about)
                 point["proof"] = await self._prove(project, chat, point["how"], about, (now, bool(passes)))
             except ToolError as exc:

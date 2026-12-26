@@ -194,6 +194,8 @@ _ADDED_COLUMNS = (
     ("projects", "commands_always", f"TEXT NOT NULL DEFAULT '{json.dumps(ALWAYS)}'"),
     ("projects", "commands_never", f"TEXT NOT NULL DEFAULT '{json.dumps(NEVER)}'"),
     ("projects", "commands_home", "INTEGER NOT NULL DEFAULT 0"),
+    # The user marked this project: its threads use the home network and the keys without a question.
+    ("projects", "commands_home_always", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "asked", "TEXT NOT NULL DEFAULT ''"),
     ("chats", "inbox", "TEXT NOT NULL DEFAULT '[]'"),
     ("chats", "resolved_at", "REAL NOT NULL DEFAULT 0"),
@@ -237,6 +239,10 @@ _ADDED_COLUMNS = (
     ("chats", "pr_heard", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "page_command", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "page_address", "TEXT NOT NULL DEFAULT ''"),
+    # When this thread first used the home network and the keys of the user. From then on it has no way out.
+    ("chats", "home_since", "REAL NOT NULL DEFAULT 0"),
+    # The user marked this thread: it uses the home network and the keys without a question.
+    ("chats", "home_always", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 # What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
