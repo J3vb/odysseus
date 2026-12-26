@@ -215,7 +215,7 @@ async def test_who_can_get_a_message(pair):
 async def test_a_stopped_chat_and_a_restart_tell_the_other_project(pair):
     messages, main = pair.runner.messages, pair.main(pair.home)
     messages.received(main["id"], {"from": "project", "project": {"id": pair.game["id"], "name": "Space game"}, "answer": False})
-    pair.script["Home server"], pair.script["Space game"] = [[]], [[{"delta": "Too bad."}], [{"delta": "Too bad."}]]
+    pair.script["Home server"], pair.script["Space game"] = [[]] * 3, [[{"delta": "Too bad."}], [{"delta": "Too bad."}]]
     await pair.say(pair.home, "go on")
     assert pair.messages(pair.game)[0]["content"].startswith("No answer, the chat stopped: The model gave an empty answer")
 

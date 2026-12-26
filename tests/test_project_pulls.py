@@ -300,6 +300,40 @@ async def test_conflict_waits_and_the_thread_can_solve_it(world):
     assert two["pr_state"] == "merged" and (repo / "app.py").read_text() == "one\nfirst second\nthree\n"
 
 
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("checks", ["none", "wait", "red"])
+async def test_a_conflict_shows_right_away_without_tests(world, monkeypatch, auto, checks):
+    """GitHub starts no tests when there is a conflict, so waiting for them would never end."""
+    monkeypatch.setattr(pulls, "START_WAIT_S", 60)
+    runner, _, _, github, _ = world
+    project = await linked(world, auto=auto)
+    chat = await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n"))
+    if checks == "none":
+        github.default = []
+    else:
+        github.results[chat["pr_head"]] = {"Python tests": checks}
+    github.mergeable = False
+    chat = await look(world, chat)
+    assert chat["pr_state"] == "conflict" and chat["pr_state"] in pulls.RETRY and "custom" in chat["pr_note"]
+    # GitHub works it out again each time custom changes. The button stays until there is an answer.
+    github.mergeable = None
+    assert (await look(world, chat))["pr_state"] == "conflict"
+    github.mergeable = True
+    assert (await look(world, chat))["pr_state"] == "testing"
+
+
+async def test_the_files_of_a_conflict_stay_in_the_note(world):
+    runner, _, _, github, _ = world
+    project = await linked(world)
+    one, two = [await work(world, project, name, call("edit_file", path="app.py", old_text="two", new_text=name))
+                for name in ("first", "second")]
+    await look(world, one)
+    assert "app.py" in (await look(world, two))["pr_note"]
+    github.mergeable = False
+    two = await look(world, two)
+    assert two["pr_state"] == "conflict" and "app.py" in two["pr_note"]
+
+
 async def test_secrets_never_reach_github(world):
     runner, _, fake, github, _ = world
     project = await linked(world)

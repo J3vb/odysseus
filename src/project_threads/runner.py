@@ -11,12 +11,12 @@ import re
 import shutil
 import time
 import uuid
-from typing import AsyncIterator, Callable, Iterable, Optional
+from typing import AsyncIterator, Callable, Iterable, Iterator, Optional
 
 from src import model_effort
 
 from . import (basis, code_folders, code_rules, context, edit_help, gallery, git_view, library, memory, models, recap, text_tools,
-               threads_view)
+               threads_view, timing)
 from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
 from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
@@ -445,6 +445,56 @@ class Runner:
 
         task.add_done_callback(finished)
 
+    @contextlib.contextmanager
+    def _timed(self, chat: dict, kind: str, step: int = 0, **data) -> Iterator[None]:
+        """Keep how long this took, for the time view of the thread."""
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            seconds = time.monotonic() - started
+            if seconds >= 0.05 or kind == timing.TOOL:
+                self._add_timing(chat, kind, step, seconds, **data)
+
+    def _add_timing(self, chat: dict, kind: str, step: int, seconds: float, model: str = "", **data) -> None:
+        """A measurement that cannot be kept may never stop the work."""
+        try:
+            if kind == timing.MODEL and (why := timing.again(self.store.last_answer(chat["id"], model), data)):
+                data["again"] = why
+            self.store.add_timing(chat["project_id"], chat["id"], kind, step, seconds, model, **data)
+        except Exception:
+            logger.warning("Could not keep the time of a step", exc_info=True)
+
+    async def _tidy_thread(self, project: dict, chat: dict, target: models.ModelTarget, root: str, room: int) -> bool:
+        """Put a recap in the place of the oldest steps of a thread, only for the model. Returns False when nothing can go."""
+        stored = self.store.list_messages(chat["id"])
+        plan = recap.thread_plan(chat, stored, room)
+        if plan is None:
+            return False
+        self.live[chat["id"]].update(activity="making a recap of the older steps", text="", since=time.time())
+        started, so_far, error = time.monotonic(), recap.thread_words(chat), ""
+        words = so_far
+        try:
+            if plan.is_tight:
+                raise RunFailed("The newest steps alone almost fill the model, so there is no time for a real recap")
+            for part in recap.thread_requests(plan.older):
+                new = await self.ask_once(project, chat, target, recap.question(words, part, recap.THREAD_PROMPT),
+                                          f"recap-{chat['id']}", recap.ANSWER_TOKENS)
+                if not new.strip():
+                    raise RunFailed("The model gave no recap")
+                words = new
+        except RunFailed as exc:
+            # The thread can go on with what Odysseus knows itself and what the model said on the way.
+            error, words = str(exc), recap.thread_lines(so_far, plan.older)
+        files = []
+        with contextlib.suppress(GitError):
+            files = await asyncio.to_thread(self.git.changed_files, root, self.store.get_chat(chat["id"])["base_commit"], "HEAD")
+        self.store.mark_chat(chat["id"], recap_until=plan.until, short_until=plan.shorten,
+                             recap=recap.thread_text(words, stored, plan.until, files))
+        self.store.log(project["id"], chat["id"], "recap", ok=not error, messages=len(plan.older),
+                       seconds=round(time.monotonic() - started, 1), text=_short(words), error=error)
+        return True
+
     async def _tidy_quietly(self, chat: dict) -> None:
         """Make the main chat short while nobody waits. A new message stops this, then it happens after the next answer."""
         try:
@@ -467,7 +517,8 @@ class Runner:
         thinking = effort or quick(target)
         room = answer_tokens if thinking == "off" else max(answer_tokens, CLOUD_ANSWER_TOKENS)
         room = _DEEP_ANSWER_TOKENS if thinking in model_effort.DEEP else room if target.is_local else CLOUD_ANSWER_TOKENS
-        async for event in ask_model(stream, target, messages, [], session_id, thinking, temperature=0.2, max_tokens=room):
+        async for event in ask_model(stream, target, messages, [], session_id, thinking, max_tokens=room,
+                                     **self.basis_of(chat).sampling(target, thinking)):
             if isinstance(event.get("delta"), str) and not event.get("thinking"):
                 text += event["delta"]
             elif event.get("type") == "usage":
@@ -761,7 +812,7 @@ class Runner:
         return shown
 
     def basis_of(self, chat: dict) -> basis.Basis:
-        return basis.in_use(self.store.folder) if chat["kind"] == "thread" else basis.OLD
+        return basis.in_use(self.store.folder)
 
     # The exam on own tasks leaves out what belongs to the user or needs the internet, see exam_runner.py.
 
@@ -789,7 +840,8 @@ class Runner:
         own_basis, empty_answers = self.basis_of(chat), 0
         is_checked = self.done_check.is_on(project, chat)
         if is_checked:
-            await self.done_check.begin(project, chat)
+            with self._timed(chat, timing.CHECK):
+                await self.done_check.begin(project, chat)
             text = self.done_check.accepted(chat_id)
             if text:
                 self.store.add_message(chat_id, "assistant", text)
@@ -843,7 +895,8 @@ class Runner:
                     last_step = step - 1 + MAX_ROUNDS[kind]
                     seen.clear()
                     if is_checked:
-                        await self.done_check.begin(project, chat)
+                        with self._timed(chat, timing.CHECK, step):
+                            await self.done_check.begin(project, chat)
                 skills = await asyncio.to_thread(memory.active_skills, project)
                 extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
                 documents = self.store.list_documents(project["id"])
@@ -874,16 +927,27 @@ class Runner:
                 seen_by_model, summary = stored, []
                 if kind == "main":
                     seen_by_model, summary = recap.view(chat, stored), recap.opening(chat)
+                else:
+                    seen_by_model = recap.thread_view(chat, stored)
                 note = "\n\n".join(filter(None, [*notes, _plan_note(stored) if kind == "thread" else ""]))
                 room = budget - context.estimate_tokens([system]) - (offer.tokens if offer else 0)
                 pictures = await self._pictures(seen_by_model, room, target)
-                away = False
+                away, tidied = False, kind != "thread"
                 while True:
                     moved, own = context.split_moved(seen_by_model)
                     older = context.to_model_messages(moved, pictures.get)
                     history = context.fit([*older, *summary, *context.to_model_messages(own, pictures.get)],
                                           room - len(pictures) * context.PICTURE_TOKENS, len(older),
                                           thoughts=target.is_local and own_basis.keeps_thoughts)
+                    if not tidied and context.is_cut(history):
+                        tidied = True
+                        with self._timed(chat, timing.RECAP, step):
+                            is_shorter = await self._tidy_thread(project, chat, target, root, room)
+                        if is_shorter:
+                            chat = self.store.get_chat(chat_id)
+                            seen_by_model = recap.thread_view(chat, stored)
+                            pictures = await self._pictures(seen_by_model, room, target)
+                            continue
                     if note:
                         history = context.with_note(history, note)
                     asked_by = self.last_from_user(chat_id)["meta"].get("from")
@@ -908,7 +972,8 @@ class Runner:
                         self._blind[(target.url, target.model)] = time.monotonic()
                         pictures = {}
                 if away:
-                    await self._wait_for_model(chat, tries)
+                    with self._timed(chat, timing.WAIT, step):
+                        await self._wait_for_model(chat, tries)
                     tries += 1
                     step -= 1
                     # A server that was away could not say how much fits in the model.
@@ -931,7 +996,8 @@ class Runner:
                         continue
                     if is_checked:
                         await self._commit(chat, "done")
-                        remarks = await self.done_check.remarks(project, chat, text)
+                        with self._timed(chat, timing.CHECK, step):
+                            remarks = await self.done_check.remarks(project, chat, text)
                         if self.store.get_chat(chat_id)["inbox"] != "[]":
                             answered = True
                         if remarks:
@@ -966,7 +1032,8 @@ class Runner:
                 if asked:
                     result, ok = "Error: not done, the user has to answer your question first.", False
                 else:
-                    result, ok = await self._call_tool(project, chat, files, web, added, call, made, about)
+                    with self._timed(chat, timing.TOOL, step, name=function["name"]):
+                        result, ok = await self._call_tool(project, chat, files, web, added, call, made, about)
                 meta = {"call_id": call["id"], "name": function["name"], "ok": ok, **about}
                 if made:
                     meta.update(pictures=made, seconds=round(time.monotonic() - started))
@@ -1039,6 +1106,7 @@ class Runner:
         stream = self._stream or (free_stream if project["is_dashboard"] else None)
         if stream is None:
             from src.llm_core import stream_llm as stream
+        meter = timing.Meter()
         if chat["kind"] == "thread":
             await self._give_way(chat, target)
         live = self.live[chat["id"]]
@@ -1051,6 +1119,7 @@ class Runner:
         thinking = thinking_of(project, chat)
 
         def reading(read: int, total: int) -> None:
+            meter.reading()
             if total > 0:
                 live["activity"] = f"reading the chat, {min(100, read * 100 // total)}%"
 
@@ -1059,6 +1128,7 @@ class Runner:
                                          own_thoughts=own_basis.keeps_thoughts, max_tokens=answer_tokens, on_prompt_progress=reading,
                                          **own_basis.sampling(target, thinking)):
                 if isinstance(event.get("delta"), str):
+                    meter.said(event["delta"], bool(event.get("thinking")))
                     if event.get("thinking"):
                         live["activity"] = "thinking"
                         thoughts += event["delta"]
@@ -1081,6 +1151,7 @@ class Runner:
                 self._say(chat["id"], text, {"stopped": True})
             raise
         finally:
+            self._add_timing(chat, timing.MODEL, step, time.monotonic() - started, target.model, **meter.result(usage))
             self.store.log(project["id"], chat["id"], "model", ok=not error, model=target.model, step=step,
                            seconds=round(time.monotonic() - started, 1), error=error,
                            tokens_in=usage.get("input_tokens"), tokens_out=usage.get("output_tokens"))

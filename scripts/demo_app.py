@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -111,11 +112,19 @@ def add_sample_data(folder: str) -> None:
         "points": [{"text": "The page shows the hours", "how": "test", "proof": ok}, {"text": "What worked still works", "how": "kept", "proof": ok}],
         "rounds": [{"began": time.time() - 60, "at": time.time(), "wrong": []}], "rounds_left": 3, "repairs": 0, "until": 0, "by": "claude-opus",
         "alone": False, "checked": commit, "skip": "", "stuck": False, "accepted": False, "finishing": False}))
+    # The hours as numbers: read in full once more after steps were removed, and most of the time spent on thinking.
+    for step, (read, reused, again, seconds) in enumerate(((9_000, 0, "", (2, 5, 60, 20)), (1_500, 9_000, "", (0, 1, 190, 80)),
+                                                           (62_000, 1_000, "lost", (14, 71, 240, 95)), (900, 63_000, "", (0, 1, 45, 130))), 1):
+        store.add_timing(project["id"], done["id"], "model", step, sum(seconds), MODEL, **dict(zip(("wait", "read", "think", "write"), seconds)),
+                         out=(seconds[2] + seconds[3]) * 60, thoughts=seconds[2] * 60, tokens_read=read, reused=reused, read_speed=870, write_speed=60,
+                         **({"again": again} if again else {}))
+        store.add_timing(project["id"], done["id"], "tool", step, 21, name="run_command" if step > 1 else "read_file")
+    store.add_timing(project["id"], done["id"], "check", 4, 75)
     thread("Repair the total", "error", [("user", "The total is wrong"), ("assistant", "I look at hours.py first.")],
            error="The model server does not answer", summary="The model server does not answer")
     thread("Better colours", "stopped", [("user", "Use other colours")], summary="Stopped. The work so far is kept.")
 
-    # A finished exam on the sample tasks, so the Progress tab of Second brain has runs to open. See src/project_threads/exam.py.
+    # A finished exam on the sample tasks, so the Progress tab of Second brain has results to copy and runs to open. See src/project_threads/exam.py.
     exam_folder = os.path.join(DATA_DIR, "project_threads", "exam")
     exam_tasks = {"1": "Show the hours of a run", "2": "Repair the total"}
     right = {("1", "old"): True, ("1", "new"): True, ("2", "old"): False, ("2", "new"): True}
@@ -147,11 +156,38 @@ def add_sample_data(folder: str) -> None:
         json.dump(state, file)
 
 
+def keep_laptop(folder: str) -> None:
+    """The models of the laptop, for the Laptop tab. Odysseus wants to see new times, else the Companion seems to be off."""
+    def model(name: str, status: str, **fields) -> dict:
+        return {"id": name, "quant": name.split("-", 3)[-1], "size": 30 << 30, "status": status, "error": "", "memory": 38 << 30, "least": 32 << 30,
+                "context": 262144, "chosen": 0, "again": False, "contexts": [{"size": 262144, "memory": 38 << 30, "fits": True}],
+                "cache": None, "slots": None, "run": False, "repo": "demo/models", "progress": None, **fields}
+
+    state = {"server": "running", "error": "", "notice": "", "build": "demo", "engine": None, "port": 9, "gpu_use": None, "free_bytes": 500 << 30,
+             "room_bytes": 60 << 30, "found": [], "models": [
+                 model("Demo-35B-A3B-UD-Q6_K_XL", "loaded", slots={"count": 4, "context": 262144}, cache={"mb": 8192, "checkpoints": 32, "most": True}),
+                 model("Small-4B-IT-Q8_0", "sleeping", context=131072, size=4 << 30, memory=6 << 30, least=5 << 30, slots={"count": 4, "context": 131072},
+                       cache={"mb": 2048, "checkpoints": 8, "most": False}),
+                 model("Other-9B-IT-Q4_K_M", "ready", size=6 << 30, memory=9 << 30, least=7 << 30)]}
+    path = os.path.join(folder, "data", "laptop-models", "state.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    def write() -> None:
+        while os.path.isdir(os.path.dirname(path)):
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                json.dump({"time": time.time(), **state}, file)
+            os.replace(path + ".new", path)
+            time.sleep(1)
+
+    threading.Thread(target=write, daemon=True).start()
+
+
 def serve(folder: str, port: int) -> None:
     sys.path.insert(0, ROOT)
     import dotenv
     dotenv.load_dotenv = lambda *args, **kwargs: False  # .env of a real Odysseus next to this code holds keys and addresses
     add_sample_data(folder)
+    keep_laptop(folder)
     import uvicorn
 
     from app import app

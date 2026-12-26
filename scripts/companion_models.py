@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -55,10 +56,13 @@ SECRET_VARIABLE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD)$", re.IGNORECASE)
 RUNTIME = ("msvcp140*.dll", "vcruntime140*.dll", "concrt140.dll", "vccorlib140.dll")
 RUNTIME_PAGE = "https://aka.ms/vs/17/release/vc_redist.arm64.exe"
 IN_MEMORY = ("loaded", "loading")
-# Without a limit llama.cpp keeps up to 8 GB of old conversations for each model.
-# A checkpoint of Qwen4 takes 68 MB. With the 32 that llama.cpp keeps by itself, one conversation fills that whole memory,
-# so two chats that take turns push each other out and are read again from the start every time.
-OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on", "cache-ram": 2048, "ctx-checkpoints": 8}
+OPTIONS = {"cache-type-k": "q8_0", "cache-type-v": "q8_0", "flash-attn": "on"}
+# How many MiB of old conversations each model keeps in normal memory: what llama.cpp does by itself, and less when memory
+# is short. A model such as Qwen4 can only go on from a checkpoint, and one of those takes 68 MB there. So with less memory
+# there are fewer of them, else one conversation fills it all and chats that take turns are read again from the start.
+CACHES = (8192, 6144, 4096, 2048)
+MIB_PER_CHECKPOINT = 256
+SLOT_TRIES = 5
 GPU_FREE = re.compile(r"\(\d+ MiB, (\d+) MiB free\)")
 # What Hermes found to work well for a model is worth keeping. Paths and sizes are not.
 HERMES_OPTIONS = {
@@ -120,6 +124,20 @@ def free_memory():
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         raise OSError("Windows did not say how much memory is free")
     return status.available_page_file
+
+
+def free_ram():
+    """Return the normal memory that is free. The memory that was given to the GPU is not in it."""
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("Windows did not say how much memory is free")
+    return status.available_physical
+
+
+def cache_size(room):
+    """Return the MiB for old conversations. The conversations that are busy take about as much again."""
+    return next((size for size in CACHES if 2 * (size << 20) <= room), CACHES[-1])
 
 
 def safe_environment():
@@ -231,6 +249,9 @@ class Library:
                     options["spec-draft-n-max"] = 2
             except (OSError, ValueError, TypeError):
                 options["ctx-size"] = CONTEXTS[-1]
+            # A model that was loaded before this was measured keeps what it has.
+            options["cache-ram"] = entry.get("cache", CACHES[-1])
+            options["ctx-checkpoints"] = options["cache-ram"] // MIB_PER_CHECKPOINT
             options.update(entry.get("options", {}))
             lines += [f"[{name}]", f"model = {main}"]
             if projector:
@@ -406,6 +427,14 @@ class Server:
             return None
         return {model["id"]: model.get("status") or {} for model in data}
 
+    def slots(self, name):
+        """Return how many conversations a loaded model holds and how long each can be, or None."""
+        try:
+            found = self._call(f"/slots?model={urllib.parse.quote(name)}&autoload=false")
+            return {"count": len(found), "context": min(slot["n_ctx"] for slot in found)}
+        except (OSError, ValueError, KeyError, TypeError, ModelError):
+            return None
+
     def start(self, build, margin=None):
         if port_answers(PORT):
             raise ModelError(f"Another program uses port {PORT}.")
@@ -510,7 +539,7 @@ def hermes_options(presets, name):
 
 
 class Models:
-    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory):
+    def __init__(self, data, folder=None, hermes=None, server=None, memory=free_memory, ram=free_ram):
         local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
         self.folder = Path(folder or local / "Odysseus")
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -522,6 +551,8 @@ class Models:
         self.engine = Engine(self.folder, [self.hermes / "tools"])
         self.server = server or Server(self.folder, self.engine, self._read_key())
         self._memory = memory
+        self._ram = ram
+        self._slots = {}
         self._settings_path = self.folder / "settings.json"
         self._settings = read_json(self._settings_path, {})
         self._cancelled = set()
@@ -568,6 +599,7 @@ class Models:
                 status = live["value"]
             elif status == "ready" and live.get("failed"):
                 error = "This model did not load. Most likely there is not enough free memory."
+            is_active = status in (*IN_MEMORY, "sleeping")
             models.append(
                 {
                     "id": name,
@@ -580,8 +612,10 @@ class Models:
                     "context": entry.get("context"),
                     "chosen": entry.get("chosen", 0),
                     # A model in memory keeps its length until it loads again.
-                    "again": status in (*IN_MEMORY, "sleeping") and entry.get("chosen", 0) != entry.get("used", 0),
+                    "again": is_active and entry.get("chosen", 0) != entry.get("used", 0),
                     "contexts": self.library.contexts(name, entry, room) if entry["status"] == "ready" else [],
+                    "cache": self._cache_of(entry) if is_active else None,
+                    "slots": self._slots_of(name, status),
                     "run": bool(entry.get("run")),
                     "repo": entry["repo"],
                     "progress": entry.get("progress"),
@@ -722,6 +756,38 @@ class Models:
         free = self._memory()
         return free - max(2 * GB, free // 10)
 
+    @staticmethod
+    def _cache_of(entry):
+        size = entry.get("cache", CACHES[-1])
+        return {"mb": size, "checkpoints": size // MIB_PER_CHECKPOINT, "most": size == CACHES[0]}
+
+    def _slots_of(self, name, status):
+        """Ask once for each time a model loads. A sleeping model is left alone, asking could wake it up."""
+        if status not in ("loaded", "sleeping"):
+            self._slots.pop(name, None)
+            return None
+        found, tries = self._slots.get(name, (None, 0))
+        # Not for ever: a question can count as use, and then the model never goes to sleep.
+        if status == "loaded" and not found and tries < SLOT_TRIES:
+            found = self.server.slots(name)
+            self._slots[name] = found, tries + 1
+        return found
+
+    def _promised(self, names):
+        """Return what the old conversations of these models can still grow to, above the least that is always there."""
+        known = self.library.ready()
+        return sum(known[name].get("cache", CACHES[-1]) - CACHES[-1] for name in names if name in known) << 20
+
+    def _set_cache(self, name, entry):
+        """Choose the memory for old conversations, so that this model and what can be loaded next to it still fit."""
+        active = [other for other in self.server.active() if other != name] if self.server.pid() else []
+        left = self._measure() - (self.library.memory(name, entry) or 0) - self._promised(active)
+        # llama.cpp loads another model by itself when it fits, so its place stays free.
+        others = [self.library.least(other, about) or 0 for other, about in self.library.ready().items() if other not in (name, *active)]
+        left -= max((need for need in others if need <= left), default=0)
+        entry["cache"] = cache_size(min(left, self._ram()))
+        self.library.change(name, cache=entry["cache"])
+
     def _write_presets(self):
         room = self._settings.get("room") or self._measure()
         self.server.presets.write_text(self.library.presets(room), encoding="utf-8")
@@ -760,8 +826,12 @@ class Models:
             return
         need, extra = self.library.need(name, entry)
         wanted = need["resident"] + extra + overhead(need["resident"])
+
+        def reserved():
+            return sum(self._sleepers().values()) + self._promised(self.server.active())
+
         for other in [*self._sleepers(), *self.server.active()]:
-            if wanted + sum(self._sleepers().values()) <= self._measure():
+            if wanted + reserved() <= self._measure():
                 break
             if other in self.server.active():
                 self.server.unload(other)
@@ -772,6 +842,7 @@ class Models:
                 "Close some programs, or unload the model in Hermes."
             )
         self.library.set_context(name, entry, self._measure())
+        self._set_cache(name, entry)
         self._renew()
         self.server.load(name)
 
@@ -821,6 +892,9 @@ class Models:
         try:
             build = build or next(iter(self.engine.builds()), None) or self._install_engine()
             self._remember(room=self._measure())
+            self._write_presets()
+            for name, entry in self.library.ready().items():
+                self._set_cache(name, entry)
             self._write_presets()
             self.server.start(build, self._margin(build))
             self._remember(running=True)

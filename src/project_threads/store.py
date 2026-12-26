@@ -82,6 +82,18 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_project ON usage(project_id, created_at);
+CREATE TABLE IF NOT EXISTS timing (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    chat_id TEXT NOT NULL REFERENCES chats(id),
+    kind TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    seconds REAL NOT NULL,
+    model TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS timing_chat ON timing(chat_id, id);
 CREATE TABLE IF NOT EXISTS shown_files (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
@@ -485,6 +497,7 @@ class Store:
         documents = [item["id"] for item in self.list_documents(project_id)]
         with self._db() as db:
             db.execute("DELETE FROM usage WHERE project_id = ?", (project_id,))
+            db.execute("DELETE FROM timing WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM project_keys WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
             db.execute("DELETE FROM shown_files WHERE project_id = ?", (project_id,))
@@ -613,6 +626,7 @@ class Store:
         with self._db() as db:
             shown = [row["id"] for row in db.execute("SELECT id FROM shown_files WHERE chat_id = ?", (chat_id,))]
             db.execute("UPDATE usage SET chat_id = ? WHERE chat_id = ?", (main, chat_id))
+            db.execute("DELETE FROM timing WHERE chat_id = ?", (chat_id,))
             db.execute("UPDATE schedules SET last_chat_id = '' WHERE last_chat_id = ?", (chat_id,))
             db.execute("DELETE FROM shown_files WHERE chat_id = ?", (chat_id,))
             db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
@@ -903,6 +917,23 @@ class Store:
                 "INSERT INTO usage (project_id, chat_id, model, is_local, step, tokens_in, tokens_out, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (project_id, chat_id, model, int(is_local), step, tokens_in, tokens_out, time.time()))
+
+    def add_timing(self, project_id: str, chat_id: str, kind: str, step: int, seconds: float, model: str = "", **data) -> None:
+        with self._db() as db:
+            db.execute("INSERT INTO timing (project_id, chat_id, kind, step, seconds, model, data, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (project_id, chat_id, kind, step, round(seconds, 2), model, json.dumps(data), time.time()))
+
+    def timing(self, chat_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM timing WHERE chat_id = ? ORDER BY id", (chat_id,)).fetchall()
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def last_answer(self, chat_id: str, model: str) -> Optional[dict]:
+        """What was measured at the last answer of this model that came to its end."""
+        with self._db() as db:
+            row = db.execute("SELECT data FROM timing WHERE chat_id = ? AND kind = 'model' AND model = ? "
+                             "AND json_extract(data, '$.tokens_read') IS NOT NULL ORDER BY id DESC LIMIT 1", (chat_id, model)).fetchone()
+        return json.loads(row["data"]) if row else None
 
     def usage(self, project_id: str) -> list[dict]:
         with self._db() as db:

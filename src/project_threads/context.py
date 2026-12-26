@@ -10,8 +10,9 @@ from src.model_context import estimate_text_tokens, estimate_tokens
 from . import web
 
 _KEEP_RECENT = 6
-_OLD_TOGETHER = 12
-_DROPPED_TOGETHER = 6
+# A local model reads the whole chat again after every cut. So cut only when the window is full, and then down to this part of it.
+CUT_TO = 0.6
+REMOVED_NOTE = "[Older steps were removed to save space.]"
 _SHORT = 300
 PICTURE_TOKENS = 2_100
 MAX_PICTURES = 4
@@ -253,53 +254,82 @@ def has_removed_text(value) -> bool:
 
 
 def _without_thoughts(message: dict) -> dict:
-    return {key: value for key, value in message.items() if key != "reasoning_content"}
+    return {key: value for key, value in message.items() if key != "reasoning_content"} if "reasoning_content" in message else message
 
 
 def _size_with_thoughts(messages: list[dict]) -> int:
     return estimate_tokens(messages) + sum(estimate_text_tokens(message.get("reasoning_content") or "") for message in messages)
 
 
+def is_cut(messages: list[dict]) -> bool:
+    """If fit had to remove steps."""
+    return any(message["content"] == REMOVED_NOTE for message in messages)
+
+
 def fit(messages: list[dict], budget: int, older: int = 0, thoughts: bool = False) -> list[dict]:
-    """Shorten old tool output first, then drop the oldest steps after the first message, which holds the task.
+    """Make the chat fit. The first message after the `older` ones holds the task and always stays.
 
-    The first `older` messages come from before the task. They go before everything else.
+    Old thoughts go first (with `thoughts`, when the model gets its own thoughts back), then long old tool output, then the
+    messages from before the task, then the oldest steps. All of that goes in one cut, down to CUT_TO of the budget.
 
-    With `thoughts` the model gets its own thoughts back, and the old ones go before anything else. A local model reads the
-    chat again from the first place that changed, so then several messages become old at once instead of one at a time."""
+    This looks at the chat as it was at every earlier step, and cuts where it was cut then. So between two cuts the request
+    only grows at the end, and a local model can go on where it was."""
     size = _size_with_thoughts if thoughts else estimate_tokens
     if size(messages) <= budget:
         return messages
-    old = max(0, len(messages) - _KEEP_RECENT)
-    if thoughts:
-        old -= old % _OLD_TOGETHER
-        messages = [_without_thoughts(message) if index < old else message for index, message in enumerate(messages)]
-        if size(messages) <= budget:
-            return messages
-    messages = [_shorten(message) if index < old else message for index, message in enumerate(messages)]
-    if size(messages) <= budget:
-        return messages
-    if thoughts:
-        messages = [_shorten(_without_thoughts(message)) if index < len(messages) - _KEEP_RECENT else _without_thoughts(message)
-                    for index, message in enumerate(messages)]
-    groups: list[list[dict]] = []
-    for message in messages:
-        if message["role"] == "tool" and groups:
-            groups[-1].append(message)
-        else:
-            groups.append([message])
-    older = min(older, len(groups) - 1)
-    before, first, rest = groups[:older], groups[older], groups[older + 1:]
-    notice = {"role": "user", "content": "[Older steps were removed to save space.]"}
-    dropped = False
-    while before and size([notice, *sum(before, []), *first, *sum(rest, [])]) > budget:
-        before.pop(0)
-        dropped = True
-    if before or (dropped and size([notice, *first, *sum(rest, [])]) <= budget):
-        return [notice, *sum(before, []), *first, *sum(rest, [])]
-    count = 0
-    while len(rest) > 1 and (size([*first, notice, *sum(rest, [])]) > budget
-                             or thoughts and count % _DROPPED_TOGETHER and len(rest) > _KEEP_RECENT):
-        rest.pop(0)
-        count += 1
-    return [*first, notice, *sum(rest, [])]
+    current: list[Optional[dict]] = list(messages)  # None is a message that was removed
+    sizes = [size([message]) for message in messages]
+    task = min(older, len(messages) - 1)
+    notice = {"role": "user", "content": REMOVED_NOTE}
+    total = 0
+
+    def change(index: int, message: Optional[dict]) -> None:
+        nonlocal total
+        if message is not current[index]:
+            total -= sizes[index]
+            current[index], sizes[index] = message, size([message]) if message else 0
+            total += sizes[index]
+
+    def steps(start: int, end: int) -> list[list[int]]:
+        """What is left there. The answers of tools belong to the message with the calls."""
+        found: list[list[int]] = []
+        for index in range(start, end):
+            if current[index] is None:
+                continue
+            if current[index]["role"] == "tool" and found:
+                found[-1].append(index)
+            else:
+                found.append([index])
+        return found
+
+    def drop(found: list[list[int]], until: float, keep: int = 0) -> None:
+        for step in found[:max(0, len(found) - keep)]:
+            if total <= until:
+                return
+            for index in step:
+                change(index, None)
+
+    def cut(end: int) -> None:
+        goal = budget * CUT_TO - size([notice])
+        for make_smaller in ([_without_thoughts] if thoughts else []) + [_shorten]:
+            for index in range(max(0, end - _KEEP_RECENT)):
+                if total > goal and current[index]:
+                    change(index, make_smaller(current[index]))
+        drop(steps(0, task), goal)
+        drop(steps(task + 1, end), goal, _KEEP_RECENT)
+        most = budget - size([notice])
+        for index in range(end) if thoughts else ():
+            if total > most and current[index] and index != task:
+                change(index, _without_thoughts(current[index]))
+        drop(steps(task + 1, end), most, 1)
+
+    read = 0
+    for end in [*(index for index in range(task + 1, len(messages)) if messages[index]["role"] == "assistant"), len(messages)]:
+        total += sum(sizes[read:end])
+        read = end
+        if total > budget:
+            cut(end)
+    before, after = [list(filter(None, part)) for part in (current[:task], current[task + 1:])]
+    if len(after) < len(messages) - task - 1:
+        return [*before, current[task], notice, *after]
+    return [*([notice] if len(before) < task else []), *before, current[task], *after]

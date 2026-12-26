@@ -41,6 +41,21 @@ export function canUseNew(exam, basis) {
   return basis === 'old' && (exam.result.better === 'new' || (exam.status !== 'running' && !exam.result.better));
 }
 
+// Plain text of the results, for the "Copy results" button: no HTML, the model, the runs done, the score of both ways, and per task how many runs were right.
+export function resultsText(exam) {
+  const { result } = exam;
+  const score = way => `${WAY_NAMES[way]}: ${result[way]} of ${result.count} right the first time`;
+  const task = item => {
+    const counts = WAYS.map(([way]) => {
+      const runs = item.runs[way].filter(right => right !== null);
+      return `${WAY_NAMES[way].toLowerCase()} ${runs.filter(Boolean).length} of ${runs.length} runs right`;
+    });
+    return `${item.title} — ${counts.join(', ')}`;
+  };
+  return ['Exam on your own tasks', `Model: ${exam.model}`, `Runs done: ${exam.done} of ${exam.total}`, score('old'), score('new'),
+    '', 'Per task:', ...exam.tasks.map(task)].join('\n');
+}
+
 export function nowText(now, tasks) {
   const task = tasks.find(item => item.id === now.task);
   const place = task ? `${task.title}, ${WAY_NAMES[now.basis].toLowerCase()}, round ${now.round}.` : '';
@@ -178,7 +193,8 @@ export class ProgressTab {
           this.wantsAnother = false;
           this.draw();
         })),
-      basis === 'new' && this.wayInUse()];
+      basis === 'new' ? this.wayInUse() : h('div', { class: 'progress-in-use' }, h('span', {}, 'Your chats and threads use the old way.'),
+        this.button('Use the new way', () => this.useWay('new')))];
   }
 
   // ── The exam ──
@@ -190,10 +206,11 @@ export class ProgressTab {
       this.draw();
     });
     const goOn = rounds => this.order({ do: 'start', rounds });
+    const copy = button('Copy results', () => uiModule.copyToClipboard(resultsText(exam)), { 'data-key': 'Copy results' });
     const buttons = {
-      running: [this.button('Stop', () => this.order({ do: 'stop' }))],
-      stopped: [again, this.button('Go on', () => goOn(exam.rounds), { kind: 'is-main' })],
-      finished: [again, exam.can_add_rounds && this.button('2 more rounds', () => goOn(exam.rounds + 2))],
+      running: [this.button('Stop', () => this.order({ do: 'stop' })), copy],
+      stopped: [again, copy, this.button('Go on', () => goOn(exam.rounds), { kind: 'is-main' })],
+      finished: [again, copy, exam.can_add_rounds && this.button('2 more rounds', () => goOn(exam.rounds + 2))],
     }[exam.status];
     const isReady = exam.tasks.length > 0 && (exam.done > 0 || Boolean(exam.now?.task) || exam.status !== 'running');
     return [
@@ -258,7 +275,7 @@ export class ProgressTab {
     return h('section', {}, h('h2', {}, 'Right the first time'), WAYS.map(([way]) => bar(way)),
       h('p', { class: 'progress-muted' }, 'Counts the rounds that both ways did.'),
       h('div', { class: 'progress-verdict' }, h('strong', {}, title), h('p', {}, text),
-        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: result.better ? 'is-main' : '' }), h('p', { class: 'progress-muted' }, 'For all your threads with a local model.')]),
+        canUse && [this.button('Use the new way', () => this.useWay('new'), { kind: result.better ? 'is-main' : '' }), h('p', { class: 'progress-muted' }, 'For all your project chats and threads with a local model.')]),
       this.data.basis === 'new' && this.wayInUse(),
       h('table', { class: 'progress-numbers' },
         h('thead', {}, h('tr', {}, h('td', {}), WAYS.map(([, name]) => h('th', { scope: 'col' }, name)))),
@@ -266,7 +283,7 @@ export class ProgressTab {
   }
 
   wayInUse() {
-    return h('div', { class: 'progress-in-use' }, h('span', {}, 'Your threads use the new way.'), this.button('Back to the old way', () => this.useWay('old')));
+    return h('div', { class: 'progress-in-use' }, h('span', {}, 'Your chats and threads use the new way.'), this.button('Back to the old way', () => this.useWay('old')));
   }
 
   useWay(way) {

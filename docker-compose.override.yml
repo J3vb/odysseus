@@ -96,6 +96,7 @@ services:
       - ./static/js/projects.js:/app/static/js/projects.js:ro
       - ./static/js/projectCommands.js:/app/static/js/projectCommands.js:ro
       - ./static/js/projectDone.js:/app/static/js/projectDone.js:ro
+      - ./static/js/projectTime.js:/app/static/js/projectTime.js:ro
       - ./routes/history/history_routes.py:/app/routes/history/history_routes.py:ro
       - ./routes/session_routes.py:/app/routes/session_routes.py:ro
       - ./src/model_effort.py:/app/src/model_effort.py:ro
