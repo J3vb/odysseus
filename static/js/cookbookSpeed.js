@@ -82,7 +82,7 @@ export function verdictOf(test, answers = 0) {
   const parts = rows.length > 1 ? [say(rows[0]), say(last)] : [say(last)];
   const advised = gain(last) >= WORTH_IT ? 2 : 1;
   const advice = !answers ? `Answers at ${advised}` : answers === advised ? `keep Answers at ${advised}` : `set Answers to ${advised}`;
-  const shared = advised > 1 && test.context ? ` Two chats then share the context of ${Math.floor(test.context / 1000)}k.` : '';
+  const shared = advised > 1 && test.context && test.shared !== false ? ` Two chats then share the context of ${Math.floor(test.context / 1000)}k.` : '';
   return `Two at once: ${parts.join(', ')}. Advice: ${advice}.${shared}`;
 }
 

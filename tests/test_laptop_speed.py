@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 
 import httpx
 import pytest
@@ -10,7 +11,7 @@ from fastapi import FastAPI
 from core.middleware import INTERNAL_TOOL_HEADER, require_admin
 from routes.laptop_speed_routes import setup_laptop_speed_routes
 from src import laptop_speed, llm_core
-from src.laptop_speed import Conditions, SpeedError, SpeedTest, plan_of, speeds_of, text_of
+from src.laptop_speed import Conditions, SpeedError, SpeedTest, plan_of, room_for_two, shares, speeds_of, text_of
 
 ADDRESS = "http://host.docker.internal:18460/v1"
 MODEL = {"id": "Qwen4-35B-A3B-UD-Q8_K_XL", "quant": "UD-Q8_K_XL", "status": "loaded", "context": 262144,
@@ -45,6 +46,7 @@ class Server:
         self.timings = True
         self.refuse = None
         self.on_answer = lambda: None
+        self.on_written = lambda: None
 
     async def answer(self, request):
         body = json.loads(request.content)
@@ -69,6 +71,7 @@ class Server:
             yield self._frame({"choices": [{"delta": {"reasoning_content": "Once"}}]})
             await asyncio.sleep(0.01)
             yield self._frame({"choices": [{"delta": {"content": " upon a time"}, "finish_reason": "length"}]})
+            self.on_written()
             last = {"choices": [], "usage": {"prompt_tokens": tokens, "completion_tokens": 256}}
             if self.timings:
                 last["timings"] = {"prompt_n": tokens, "cache_n": 0, "prompt_per_second": 1500.04 / most,
@@ -91,7 +94,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(llm_core, "_LOCAL_MODEL_WAITING_FOREGROUND", {})
     monkeypatch.setattr(llm_core, "_local_model_gate_enabled", lambda: True)
     monkeypatch.setattr(llm_core, "is_local_endpoint", lambda url: True)
-    monkeypatch.setattr(laptop_speed, "LOOK_SECONDS", 0)
+    monkeypatch.setattr(laptop_speed, "LOOK_SECONDS", 0.002)
     laptop, server = Laptop(), Server()
     test = SpeedTest(tmp_path, laptop, httpx.MockTransport(server.answer), clock=lambda: 1766730000)
     return laptop, server, test
@@ -120,6 +123,7 @@ async def test_a_test_measures_three_lengths_with_one_answer_and_with_two(world)
     assert {key: found[key] for key in ("time", "model", "quant", "build", "context", "screen", "power", "counts", "broke")} == {
         "time": 1766730000, "model": MODEL["id"], "quant": "UD-Q8_K_XL", "build": "b13654", "context": 262144,
         "screen": "on", "power": "mains", "counts": True, "broke": False}
+    assert found["shared"] is True
     rows = {row["length"]: row for row in found["rows"]}
     assert list(rows) == ["short", "medium", "long"]
     for name, target in (("short", 2_000), ("medium", 30_000), ("long", 100_000)):
@@ -194,6 +198,51 @@ def test_what_does_not_fit_the_context_is_left_out():
     assert plan_of(2048, 4)[0] == []
 
 
+def test_two_answers_share_the_context_or_have_each_a_part_of_it():
+    # What llama.cpp does by itself: every answer may be as long as the whole, and they have that whole together.
+    assert (room_for_two(131072, 131072), shares(131072, 131072)) == (65536, True)
+    steps, rows = plan_of(131072, 4, 131072)
+    assert [step for step in steps if step[2] == 2] == [("short", 2_000, 2), ("medium", 30_000, 2)]
+    assert (rows["long"]["one_note"], rows["long"]["two_note"]) == ("", "too_long")
+    # A server that was started with a part for each answer: the two do not get in the way of each other.
+    assert (room_for_two(40_000, 80_000), shares(40_000, 80_000)) == (40_000, False)
+    steps, rows = plan_of(40_000, 2, 80_000)
+    assert steps == [("short", 2_000, 1), ("medium", 30_000, 1), ("short", 2_000, 2), ("medium", 30_000, 2)]
+    assert (rows["medium"]["two_note"], rows["long"]["one_note"]) == ("", "too_long")
+    assert [step for step in plan_of(131072, 2, 262144)[0] if step[2] == 2][-1] == ("long", 100_000, 2)
+    # Four parts of a quarter each.
+    assert (room_for_two(65536, 262144), shares(65536, 262144)) == (65536, False)
+    # Without the whole, or with a whole that is smaller than one answer, count on one context together.
+    assert (room_for_two(40_000, None), shares(40_000, None)) == (20_000, True)
+    assert (room_for_two(40_000, 30_000), shares(40_000, 30_000)) == (20_000, True)
+    assert (room_for_two(None, 262144), shares(None, 262144)) == (None, True)
+
+
+async def test_a_model_with_a_part_of_the_context_for_each_answer_gets_the_whole_test(world):
+    laptop, server, test = world
+    laptop.state["models"][0] |= {"context": 262144, "slots": {"count": 2, "context": 131072}}
+    await test.start()
+    await finish(test)
+    [found] = test.tests()
+    assert (found["context"], found["shared"]) == (131072, False)
+    assert all(row["write"] and row["two"] for row in found["rows"])
+
+
+@pytest.mark.parametrize("change", [
+    {"context": "long", "slots": {"count": "four", "context": None}},
+    {"context": None, "slots": "none"},
+    {"context": True, "slots": {"count": 0, "context": -5}},
+])
+async def test_what_the_companion_does_not_say_about_the_context_is_not_guessed(world, change):
+    laptop, server, test = world
+    laptop.state["models"][0] |= change
+    await test.start()
+    await finish(test)
+    [found] = test.tests()
+    assert (found["context"], found["shared"], test.state()["error"]) == (None, True, "")
+    assert all(row["write"] and row["two"] for row in found["rows"])
+
+
 async def test_a_model_with_a_short_context_gets_a_shorter_test(world):
     laptop, server, test = world
     laptop.state["models"][0] |= {"context": 32768, "slots": {"count": 4, "context": 32768}}
@@ -223,6 +272,43 @@ async def test_a_test_stops_when_the_screen_goes_off(world):
     rows = {row["length"]: row for row in found["rows"]}
     assert rows["short"]["write"] == 40.0 and rows["medium"]["write"] is None and rows["long"]["two"] is None
     assert len([ask for ask in server.asked if ask["stream"]]) == 2
+    assert not llm_core.is_local_model_in_use(ADDRESS)
+
+
+async def test_a_screen_that_goes_off_while_the_last_answer_is_written_does_not_count(world, monkeypatch):
+    laptop, server, test = world
+    # No look in between here, so it is the look at the very end that sees it.
+    monkeypatch.setattr(laptop_speed, "LOOK_SECONDS", 60)
+    written = []
+
+    def wrote():
+        written.append(1)
+        if len(written) == 9:
+            laptop.now["screen"] = "off"
+
+    server.on_written = wrote
+    await test.start()
+    await finish(test)
+    [found] = test.tests()
+    assert (found["broke"], found["counts"], found["screen"], found["power"]) == (True, False, "off", "mains")
+    rows = {row["length"]: row for row in found["rows"]}
+    # The answers of that last step are not kept: a part of them was made with the screen off.
+    assert rows["medium"]["two"] and rows["long"]["write"] == 40.0 and rows["long"]["two"] is None
+    assert len([ask for ask in server.asked if ask["stream"]]) == 9
+
+
+async def test_a_server_that_says_nothing_while_it_reads_is_still_watched(world):
+    laptop, server, test = world
+    server.hold = asyncio.Event()
+    await test.start()
+    await until(lambda: (test.state()["run"] or {}).get("read"))
+    laptop.now["power"] = "battery"
+    # Nothing comes from the server now, and the test stops all the same.
+    await finish(test)
+    server.hold.set()
+    [found] = test.tests()
+    assert (found["broke"], found["counts"], found["screen"], found["power"]) == (True, False, "on", "battery")
+    assert all(row["write"] is None for row in found["rows"])
     assert not llm_core.is_local_model_in_use(ADDRESS)
 
 
@@ -356,6 +442,28 @@ async def test_the_model_that_is_asked_for_is_tested_and_only_one_test_runs(worl
     await test.start()
     await finish(test)
     assert [found["model"] for found in test.tests()] == ["B", "C"]
+
+
+async def test_two_starts_at_the_same_moment_give_one_test(world):
+    laptop, server, test = world
+    asked, go = [], threading.Event()
+
+    def read():
+        asked.append(1)
+        go.wait(5)
+        return laptop.state
+
+    laptop.read = read
+    starts = [asyncio.ensure_future(test.start()) for _ in range(2)]
+    # Both are past "is a test running?" now, and neither has started one yet.
+    await until(lambda: len(asked) == 2)
+    go.set()
+    found = await asyncio.gather(*starts, return_exceptions=True)
+    assert [str(one) for one in found if one is not None] == ["A speed test is already running."]
+    assert isinstance(next(one for one in found if one is not None), SpeedError)
+    await finish(test)
+    state = test.state()
+    assert len(state["tests"]) == 1 and state["error"] == "" and len(server.asked) == 11
 
 
 async def test_only_the_last_tests_are_kept(world, monkeypatch):

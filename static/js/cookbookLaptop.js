@@ -218,13 +218,20 @@ function contextMenu(anchor) {
     (context) => ask({ action: 'context', model: model.id, context }));
 }
 
+// What the menu of Answers says. llama.cpp gives the answers one context together, unless each got a part of the whole.
+export function answersHelp({ slots, context }) {
+  if (slots?.count === 1) return 'Answers at the same time. This model makes one answer at a time.';
+  const apart = slots && context >= slots.count * slots.context;
+  const room = !slots ? '' : apart ? `Each has its own context of ${tokens(slots.context)}. `
+    : `They share the context of ${tokens(slots.context)}, so long chats may not fit together. `;
+  return `Answers at the same time. ${room}The speed test shows if it is faster.`;
+}
+
 function answersMenu(anchor) {
   const model = state?.models.find((item) => item.id === anchor.dataset.model);
   if (!model) return;
   const rows = answerChoices(model).map((number) => ({ value: number, name: String(number), detail: number === 1 ? 'One at a time, the others wait' : `${number} chats or threads at the same time` }));
-  const shared = model.slots ? `They share the context of ${tokens(model.slots.context)}, so long chats may not fit together. ` : '';
-  showMenu(anchor, rows, model.answers || 1, `Answers at the same time. ${shared}The speed test shows if it is faster.`,
-    (answers) => ask({ action: 'answers', model: model.id, answers }));
+  showMenu(anchor, rows, model.answers || 1, answersHelp(model), (answers) => ask({ action: 'answers', model: model.id, answers }));
 }
 
 function modelRow(model) {

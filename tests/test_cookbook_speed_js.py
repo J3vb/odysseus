@@ -96,9 +96,11 @@ def test_the_advice_follows_the_long_chats(tmp_path):
         line.update(two=None, two_note="one_slot")
     short = a_test()
     short["rows"] = short["rows"][:1]
+    apart = a_test(context=131072, shared=False)
+    apart["rows"][2]["two"]["write"] = [23.0, 22.6]
     found = run(tmp_path, f"[speed.verdictOf({json.dumps(good)}, 1), speed.verdictOf({json.dumps(good)}, 2), speed.verdictOf({json.dumps(good)}),"
                           f" speed.verdictOf({json.dumps(slow)}, 4), speed.verdictOf({json.dumps(one)}, 1), speed.verdictOf({json.dumps(short)}, 1),"
-                          f" speed.verdictOf({json.dumps(a_test(counts=False, screen='off'))}, 1)]")
+                          f" speed.verdictOf({json.dumps(a_test(counts=False, screen='off'))}, 1), speed.verdictOf({json.dumps(apart)}, 1)]")
     assert found == [
         "Two at once: 1.2 times more with short chats, 1.2 times more with long chats. Advice: set Answers to 2. Two chats then share the context of 262k.",
         "Two at once: 1.2 times more with short chats, 1.2 times more with long chats. Advice: keep Answers at 2. Two chats then share the context of 262k.",
@@ -107,6 +109,8 @@ def test_the_advice_follows_the_long_chats(tmp_path):
         "This model makes one answer at a time, so two at once is not tested.",
         "Two at once: 1.2 times more with short chats. Advice: set Answers to 2. Two chats then share the context of 262k.",
         "",
+        # A server that gives each answer a part of its own has nothing to share.
+        "Two at once: 1.2 times more with short chats, 1.2 times more with long chats. Advice: set Answers to 2.",
     ]
 
 

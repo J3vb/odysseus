@@ -73,9 +73,26 @@ def text_of(characters: int) -> str:
     return "".join(lines)[:characters]
 
 
-def plan_of(context: Optional[int], slots: Optional[int]) -> tuple[list[tuple[str, int, int]], dict[str, dict]]:
+def room_for_two(context: Optional[int], whole: Optional[int]) -> Optional[int]:
+    """How long each of two answers at once can be, or None when the server does not say.
+
+    `context` is how long one answer can be, `whole` what the model was loaded with for all its answers. llama.cpp
+    gives the answers that whole together, or each an equal part of it. A part is never more than half of the
+    whole, so the smallest of the two is right for both. Without the whole, count on one context together.
+    """
+    return min(context, max(whole or 0, context) // 2) if context else None
+
+
+def shares(context: Optional[int], whole: Optional[int]) -> bool:
+    """If the answers of a model have one context together, and not each a part of its own."""
+    return not (context and whole and whole >= 2 * context)
+
+
+def plan_of(context: Optional[int], slots: Optional[int],
+            whole: Optional[int] = None) -> tuple[list[tuple[str, int, int]], dict[str, dict]]:
     """The steps of a test, and why a number will be missing: first one answer, then two at once."""
     steps, rows = [], {}
+    two = room_for_two(context, whole)
     for name, tokens in LENGTHS:
         fits = not context or tokens + ROOM_TOKENS <= context
         rows[name] = {"length": name, "target": tokens, "tokens": None, "read": None, "write": None, "two": None,
@@ -88,8 +105,7 @@ def plan_of(context: Optional[int], slots: Optional[int]) -> tuple[list[tuple[st
             row["two_note"] = row["one_note"]
         elif slots is not None and slots < 2:
             row["two_note"] = "one_slot"
-        elif context and 2 * (tokens + ROOM_TOKENS) > context:
-            # llama.cpp gives all the answers of a model one context together.
+        elif two is not None and tokens + ROOM_TOKENS > two:
             row["two_note"] = "too_long"
         else:
             steps.append((name, tokens, 2))
@@ -98,6 +114,11 @@ def plan_of(context: Optional[int], slots: Optional[int]) -> tuple[list[tuple[st
 
 def _number(value) -> float:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0.0
+
+
+def _count(value) -> Optional[int]:
+    """A count that Odysseus Companion gave, or None when it is not one."""
+    return int(value) if _number(value) >= 1 else None
 
 
 def speeds_of(timings: dict, usage: dict, started: float, first: Optional[float], ended: float) -> dict:
@@ -136,6 +157,25 @@ async def _together(asks: list) -> list:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _watched(asks: list, conditions: "Conditions") -> list:
+    """The answers of one step. The screen and the power are looked at all the while, also when the server is
+    silent, and once more when the last answer is in: a change in the last second counts too."""
+    work = asyncio.ensure_future(_together(asks))
+    try:
+        while True:
+            done, _ = await asyncio.wait({work}, timeout=LOOK_SECONDS)
+            if done:
+                break
+            conditions.look()
+        found = work.result()
+    finally:
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    conditions.look()
+    return found
+
+
 def _reason(body: str, status: int) -> str:
     try:
         error = json.loads(body).get("error")
@@ -148,21 +188,17 @@ def _reason(body: str, status: int) -> str:
 class Conditions:
     """What the screen and the power of the laptop did during a test."""
 
-    def __init__(self, laptop: Callable[[], dict], clock=time.monotonic):
+    def __init__(self, laptop: Callable[[], dict]):
         self._laptop = laptop
-        self._clock = clock
         self._screens: set[str] = set()
         self._powers: set[str] = set()
-        self._looked_at = float("-inf")
 
-    def look(self, every: float = 0.0) -> None:
-        if self._clock() - self._looked_at >= every:
-            self._looked_at = self._clock()
-            now = self._laptop()
-            if now.get("screen") in ("on", "off"):
-                self._screens.add(now["screen"])
-            if now.get("power") in ("mains", "battery"):
-                self._powers.add(now["power"])
+    def look(self) -> None:
+        now = self._laptop()
+        if now.get("screen") in ("on", "off"):
+            self._screens.add(now["screen"])
+        if now.get("power") in ("mains", "battery"):
+            self._powers.add(now["power"])
         if len(self._screens) > 1 or len(self._powers) > 1:
             raise _Changed()
 
@@ -215,6 +251,9 @@ class SpeedTest:
         if self.is_running:
             raise SpeedError("A speed test is already running.")
         now = await asyncio.to_thread(self._laptop.read)
+        if self.is_running:
+            # Two starts at the same moment both got past the first look.
+            raise SpeedError("A speed test is already running.")
         server = self._laptop.server()
         if not now.get("companion") or now.get("server") != "running" or not server:
             raise SpeedError("Start the models on this laptop first.")
@@ -232,12 +271,13 @@ class SpeedTest:
             self._task.cancel()
 
     async def _test(self, model: dict, build: str, address: str, key: str) -> None:
-        slots = model.get("slots") or {}
-        context = slots.get("context") or model.get("context") or None
-        steps, rows = plan_of(context, slots.get("count"))
+        slots = model.get("slots") if isinstance(model.get("slots"), dict) else {}
+        whole = _count(model.get("context"))
+        context = _count(slots.get("context")) or whole
+        steps, rows = plan_of(context, _count(slots.get("count")), whole)
         test = {"id": uuid.uuid4().hex[:12], "time": round(self._clock()), "model": model["id"],
-                "quant": model.get("quant") or "", "build": build, "context": context, "broke": False,
-                "rows": list(rows.values())}
+                "quant": model.get("quant") or "", "build": build, "context": context,
+                "shared": shares(context, whole), "broke": False, "rows": list(rows.values())}
         conditions = Conditions(self._laptop.conditions)
         try:
             if not steps:
@@ -283,7 +323,6 @@ class SpeedTest:
             self._run.update(step=number, length=name, answers=answers, phase="reading", read=0, total=tokens * answers)
 
             def tell(which, processed=None, total=None, done=done, weight=weight, reads=reads, totals=totals):
-                conditions.look(LOOK_SECONDS)
                 if processed is None:
                     reads[which] = totals[which]
                     self._run["phase"] = "writing"
@@ -294,8 +333,8 @@ class SpeedTest:
                 self._run["part"] = round((done + share) / sum(weights), 3)
 
             body = self._text[: max(0, round((tokens - wrapping) * per_token))]
-            found = await _together([self._ask(client, url, model, body, lambda *now, which=which: tell(which, *now))
-                                     for which in range(answers)])
+            found = await _watched([self._ask(client, url, model, body, lambda *now, which=which: tell(which, *now))
+                                    for which in range(answers)], conditions)
             row = rows[name]
             if answers == 1:
                 row.update(tokens=found[0]["tokens"], read=found[0]["read"], write=found[0]["write"])
