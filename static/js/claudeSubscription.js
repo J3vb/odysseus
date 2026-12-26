@@ -251,9 +251,13 @@ async function showCredit(place) {
   const note = _make('div', 'adm-chatgpt-usage-meta', CREDIT_NOTE);
   const toggle = _make('button', 'admin-btn-sm', 'Credit settings');
   toggle.type = 'button';
+  // Shown only when there is no key yet: it opens the form right away.
+  const openBtn = _make('button', 'admin-btn-sm', 'Open Credit settings');
+  openBtn.type = 'button';
+  openBtn.hidden = true;
   const formPlace = _make('div', '');
   formPlace.hidden = true;
-  box.append(body, hint, note, toggle, formPlace);
+  box.append(body, hint, note, openBtn, toggle, formPlace);
   place.append(box);
 
   async function draw() {
@@ -266,13 +270,11 @@ async function showCredit(place) {
     body.innerHTML = creditBarHtml(found);
     hint.textContent = found.hint;
     hint.hidden = !found.hint;
+    openBtn.hidden = found.status !== 'no_key';
   }
 
-  toggle.addEventListener('click', async () => {
-    if (!formPlace.hidden) {
-      formPlace.hidden = true;
-      return;
-    }
+  /** Opens the settings form and fills it once. The toggle and the "Open Credit settings" button share this. */
+  async function openForm() {
     if (!formPlace.childElementCount) {
       toggle.disabled = true;
       try {
@@ -302,7 +304,16 @@ async function showCredit(place) {
       });
     }
     formPlace.hidden = false;
+  }
+
+  toggle.addEventListener('click', async () => {
+    if (!formPlace.hidden) {
+      formPlace.hidden = true;
+      return;
+    }
+    await openForm();
   });
+  openBtn.addEventListener('click', () => openForm());
 
   await draw();
 }

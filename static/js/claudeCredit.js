@@ -114,6 +114,9 @@ export function creditBarHtml(vm, esc = _esc) {
 /** The small note under the line: why this is an estimate. Costs of the API arrive late. */
 export const CREDIT_NOTE = 'Estimate from API usage. Costs can be a day late.';
 
+/** Where the key and the numbers live. Short and plain, for the dashboard that has no settings button. */
+export const CREDIT_SETTINGS_PATH = 'Settings → Added Models → Claude Subscription → Usage';
+
 /** ISO to what a datetime-local field shows ("2027-01-17T06:47"), or "". */
 export function toField(value) {
   if (!value) return '';
@@ -130,7 +133,7 @@ export function creditSettingsHtml(settings = {}) {
     `<input type="${type}" data-credit-field="${name}" value="${shown ?? ''}" ${extra}>`;
   return `
     <div class="adm-chatgpt-usage-row" data-credit-settings>
-      <label>Admin key<input type="password" data-credit-field="admin_key" placeholder="${s.key_set ? 'Leave empty to keep' : 'sk-ant-admin01-...'}" autocomplete="off"></label>
+      <label>Admin key<input type="password" data-credit-field="admin_key" placeholder="${s.key_set ? 'Leave empty to keep' : 'Console Admin key, or service account key with admin role'}" autocomplete="off"></label>
       <label>Monthly ($)<input type="number" step="0.01" min="0" data-credit-field="monthly" value="${_num(s.monthly) ?? ''}"></label>
       <label>Renewal day<input type="number" step="1" min="1" max="28" data-credit-field="day" value="${_num(s.day) ?? ''}"></label>
       <label>Starting balance ($)<input type="number" step="0.01" min="0" data-credit-field="start_balance" value="${_num(s.start_balance) ?? ''}"></label>
