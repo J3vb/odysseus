@@ -10,7 +10,7 @@ from typing import Optional
 from .commands import WaitForUser
 from .git_ops import GitError
 from .pulls import Busy
-from .store import WAITING
+from .store import WAITING, find_secret
 from .tools import ToolError, _schema, _text
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,8 @@ class ProjectMessages:
         text = text.strip()
         if len(text) > MAX_CHARS:
             raise ToolError(f"A message can have {MAX_CHARS} characters at most")
+        if find_secret(text, self._store.known_secrets):
+            raise ToolError("This message holds a password or key, so it was not sent. Write where it is kept instead.")
         project = self._store.get_project(project["id"])
         # After a yes it goes to the project that the user saw, also when a name changed in the meantime.
         other = self._find(project, arguments.get("project"), asked["to"] if answer else "")

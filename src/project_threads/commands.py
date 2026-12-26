@@ -18,7 +18,7 @@ from .box_server import KEY, MAX_SECONDS, SOCKET
 from .git_ops import GitError
 from .home import Home
 from .pulls import Busy
-from .store import WAITING
+from .store import WAITING, forms_of
 from .tools import ToolError
 
 logger = logging.getLogger(__name__)
@@ -414,7 +414,8 @@ class Commands:
             f"failed, exit code {code}"
         text = output.text()
         for name, value in keys.items():
-            text = text.replace(value, f"[{name}]")
+            for form in forms_of(value) or (value,):
+                text = text.replace(form, f"[{name}]")
         return f"[{state}, {seconds} s]\n{text or '[no output]'}", None if why else code
 
     # Waiting for the user

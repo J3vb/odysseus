@@ -1,12 +1,15 @@
 """Storage for projects, their chats and the activity log."""
 from __future__ import annotations
 
+import base64
+import functools
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from typing import Any, Iterable, Optional
@@ -311,17 +314,38 @@ _SECRET_ASSIGNMENT = re.compile(
 )
 
 
+@functools.lru_cache(maxsize=512)
+def forms_of(secret: str) -> tuple[str, ...]:
+    """A key as it is, and in the forms that a program often gives it: base64, hex, percent signs and backwards. Longest first.
+    A model can always think of another form, so this only stops what is common."""
+    if len(secret) < 6:
+        return ()
+    forms = {secret}
+    if len(secret) >= 8:
+        data = secret.encode("utf-8", "replace")
+        # Base64 takes three bytes at a time, so a key looks different after one or two other bytes. Only the characters
+        # that belong to the key alone count, not the ones that it shares with what stands around it.
+        for before, skip in enumerate((0, 2, 3)):
+            whole = (before + len(data)) * 8 // 6
+            for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                forms.add(encode(b"\0" * before + data).decode()[skip:whole])
+        hexed, percent = data.hex(), urllib.parse.quote(secret, safe="")
+        every = "".join(f"%{byte:02x}" for byte in data)
+        forms |= {hexed, hexed.upper(), every, every.upper(), percent, re.sub(r"%..", lambda code: code[0].lower(), percent), secret[::-1]}
+    return tuple(sorted(forms, key=lambda form: (-len(form), form)))
+
+
 def find_secret(text: str, known: Iterable[str] = ()) -> bool:
     """Only the sure cases. Code is full of names like token = value."""
-    return any(len(value) >= 6 and value in text for value in known) or \
+    return any(form in text for value in known if value for form in forms_of(value)) or \
         any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
 def hide_keys(text: str, known: Iterable[str] = ()) -> str:
     """Only the sure cases, so code stays readable."""
     for value in known:
-        if value and len(value) >= 6:
-            text = text.replace(value, "***")
+        for form in forms_of(value or ""):
+            text = text.replace(form, "***")
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub("***", text)
     return text
