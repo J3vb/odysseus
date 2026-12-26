@@ -932,7 +932,7 @@ class Runner:
                 note = "\n\n".join(filter(None, [*notes, _plan_note(stored) if kind == "thread" else ""]))
                 room = budget - context.estimate_tokens([system]) - (offer.tokens if offer else 0)
                 pictures = await self._pictures(seen_by_model, room, target)
-                away, tidied = False, kind != "thread"
+                away, tidied, looped = False, kind != "thread", False
                 while True:
                     moved, own = context.split_moved(seen_by_model)
                     older = context.to_model_messages(moved, pictures.get)
@@ -953,11 +953,10 @@ class Runner:
                     asked_by = self.last_from_user(chat_id)["meta"].get("from")
                     request = ({**project, "main_thinking": quick(target)} if asked_by == NEWS else project, chat, target, [system, *history], tools, answer_tokens, step)
                     try:
-                        text, thoughts, calls = await self._ask(*request)
+                        text, thoughts, calls = await self._ask(*request, again=looped)
                         break
                     except ModelLooped:
-                        text, thoughts, calls = await self._ask(*request, again=True)
-                        break
+                        looped = True
                     except ModelAway:
                         now = time.monotonic()
                         away_since = away_since or now

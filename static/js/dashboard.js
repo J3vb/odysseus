@@ -24,7 +24,10 @@ const SOURCES = [
   ...MODULES.filter(module => module.load),
   CLAUDE_SOURCE,
 ];
-const COUNTED = { question: ['question', 'questions'], approval: ['approval', 'approvals'], ready: ['thread is ready', 'threads are ready'], error: ['error', 'errors'] };
+const COUNTED = {
+  question: ['question', 'questions'], approval: ['approval', 'approvals'], ready: ['thread is ready', 'threads are ready'],
+  stuck: ['thread is stuck', 'threads are stuck'], error: ['error', 'errors'],
+};
 
 let _view = null;
 // Whether the dashboard comes back when Projects, Second brain or Usage is closed: yes, until the user opens a chat.
@@ -70,7 +73,10 @@ function perProject(items) {
 function needText(items) {
   const [first] = items;
   if (items.length === 1) {
-    return { question: first.is_main ? 'asks you something' : `asks about ${first.title}`, approval: 'waits for your approval', ready: whyReady(first.pull), error: 'stopped with an error' }[first.kind];
+    return {
+      question: first.is_main ? 'asks you something' : `asks about ${first.title}`, approval: 'waits for your approval',
+      ready: whyReady(first.pull), stuck: whyReady(first.pull), error: 'stopped with an error',
+    }[first.kind];
   }
   const counts = Object.entries(COUNTED).map(([kind, words]) => [items.filter(item => item.kind === kind).length, words]).filter(([count]) => count);
   return counts.map(([count, words]) => many(count, ...words)).join(', ');

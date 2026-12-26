@@ -28,6 +28,7 @@ _MAX_GOAL_CHARS = 2_000
 _MAX_TASK_CHARS = 8_000
 _ERROR_IS_NEWS_S = 86_400
 _NOT_READY = ("testing", "landing", "red", "closed")
+_STUCK = ("failed", "conflict", "blocked")
 # Their answers hold words of others, which must not send something to a project.
 _WEB = ("web_search", "read_page", "list_problems")
 
@@ -48,7 +49,7 @@ Answer in the language of the user, short and clear."""
 
 _NOW = "[From Odysseus, not from the user. At the moment of this message:\n{lines}]"
 _WHY = {"question": "asks the user something", "approval": "waits for an approval of the user", "ready": "has work that is ready for the user to merge",
-        "error": "stopped with an error"}
+        "stuck": "has work that cannot be merged yet", "error": "stopped with an error"}
 
 LIST = _schema("list_projects", "All projects of the user: what they work on, what waits for the user, and the questions with their id.", {}, ())
 READ = _schema("read_project", "Read more about one project: its goal, its overview, the last answer of its main chat and its threads.", {
@@ -156,7 +157,7 @@ class Dashboard:
             return "error", chat["error"]
         if (self._runner.display_status(chat) == "done" and chat["base_commit"] and chat["head_commit"] != chat["base_commit"]
                 and chat["pr_state"] not in _NOT_READY):
-            return "ready", ""
+            return ("stuck", chat["pr_note"]) if chat["pr_state"] in _STUCK else ("ready", "")
         return "", ""
 
     def in_message(self, owner: str) -> str:
