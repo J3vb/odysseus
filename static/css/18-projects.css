@@ -277,10 +277,10 @@ body.projects-open .chat-container { display: none; }
 }
 .projects-plus-file { width: 100%; min-height: 38px; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
 .projects-plus-file:hover { background: var(--projects-raise); }
-.projects-plus h4 { margin: 4px 0 0; padding: 10px 10px 4px; border-top: 1px solid var(--projects-line); font-size: 12px; font-weight: 600; opacity: 0.75; }
+.projects-plus h4 { margin: 4px 0 0; padding: 10px 10px 4px; border-top: 1px solid var(--projects-line); font-size: 13px; font-weight: 600; opacity: 0.75; }
 .projects-plus-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; }
 .projects-plus-row > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.projects-plus small { font-size: 12px; line-height: 1.4; opacity: 0.75; }
+.projects-plus small { font-size: 13px; line-height: 1.4; opacity: 0.75; }
 .projects-plus-row small { display: block; margin-top: 1px; }
 .projects-plus-list > small { display: block; padding: 6px 10px 10px; }
 .projects-plus small button { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
@@ -436,7 +436,7 @@ body.projects-open .chat-container { display: none; }
 .projects-moved { display: contents; }
 .projects-moved-line { align-self: center; margin: 4px 0 6px; font-size: 13px; opacity: 0.6; }
 .projects-move-menu { max-height: calc(100vh - 16px); overflow-y: auto; }
-.projects-move-head { padding: 6px 10px 4px; font-size: 12px; opacity: 0.6; }
+.projects-move-head { padding: 6px 10px 4px; font-size: 13px; opacity: 0.6; }
 .projects-message.is-assistant .projects-sent-row { justify-content: flex-start; }
 .projects-sent-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .projects-sent-row:not(:last-child) { margin-bottom: 8px; }
@@ -651,7 +651,7 @@ body.projects-open .chat-container { display: none; }
   overflow: auto;
   background: var(--hl-bg);
   color: var(--hl-fg);
-  font: 12px/1.5 'Fira Code', monospace;
+  font: 12.5px/1.5 'Fira Code', monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -674,7 +674,7 @@ body.projects-open .chat-container { display: none; }
 }
 textarea.projects-field-input { resize: vertical; }
 select.projects-field-input { height: 38px; padding-top: 0; padding-bottom: 0; }
-.projects-model-note { opacity: 0.72; font-size: 12px; }
+.projects-model-note { opacity: 0.72; font-size: 13px; }
 
 .projects-note { max-height: 65vh; padding: 8px 20px; overflow-y: auto; border-bottom: 1px solid var(--projects-line); font-size: 13px; overflow-wrap: anywhere; }
 .projects-note-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -717,12 +717,12 @@ select.projects-field-input { height: 38px; padding-top: 0; padding-bottom: 0; }
 .projects-memory p { margin: 4px 0 10px; }
 .projects-memory-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--projects-line); }
 .projects-memory-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.projects-memory-row small { display: block; margin-top: 2px; font-size: 12px; opacity: 0.72; }
+.projects-memory-row small { display: block; margin-top: 2px; font-size: 13px; opacity: 0.72; }
 .projects-code-folders { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .projects-code-folders li { display: flex; align-items: center; gap: 12px; margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--projects-raise); }
 .projects-code-folders li > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.projects-code-folders li > span { flex: none; font-size: 12px; }
-.projects-code-folders small { display: block; margin-top: 2px; font-size: 12px; opacity: 0.72; }
+.projects-code-folders li > span { flex: none; font-size: 13px; }
+.projects-code-folders small { display: block; margin-top: 2px; font-size: 13px; opacity: 0.72; }
 .projects-code-folders + form input { height: 38px; padding-top: 0; padding-bottom: 0; }
 .projects-memory-add { display: flex; gap: 8px; margin-top: 6px; }
 .projects-memory-add input { flex: 1; min-width: 0; }
