@@ -1567,7 +1567,13 @@ def test_api_page_runs_without_address_or_network(client, setup):
     answer = api.get(page)
     rules = answer.headers["content-security-policy"].split("; ")
     assert answer.headers["content-type"].startswith("text/html")
+    assert "sandbox" in rules and "default-src 'none'" in rules and "script" not in answer.headers["content-security-policy"]
+    # Only after the user pressed the button for it.
+    rules = api.get(page + "?scripts=1").headers["content-security-policy"].split("; ")
     assert "sandbox allow-scripts" in rules and "default-src 'none'" in rules
+    # A page of a thread that can know a key never runs them.
+    runner.store.update_chat(chat["id"], home_since=1.0)
+    assert api.get(page + "?scripts=1").status_code == 403 and api.get(page).status_code == 200
     assert api.get(image).status_code == 404
     who["name"] = "other"
     assert api.get(page).status_code == 404

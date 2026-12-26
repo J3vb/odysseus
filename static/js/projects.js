@@ -1964,13 +1964,33 @@ function fileContent(file) {
   return _content.get(file.id);
 }
 
+// Only decides if the button is there. Without that button no script runs, whatever is in the page.
+const HAS_SCRIPTS = /<script|\son\w+\s*=|javascript:/i;
+
+function pageFrame(file, scripts) {
+  const frame = h('iframe', { title: file.name, referrerPolicy: 'no-referrer' });
+  frame.setAttribute('sandbox', scripts ? 'allow-scripts' : '');
+  frame.src = `${window.location.origin}/api/tools/project-pages/${file.id}/render${scripts ? '?scripts=1' : ''}`;
+  return frame;
+}
+
+function scriptBar(file, holder) {
+  const isClosed = chatById(file.chat_id)?.after_home;
+  const bar = h('div', { class: 'projects-page-bar' }, h('span', {}, isClosed
+    ? 'Scripts stay off in this page, because its thread used your home network and keys.'
+    : 'Scripts are off in this page. With scripts it can send what it shows to the internet.'),
+  !isClosed && button('Run scripts', () => {
+    holder.replaceChildren(pageFrame(file, true));
+    bar.replaceChildren(h('span', {}, 'Scripts are on until you close this page.'));
+  }));
+  return bar;
+}
+
 function filePreview(file, small) {
   const holder = h('span', { class: `projects-preview is-${file.kind === 'page' ? 'page' : 'image'}${small ? ' is-small' : ''}` });
   if (file.kind === 'page' && !small) {
-    const frame = h('iframe', { title: file.name, referrerPolicy: 'no-referrer' });
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.src = `${window.location.origin}/api/tools/project-pages/${file.id}/render`;
-    holder.append(frame);
+    holder.append(pageFrame(file, false));
+    fileContent(file).then(({ text }) => HAS_SCRIPTS.test(text) && holder.before(scriptBar(file, holder)), () => {});
     return holder;
   }
   fileContent(file).then(({ url, text }) => {

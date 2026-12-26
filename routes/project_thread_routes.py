@@ -1103,15 +1103,20 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
         return FileResponse(path, media_type="application/octet-stream", filename=item["name"],
                             headers={"X-Content-Type-Options": "nosniff"})
 
-    # The security middleware sets no rules on /api/tools/.../render, so this page brings its own: it may run its own
-    # scripts, but it has no address of its own, no cookies and no network.
+    # The security middleware sets no rules on /api/tools/.../render, so this page brings its own: it has no address of its
+    # own, no cookies and no network. It runs its own scripts only after the user pressed a button for that, because a script
+    # can still send something out with WebRTC. A page of a thread that can know a key never runs them.
     @pages.get("/api/tools/project-pages/{file_id}/render")
-    def show_page(request: Request, file_id: str):
+    def show_page(request: Request, file_id: str, scripts: bool = False):
         item, path = shown_file_for(request, file_id)
         if item["kind"] != "page":
             raise HTTPException(404, "File not found")
+        chat = service().store.get_chat(item["chat_id"]) if scripts else None
+        if scripts and (chat is None or chat["home_since"]):
+            raise HTTPException(403, "This page runs no scripts, because its thread used your home network and keys")
         return FileResponse(path, media_type="text/html; charset=utf-8", headers={
-            "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+            "Content-Security-Policy": ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; " if scripts
+                                        else "sandbox; default-src 'none'; ") +
                                        "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
                                        "media-src data: blob:; form-action 'none'; base-uri 'none'; "
                                        "frame-ancestors 'self'",
