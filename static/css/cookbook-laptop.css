@@ -1,7 +1,7 @@
 /* Local models: the Laptop tab and "This laptop" in the Download tab of the Cookbook. */
 .cookbook-group[data-backend-group="Laptop"]:not(.hidden), .lm-cards { display: flex; flex-direction: column; flex: 0 0 auto; gap: 20px; min-height: min-content; }
 .cookbook-group[data-backend-group="Laptop"] .admin-card { flex: 0 0 auto; margin: 0; }
-#laptop-voice:empty, #laptop-pictures:empty { display: none; }
+#laptop-speed:empty, #laptop-voice:empty, #laptop-pictures:empty { display: none; }
 .lm-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 .lm-head h2 { margin: 0; padding: 0; line-height: 1.2; }
 .lm-space { flex: 1; }
@@ -68,8 +68,30 @@
 .lm-filter button { min-height: 28px; padding: 4px 12px; border: 1px solid color-mix(in srgb, var(--fg) 30%, transparent); border-radius: 14px; background: none; color: var(--fg); font: inherit; font-size: 12px; cursor: pointer; }
 .lm-filter button[aria-pressed="true"] { border-color: var(--accent-primary, var(--red)); color: var(--accent-primary, var(--red)); background: color-mix(in srgb, var(--accent-primary, var(--red)) 12%, transparent); }
 
+/* Speed test: how fast the loaded model reads and writes. */
+.sp-table { width: 100%; margin-top: 12px; border-collapse: collapse; font-size: 13px; }
+.sp-table th, .sp-table td { padding: 9px 12px 9px 0; text-align: left; vertical-align: top; font-weight: 400; border-top: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); }
+.sp-table thead th { padding-top: 0; border-top: 0; font-size: 12px; color: color-mix(in srgb, var(--fg) 75%, transparent); }
+.sp-table small { display: block; font-size: 12px; color: color-mix(in srgb, var(--fg) 75%, transparent); }
+.sp-number { font-family: 'Fira Code', monospace; font-variant-numeric: tabular-nums; }
+.sp-worse { color: var(--color-error); }
+.sp-about { margin-top: 12px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); }
+.sp-about + .sp-table { margin-top: 10px; }
+.sp-verdict { margin: 4px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 13px; line-height: 1.4; background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.sp-warning { display: flex; align-items: center; gap: 10px; margin: 12px 0 0; font-size: 13px; line-height: 1.4; }
+.sp-warning i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--color-error); }
+.sp-bar { height: 8px; margin-top: 14px; border-radius: 4px; }
+.sp-bar i { border-radius: 4px; transition: width 0.6s linear; }
+.sp-step { margin: 12px 0 0; font-size: 13px; }
+.sp-earlier tbody tr { cursor: pointer; }
+.sp-earlier tbody tr:hover, .sp-earlier tbody tr.is-shown { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+.sp-earlier th:first-child, .sp-earlier td:first-child { padding-left: 8px; }
+.sp-earlier button { display: inline; height: auto; min-height: 0; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: inherit; text-align: left; cursor: pointer; }
+.sp-earlier button:focus-visible { outline: 2px solid var(--accent-primary, var(--red)); outline-offset: 2px; border-radius: 3px; }
+
 @media (max-width: 600px) {
   .lm-list li { grid-template-columns: 1fr; }
-  .lm-actions { grid-row: auto; order: 3; }
+  .lm-actions { grid-row: auto; order: 3; flex-wrap: wrap; }
+  .sp-table th, .sp-table td { padding-right: 8px; }
   .lm-choice { flex-wrap: wrap; }
 }

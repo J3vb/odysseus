@@ -187,3 +187,27 @@ def test_context_button_says_what_runs_and_what_waits(tmp_path):
     assert found[3]["note"].startswith("Now 262k. 65k starts when the model loads again.")
     assert found[4]["note"] == "131k did not fit in the memory, so this model runs with 49k."
     assert found[5]["note"].startswith("Now 65k. The longest that fits starts")
+
+
+def test_answers_at_once_go_as_far_as_the_model_has_places(tmp_path):
+    models = [{"slots": {"count": 4, "context": 262144}}, {"slots": {"count": 2, "context": 1000}},
+              {"slots": {"count": 1, "context": 1000}}, {"slots": None}, {}]
+    found = run(tmp_path, f"{json.dumps(models)}.map(laptop.answerChoices)")
+    assert found == [[1, 2, 4], [1, 2], [1], [1, 2, 4], [1, 2, 4]]
+
+
+def test_the_menu_of_answers_says_if_they_share_the_context(tmp_path):
+    models = [{"context": 262144, "slots": {"count": 4, "context": 262144}}, {"slots": {"count": 4, "context": 131072}},
+              {"context": 262144, "slots": {"count": 2, "context": 131072}}, {"context": 262144, "slots": None},
+              {"context": 262144, "slots": {"count": 4, "context": 131072}}, {"context": 65536, "slots": {"count": 1, "context": 65536}}]
+    found = run(tmp_path, f"{json.dumps(models)}.map(laptop.answersHelp)")
+    assert found == [
+        "Answers at the same time. They share the context of 262k, so long chats may not fit together. The speed test shows if it is faster.",
+        "Answers at the same time. They share the context of 131k, so long chats may not fit together. The speed test shows if it is faster.",
+        # A server that was started with a part of the context for each answer.
+        "Answers at the same time. Each has its own context of 131k. The speed test shows if it is faster.",
+        "Answers at the same time. The speed test shows if it is faster.",
+        # Four answers of 131k do not fit in 262k, so they are not apart.
+        "Answers at the same time. They share the context of 131k, so long chats may not fit together. The speed test shows if it is faster.",
+        "Answers at the same time. This model makes one answer at a time.",
+    ]

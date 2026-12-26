@@ -893,6 +893,12 @@ app.include_router(setup_laptop_models_routes())
 from routes.laptop_pictures_routes import setup_laptop_pictures_routes
 app.include_router(setup_laptop_pictures_routes())
 
+from routes.laptop_speed_routes import setup_laptop_speed_routes, speed_test
+app.include_router(setup_laptop_speed_routes())
+# The laptop stays awake during a speed test, as it does for a thread that works.
+_threads_busy = project_thread_router.laptop_news.also_busy
+project_thread_router.laptop_news.also_busy = lambda: _threads_busy() or speed_test.is_running
+
 from routes.usage_storage_routes import default_usage, setup_usage_storage_routes
 local_usage = default_usage()
 app.include_router(setup_usage_storage_routes(local_usage, project_thread_router.runner))

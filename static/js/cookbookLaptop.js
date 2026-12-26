@@ -5,6 +5,7 @@ import uiModule from './ui.js?v=20260916largetoolscroll1';
 import { bindMenuDismiss } from './escMenuStack.js';
 import { topPortalZ } from './toolWindowZOrder.js';
 import { mountPictures } from './cookbookPictures.js';
+import { mountSpeed } from './cookbookSpeed.js';
 import { mountVoice } from './cookbookVoice.js';
 
 const API = '/api/laptop-models';
@@ -117,7 +118,7 @@ async function call(path = '', content = null) {
 
 async function ask(content) {
   if (content.action === 'update') checking = true;
-  if (content.model && content.action !== 'context') pending.set(content.model, { until: Date.now() + PENDING_MS, was: statusOf(content.model) });
+  if (content.model && !['context', 'answers'].includes(content.action)) pending.set(content.model, { until: Date.now() + PENDING_MS, was: statusOf(content.model) });
   render();
   try {
     state = await call('', content);
@@ -174,19 +175,21 @@ export function memoryOf({ slots, cache }) {
   return parts.join(' \u00B7 ');
 }
 
-function contextMenu(anchor) {
-  const model = state?.models.find((item) => item.id === anchor.dataset.model);
-  if (!model?.contexts?.length) return;
+// How many answers a model can make at the same time: 1, 2 and 4, as far as it has places for them.
+export function answerChoices(model) {
+  const places = model.slots?.count;
+  return [1, 2, 4].filter((number) => number === 1 || !places || number <= places);
+}
+
+// A menu under a button of a model, in which one row is the choice of now.
+function showMenu(anchor, rows, chosen, help, pick) {
   document.querySelector('.lm-context-menu')?._dismiss?.();
   const menu = document.createElement('div');
   menu.className = 'dropdown session-dropdown-menu projects-menu lm-context-menu';
   menu.setAttribute('role', 'menu');
-  const best = model.contexts.find((item) => item.fits);
-  const rows = [{ size: 0, name: 'Automatic', side: '', detail: `The longest that fits${best ? `, now ${tokens(best.size)}` : ''}` },
-    ...model.contexts.map((item) => ({ size: item.size, name: tokens(item.size), side: size(item.bytes) + (item.fits ? '' : ' \u00B7 too big now'), off: !item.fits }))];
-  menu.innerHTML = rows.map((row) => `<button type="button" role="menuitemradio" aria-checked="${row.size === (model.chosen || 0)}" class="dropdown-item-compact" data-size="${row.size}"${row.off ? ' disabled' : ''}>`
-    + `<span class="lm-context-row${row.size === (model.chosen || 0) ? ' is-chosen' : ''}"><span>${row.name}${row.detail ? `<small>${row.detail}</small>` : ''}</span><span>${row.side}</span></span></button>`).join('')
-    + '<p class="lm-help">Memory for the context, on top of the model. A long conversation reads slower.</p>';
+  menu.innerHTML = rows.map((row) => `<button type="button" role="menuitemradio" aria-checked="${row.value === chosen}" class="dropdown-item-compact" data-value="${row.value}"${row.off ? ' disabled' : ''}>`
+    + `<span class="lm-context-row${row.value === chosen ? ' is-chosen' : ''}"><span>${row.name}${row.detail ? `<small>${row.detail}</small>` : ''}</span><span>${row.side || ''}</span></span></button>`).join('')
+    + `<p class="lm-help">${help}</p>`;
   document.body.append(menu);
   menu.style.display = 'block';
   menu.style.position = 'fixed';
@@ -197,12 +200,38 @@ function contextMenu(anchor) {
   menu.style.top = `${at.bottom + 4 + menu.offsetHeight > window.innerHeight ? Math.max(4, at.top - menu.offsetHeight - 4) : at.bottom + 4}px`;
   const dismiss = bindMenuDismiss(menu, () => menu.remove(), (event) => !menu.contains(event.target));
   menu.addEventListener('click', (event) => {
-    const chosen = event.target.closest('[data-size]');
-    if (!chosen) return;
+    const picked = event.target.closest('[data-value]');
+    if (!picked) return;
     dismiss();
-    ask({ action: 'context', model: model.id, context: Number(chosen.dataset.size) });
+    pick(Number(picked.dataset.value));
   });
   menu.querySelector('.is-chosen')?.closest('button').focus();
+}
+
+function contextMenu(anchor) {
+  const model = state?.models.find((item) => item.id === anchor.dataset.model);
+  if (!model?.contexts?.length) return;
+  const best = model.contexts.find((item) => item.fits);
+  const rows = [{ value: 0, name: 'Automatic', detail: `The longest that fits${best ? `, now ${tokens(best.size)}` : ''}` },
+    ...model.contexts.map((item) => ({ value: item.size, name: tokens(item.size), side: size(item.bytes) + (item.fits ? '' : ' \u00B7 too big now'), off: !item.fits }))];
+  showMenu(anchor, rows, model.chosen || 0, 'Memory for the context, on top of the model. A long conversation reads slower.',
+    (context) => ask({ action: 'context', model: model.id, context }));
+}
+
+// What the menu of Answers says. llama.cpp gives the answers one context together, unless each got a part of the whole.
+export function answersHelp({ slots, context }) {
+  if (slots?.count === 1) return 'Answers at the same time. This model makes one answer at a time.';
+  const apart = slots && context >= slots.count * slots.context;
+  const room = !slots ? '' : apart ? `Each has its own context of ${tokens(slots.context)}. `
+    : `They share the context of ${tokens(slots.context)}, so long chats may not fit together. `;
+  return `Answers at the same time. ${room}The speed test shows if it is faster.`;
+}
+
+function answersMenu(anchor) {
+  const model = state?.models.find((item) => item.id === anchor.dataset.model);
+  if (!model) return;
+  const rows = answerChoices(model).map((number) => ({ value: number, name: String(number), detail: number === 1 ? 'One at a time, the others wait' : `${number} chats or threads at the same time` }));
+  showMenu(anchor, rows, model.answers || 1, answersHelp(model), (answers) => ask({ action: 'answers', model: model.id, answers }));
 }
 
 function modelRow(model) {
@@ -240,8 +269,10 @@ function modelRow(model) {
   }
   const context = contextOf(model);
   let again = '';
+  const pill = (action, name, value) => button(action, `<span class="lm-soft">${name}</span> ${value} <span class="lm-soft" aria-hidden="true">\u2304</span>`, id, ' aria-haspopup="menu"');
   if (context) {
-    buttons = button('context-menu', `<span class="lm-soft">Context</span> ${context.label} <span class="lm-soft" aria-hidden="true">\u2304</span>`, id, ' aria-haspopup="menu"') + buttons;
+    // A model that is not there yet has no Context, and then Answers is not for it either.
+    buttons = pill('context-menu', 'Context', context.label) + pill('answers-menu', 'Answers', model.answers || 1) + buttons;
     if (context.note) again = `<span class="lm-again lm-meta"><span>${context.note}</span>${context.again ? button('reload', 'Load again', id) : ''}</span>`;
   }
   const got = memoryOf(model);
@@ -381,9 +412,9 @@ async function click(event) {
     const sure = await uiModule.styledConfirm(`Delete ${model}? This removes it from the disk of this laptop.`, { confirmText: 'Delete', danger: true });
     if (!sure) return;
   }
-  if (action === 'context-menu') {
+  if (action === 'context-menu' || action === 'answers-menu') {
     event.stopPropagation();
-    return contextMenu(target);
+    return action === 'context-menu' ? contextMenu(target) : answersMenu(target);
   }
   if (action === 'install-choice') return installChoice(target);
   if (action === 'versions') return showVersions(target.dataset.repo);
@@ -491,12 +522,13 @@ export function mountLaptop(cookbookBody, startScan) {
   const group = document.createElement('div');
   group.className = 'cookbook-group hidden';
   group.dataset.backendGroup = 'Laptop';
-  group.innerHTML = '<div id="laptop-models" class="lm-cards"><p class="lm-help">Looking at the laptop...</p></div><div id="laptop-voice"></div><div id="laptop-pictures"></div>'
+  group.innerHTML = '<div id="laptop-models" class="lm-cards"><p class="lm-help">Looking at the laptop...</p></div><div id="laptop-speed" class="lm-cards"></div><div id="laptop-voice"></div><div id="laptop-pictures"></div>'
     + '<div class="admin-card"><div class="lm-head"><h2>Add a model</h2></div>'
     + '<p class="memory-desc doclib-desc" style="margin-top:6px;">Paste a Hugging Face link, or pick a model in the Download tab.</p>'
     + '<form class="lm-add"><input type="text" class="cookbook-field-input" id="laptop-repo" aria-label="Hugging Face model" placeholder="org/model-name or Hugging Face link"><button class="cookbook-btn">Show versions</button></form>'
     + '<div id="laptop-versions" class="lm-versions"></div></div>';
   body.append(group);
+  mountSpeed(group.querySelector('#laptop-speed'), { laptop: () => state });
   mountVoice(group.querySelector('#laptop-voice'), { size });
   mountPictures(group.querySelector('#laptop-pictures'), { size, timeLeft });
   group.addEventListener('click', click);

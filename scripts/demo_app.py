@@ -164,13 +164,26 @@ def keep_laptop(folder: str) -> None:
                 "cache": None, "slots": None, "run": False, "repo": "demo/models", "progress": None, **fields}
 
     state = {"server": "running", "error": "", "notice": "", "build": "demo", "engine": None, "port": 9, "gpu_use": None, "free_bytes": 500 << 30,
-             "room_bytes": 60 << 30, "found": [], "models": [
+             "room_bytes": 60 << 30, "found": [], "screen": "on", "power": "mains", "models": [
                  model("Demo-35B-A3B-UD-Q6_K_XL", "loaded", slots={"count": 4, "context": 262144}, cache={"mb": 8192, "checkpoints": 32, "most": True}),
                  model("Small-4B-IT-Q8_0", "sleeping", context=131072, size=4 << 30, memory=6 << 30, least=5 << 30, slots={"count": 4, "context": 131072},
                        cache={"mb": 2048, "checkpoints": 8, "most": False}),
                  model("Other-9B-IT-Q4_K_M", "ready", size=6 << 30, memory=9 << 30, least=7 << 30)]}
     path = os.path.join(folder, "data", "laptop-models", "state.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    def speed_test(name: str, ago: int, short: float, long: float, both: tuple[float, float, float]) -> dict:
+        """A speed test of some minutes ago, for the card Speed test."""
+        rows = [{"length": length, "target": tokens, "tokens": tokens + 3, "read": read, "write": write, "one_note": "", "two_note": "",
+                 "two": {"read": [read / 2, read / 2], "write": [two, two]}}
+                for (length, tokens, read), write, two in zip((("short", 2000, 1520.0), ("medium", 30000, 1490.0), ("long", 100000, 1450.0)),
+                                                             (short, (short + long) / 2, long), both)]
+        return {"id": name, "time": round(time.time()) - 60 * ago, "model": name, "quant": name.split("-", 3)[-1], "build": "demo",
+                "context": 262144, "screen": "on", "power": "mains", "counts": True, "broke": False, "rows": rows}
+
+    with open(os.path.join(os.path.dirname(path), "speed-tests.json"), "w", encoding="utf-8") as file:
+        json.dump({"tests": [speed_test("Demo-35B-A3B-UD-Q6_K_XL", 5, 47.0, 38.0, (29.0, 26.0, 12.0)),
+                             speed_test("Demo-35B-A3B-UD-IQ4_XS", 19, 86.0, 71.0, (51.0, 46.0, 22.0))]}, file)
 
     def write() -> None:
         while os.path.isdir(os.path.dirname(path)):

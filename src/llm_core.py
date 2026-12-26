@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from fastapi import HTTPException
 from typing import Callable, Optional, Dict, List, Tuple
 from src.model_context import get_context_length, DEFAULT_CONTEXT, is_local_endpoint
-from src import model_effort
+from src import local_answers, model_effort
 from src.model_profiles import is_odysseus_merged_tools_model
 from urllib.parse import urlparse
 
@@ -40,7 +40,7 @@ def _is_managed_stream_endpoint(url: str) -> bool:
     except ValueError:
         return False
 
-_LOCAL_MODEL_LOCKS: Dict[str, asyncio.Lock] = {}
+_LOCAL_MODEL_LOCKS: Dict[str, local_answers.Gate] = {}
 _LOCAL_MODEL_WAITING_FOREGROUND: Dict[str, int] = {}
 _LOCAL_MODEL_CURRENT: Dict[str, Dict[str, object]] = {}
 
@@ -126,13 +126,17 @@ async def _local_model_slot(target_url: str, model: str, workload: Optional[str]
     API accepts multiple requests. Letting scheduled email/tasks and foreground
     chat hit that pipe together creates the user-visible "streams crossed" and
     "prompt waited behind a task" failure mode. Cloud providers are left alone.
+
+    A model on the laptop can be set to make more answers at once, see
+    src/local_answers.py. Without that choice it stays one at a time.
     """
     if not _local_model_gate_enabled() or not is_local_endpoint(target_url):
         yield
         return
 
     gate_key = _local_model_gate_key(target_url)
-    gate_lock = _LOCAL_MODEL_LOCKS.setdefault(gate_key, asyncio.Lock())
+    gate_lock = _LOCAL_MODEL_LOCKS.setdefault(gate_key, local_answers.Gate())
+    at_once = local_answers.limit(gate_key, model)
     kind = _gate_workload(workload)
     current_task = asyncio.current_task()
     if kind == "foreground":
@@ -163,7 +167,7 @@ async def _local_model_slot(target_url: str, model: str, workload: Optional[str]
 
     acquired = False
     try:
-        await gate_lock.acquire()
+        await gate_lock.acquire(at_once)
         acquired = True
         if kind == "foreground":
             _LOCAL_MODEL_WAITING_FOREGROUND[gate_key] = max(
@@ -186,7 +190,7 @@ async def _local_model_slot(target_url: str, model: str, workload: Optional[str]
             owner = _LOCAL_MODEL_CURRENT.get(gate_key, {}).get("task")
             if owner is current_task:
                 _LOCAL_MODEL_CURRENT.pop(gate_key, None)
-            gate_lock.release()
+            gate_lock.release(at_once)
 
 class LLMConfig:
     """Configuration constants for LLM operations."""
