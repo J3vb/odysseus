@@ -584,6 +584,80 @@ async def test_changes_on_github_are_noticed(world):
     assert again["branch"] != chat["branch"] and (again["pr_state"], again["pr_number"]) == ("testing", 3)
 
 
+def update_branch(github, tmp_path, branch, way):
+    """The button "Update branch" on GitHub. It merges the newest custom into the branch, or puts the work on top of it."""
+    other = tmp_path / f"update-{way}"
+    git(tmp_path, "clone", "-q", "-b", branch, github.folder, str(other))
+    git(other, way, "-q", "origin/custom")
+    git(other, "push", "-q", "--force", "origin", branch)
+
+
+@pytest.mark.parametrize("was_stuck", [False, True])
+@pytest.mark.parametrize("way", ["merge", "rebase"])
+async def test_a_branch_that_github_brought_up_to_date_goes_on(world, tmp_path, way, was_stuck):
+    runner, _, fake, github, _ = world
+    project = await linked(world, auto=False)
+    chat = await look(world, await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n")))
+    on_github(github, tmp_path, "news.txt")
+    update_branch(github, tmp_path, chat["branch"], way)
+    if was_stuck:
+        runner.store.update_chat(chat["id"], pr_state="blocked", pr_note="Someone else changed this branch on GitHub.")
+        await runner.pulls.retry(project, chat["id"])
+        chat = runner.store.get_chat(chat["id"])
+    else:
+        chat = await look(world, chat)
+    assert chat["pr_state"] == "testing" and chat["pr_head"] == chat["head_commit"] == github.head(chat["branch"])
+    assert [item["path"] for item in (await runner.changes(chat))["files"]] == ["a.txt"]
+
+    fake.script["thread"] += [[call("write_file", path="a.txt", content="2\n")], [{"delta": "Ok"}]]
+    runner.send(chat["id"], "make it 2")
+    await settle(runner)
+    chat = await look(world, chat)
+    assert chat["pr_state"] == "green"
+    assert await runner.merge(project, chat["id"], chat["head_commit"])
+    assert git(github.folder, "show", "custom:a.txt") == "2" and git(github.folder, "show", "custom:news.txt") == "new"
+
+
+async def test_github_can_bring_a_branch_up_to_date_while_the_thread_works(world, tmp_path):
+    runner, _, fake, github, repo = world
+    project = await linked(world)
+    chat = await work(world, project, "Second", call("edit_file", path="app.py", old_text="two", new_text="second"))
+    on_github(github, tmp_path, "old.txt", "news\n")
+    update_branch(github, tmp_path, chat["branch"], "merge")
+    fake.script["thread"] += [[call("write_file", path="old.txt", content="mine\n")], [{"delta": "Ok"}]]
+    runner.send(chat["id"], "and the old file")
+    await settle(runner)
+    chat = runner.store.get_chat(chat["id"])
+    assert chat["pr_state"] == "conflict" and "old.txt" in chat["pr_note"]
+    fake.script["thread"] += [[call("write_file", path="old.txt", content="news and mine\n")], [{"delta": "Ok"}]]
+    await runner.pulls.retry(project, chat["id"])
+    await settle(runner)
+    assert (await look(world, chat))["pr_state"] == "merged"
+    assert (repo / "old.txt").read_text() == "news and mine\n" and "second" in (repo / "app.py").read_text()
+
+
+async def test_work_of_someone_else_on_the_branch_is_never_undone(world, tmp_path):
+    runner, _, _, github, repo = world
+    project = await linked(world, auto=False)
+    chat = await look(world, await work(world, project, "Make a", call("write_file", path="a.txt", content="1\n")))
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", "-b", chat["branch"], github.folder, str(other))
+    own_commit(other, "b.txt")
+    git(other, "push", "-q", "origin", chat["branch"])
+    theirs = github.head(chat["branch"])
+    chat = await look(world, chat)
+    for _ in range(2):
+        assert chat["pr_state"] == "blocked" and "Someone else" in chat["pr_note"]
+        await runner.pulls.retry(project, chat["id"])
+        chat = await look(world, chat)
+    assert github.head(chat["branch"]) == theirs
+    # The way out is on GitHub, so that is still followed.
+    assert [item["id"] for item in runner.store.watched_pulls()] == [chat["id"]]
+    github.connect(KEY, "me/code").merge(1, theirs, "by hand")
+    chat = await look(world, chat)
+    assert chat["pr_state"] == "merged" and (repo / "b.txt").exists() and not runner.store.watched_pulls()
+
+
 async def test_no_tests_on_github_asks_the_user(world):
     runner, _, _, github, _ = world
     project = await linked(world)

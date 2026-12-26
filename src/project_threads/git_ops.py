@@ -31,6 +31,7 @@ _FORCED = (
     "-c", "commit.gpgsign=false",
     "-c", "merge.verifySignatures=false",
     "-c", "gc.auto=0",
+    "-c", "core.quotepath=false",
 )
 # For the calls that sign in to GitHub: nothing in a repository may send the key elsewhere.
 _NETWORK = (
@@ -329,10 +330,11 @@ class Git:
 
     def changed_files(self, clone: str, base_commit: str, head: str) -> list[dict]:
         files = []
-        for line in self.out(clone, "diff", "--no-ext-diff", "--no-renames", "--numstat",
-                             base_commit, head).splitlines():
-            added, removed, name = line.split("\t", 2)
-            files.append({"path": name, "added": added, "removed": removed})
+        for line in self.out(clone, "diff", "--no-ext-diff", "--no-renames", "--numstat", "-z",
+                             base_commit, head).split("\0"):
+            if line:
+                added, removed, name = line.split("\t", 2)
+                files.append({"path": name, "added": added, "removed": removed})
         return files
 
     def count_changes(self, clone: str, base_commit: str, head: str) -> str:
@@ -352,8 +354,8 @@ class Git:
 
     def deleted_files(self, clone: str, base_commit: str, head: str) -> list[str]:
         """Files that are gone. A file that only got another name does not count."""
-        return self.out(clone, "diff", "--no-ext-diff", "-M", "--diff-filter=D", "--name-only",
-                        base_commit, head).splitlines()
+        names = self.out(clone, "diff", "--no-ext-diff", "-M", "--diff-filter=D", "--name-only", "-z", base_commit, head)
+        return [name for name in names.split("\0") if name]
 
     def changed_names(self, clone: str, base_commit: str, head: str) -> list[str]:
         """Every path that differs, with the old and the new name of a file that moved."""
@@ -368,8 +370,8 @@ class Git:
         """The new lines of every changed file."""
         result: dict[str, list[str]] = {}
         name, in_text = "", False
-        for line in self.run(clone, "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv",
-                             "--no-renames", "--text", "-U0", base_commit, head).stdout.split("\n"):
+        for line in self.run(clone, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "-U0",
+                             base_commit, head).stdout.split("\n"):
             if line.startswith("diff --git "):
                 in_text = False
             elif line.startswith("@@"):
@@ -413,6 +415,15 @@ class Git:
 
     def is_ancestor(self, folder: str, older: str, newer: str) -> bool:
         return self.run(folder, "merge-base", "--is-ancestor", older, newer, ok_codes=(0, 1)).returncode == 0
+
+    def updated_to(self, clone: str, own: str, found: str, base: str) -> str:
+        """The commit of the base branch that GitHub brought into the work of a thread, or '' when there is anything else in found."""
+        start = self.run(clone, "merge-base", found, base, ok_codes=(0, 1)).stdout.strip()
+        try:
+            is_same = start and self._merged_tree(clone, own, start) == self.out(clone, "rev-parse", f"{found}^{{tree}}")
+        except MergeConflict:
+            return ""
+        return start if is_same else ""
 
     def squash(self, clone: str, branch: str, start: str, sent: str, message: str) -> str:
         """Turn all steps that GitHub does not have yet into one commit, so nothing half done becomes public.

@@ -394,7 +394,7 @@ class FileTools:
             raise ToolError("old_text and new_text must be text, and old_text cannot be empty")
         content = self._read(full, relative)
         if "\r\n" in content and "\r\n" not in old_text:
-            old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\n", "\r\n")
+            old_text, new_text = old_text.replace("\n", "\r\n"), new_text.replace("\r\n", "\n").replace("\n", "\r\n")
         found = content.count(old_text)
         if found != 1:
             help_text = self._explain(content, old_text, found) if self._explain else ""

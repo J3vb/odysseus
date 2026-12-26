@@ -18,6 +18,13 @@ class MakersBranch(GithubError):
     """The branch of a fork that follows the original repository."""
 
 
+class ChangedThere(GitError):
+    """Someone else put work on the branch of a thread."""
+
+    def __init__(self) -> None:
+        super().__init__("Someone else changed this branch on GitHub. Look at it and merge it there.")
+
+
 class Busy(RuntimeError):
     pass
 
@@ -61,9 +68,11 @@ def _names(checks: list[dict]) -> str:
 
 
 def _problem(exc: Exception) -> str:
-    """The problems that the user can solve with a button."""
+    """The problems that the user can solve, with a button or on GitHub."""
     if isinstance(exc, OutOfStep):
         return "folder"
+    if isinstance(exc, ChangedThere):
+        return "changed"
     return "login" if getattr(exc, "status", 0) == 401 else ""
 
 
@@ -230,16 +239,24 @@ class PullRequests:
                            "Ask the thread to take it out.")
 
         sent = await asyncio.to_thread(github.branch_head, chat["branch"])
-        if sent and not await asyncio.to_thread(git.has_commit, clone, sent):
-            raise GitError("Someone else changed this branch on GitHub.")
+        if sent and sent != chat["pr_head"] and not (
+                await asyncio.to_thread(git.has_commit, clone, sent)
+                and await asyncio.to_thread(git.is_ancestor, clone, sent, chat["head_commit"])):
+            try:
+                chat, sent = await self._take_update(project, chat, github, base_head)
+            except MergeConflict as exc:
+                self._set(chat, pr_state="conflict", pr_turn=0, pr_note=f"The same lines changed in {', '.join(exc.files)}")
+                return
         commit = await asyncio.to_thread(git.squash, clone, chat["branch"], chat["base_commit"], sent, chat["title"])
         self._store.update_chat(chat["id"], head_commit=commit)
         is_open = chat["pr_number"] and chat["pr_state"] != "closed"
         if commit == sent and is_open:
-            if chat["pr_state"] == "red":
-                self._set(chat, pr_state="failed", pr_note="The tests are still red and the thread changed nothing.")
-            elif chat["pr_state"] == "blocked":
+            if chat["pr_state"] == "blocked":
                 self._tested_again(chat, commit)
+            elif commit != chat["pr_head"]:
+                self._tested_again(chat, commit, pr_approved=chat["pr_approved"])
+            elif chat["pr_state"] == "red":
+                self._set(chat, pr_state="failed", pr_note="The tests are still red and the thread changed nothing.")
             return
         if commit != sent:
             await asyncio.to_thread(git.push_commit, clone, github.git_url, config, commit, chat["branch"])
@@ -250,6 +267,20 @@ class PullRequests:
             number = pull["number"]
         self._set(chat, pr_number=number)
         self._tested_again(chat, commit)
+
+    async def _take_update(self, project: dict, chat: dict, github: Github, base_head: str) -> tuple[dict, str]:
+        """GitHub has a button that brings a pull request up to date with its base branch. Take that over, but never the work of
+        someone else. Returns the thread and the commit that GitHub has."""
+        git, clone = self._git, self._runner.clone_path(chat)
+        found = await asyncio.to_thread(git.fetch_commit, clone, github.git_url, github.git_config(), chat["branch"])
+        start = await asyncio.to_thread(git.updated_to, clone, chat["pr_head"], found, base_head) if chat["pr_head"] else ""
+        if not start:
+            raise ChangedThere()
+        if not await asyncio.to_thread(git.is_ancestor, clone, start, chat["head_commit"]):
+            commit = await asyncio.to_thread(
+                git.add_base, clone, chat["branch"], start, f"Merge {project['base_branch']} into {chat['branch']}")
+            chat = await self._moved(chat, start, commit)
+        return chat, found
 
     async def _moved(self, chat: dict, base_head: str, commit: str) -> dict:
         count = await asyncio.to_thread(self._git.count_changes, self._runner.clone_path(chat), base_head, commit)
@@ -299,12 +330,15 @@ class PullRequests:
         if pull["state"] == "closed":
             self._set(chat, pr_state="closed", pr_turn=0, pr_note="Closed on GitHub. The work is kept here.")
             return
-        if pull["head"]["sha"] != chat["pr_head"]:
-            if time.time() - chat["pr_since"] > START_WAIT_S:
-                self._set(chat, pr_state="blocked", pr_turn=0, pr_note="Someone else changed this branch on GitHub.")
-            return
         if chat["head_commit"] != chat["pr_head"]:
             return  # the thread stopped halfway, so GitHub does not have all of its work
+        if pull["head"]["sha"] != chat["pr_head"]:
+            if chat["pr_state"] != "blocked" and time.time() - chat["pr_since"] > START_WAIT_S:
+                try:
+                    await self._publish(project, chat)
+                except ChangedThere as exc:
+                    self._set(chat, pr_state="blocked", pr_turn=0, pr_note=str(exc), pr_problem=_problem(exc))
+            return
         if await self._listen(chat, github, pull):
             return
         if len(self._jobs) > 500:

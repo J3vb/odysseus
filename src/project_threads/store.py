@@ -724,12 +724,13 @@ class Store:
                        "pr_failure = '', pr_tries = 0, pr_turn = 0, pr_approved = 0 WHERE project_id = ? AND folder = ?", (project_id, folder))
 
     def watched_pulls(self) -> list[dict]:
-        """Threads with a pull request to look at, oldest first."""
+        """Threads with a pull request to look at, oldest first. One that someone else changed can be merged on GitHub."""
         with self._db() as db:
             rows = db.execute(
                 "SELECT c.* FROM chats c JOIN projects p ON p.id = c.project_id LEFT JOIN folders f ON f.id = c.folder "
                 "WHERE CASE c.folder WHEN '' THEN p.github_repo ELSE f.github_repo END != '' AND p.archived_at = 0 "
-                f"AND c.pr_number > 0 AND c.pr_state IN ({', '.join('?' * len(WATCHED))}) ORDER BY c.pr_number",
+                f"AND c.pr_number > 0 AND (c.pr_state IN ({', '.join('?' * len(WATCHED))}) OR c.pr_problem = 'changed') "
+                "ORDER BY c.pr_number",
                 WATCHED).fetchall()
         return [dict(row) for row in rows]
 

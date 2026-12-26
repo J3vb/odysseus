@@ -142,6 +142,13 @@ def test_edit_needs_one_match_and_keeps_line_endings(tools, repo):
     assert (repo / "w.txt").read_bytes() == b"x\r\nb\r\na\r\n"
 
 
+@pytest.mark.parametrize("old_text", ["b", "b\r\na"])
+def test_an_edit_with_windows_line_endings_does_not_double_them(tools, repo, old_text):
+    (repo / "w.txt").write_bytes(b"b\r\na\r\n")
+    tools.call("edit_file", {"path": "w.txt", "old_text": old_text, "new_text": old_text + "\r\nc"})
+    assert (repo / "w.txt").read_bytes() == old_text.encode() + b"\r\nc" + b"b\r\na\r\n"[len(old_text):]
+
+
 def test_read_only_tools_have_no_write(repo, tmp_path):
     reader = FileTools(str(repo), Git(str(tmp_path / "g")), writable=False)
     with pytest.raises(ToolError, match="does not exist"):
@@ -598,6 +605,19 @@ async def test_a_model_that_keeps_repeating_itself_stops_and_can_go_on(setup):
     runner.send(chat["id"], "continue")
     await settle(runner)
     assert runner.store.get_chat(chat["id"])["status"] == "done"
+
+
+async def test_a_model_that_goes_away_after_repeating_itself_is_waited_for(setup, monkeypatch):
+    runner, project, fake = setup
+
+    async def no_wait(chat, tries):
+        return None
+
+    monkeypatch.setattr(runner, "_wait_for_model", no_wait)
+    fake.script["thread"] = [looped(), [{"error": "Network error", "status": 503}], [{"delta": "Done"}]]
+    chat = runner.start_thread(project, "Research", "look it up")
+    await settle(runner)
+    assert (runner.store.get_chat(chat["id"])["status"], len(fake.requests)) == ("done", 3)
 
 
 PLAN = [{"text": "Look at  the code", "status": "completed"}, {"text": "Change it", "status": "in progress"}, "Explain it"]
@@ -1217,6 +1237,23 @@ def merge_setup(repo, tmp_path):
         handle.write("one\nTWO\nthree\n")
     head = tool.commit_all(clone, "change")
     return tool, clone, start, head
+
+
+def test_a_name_with_an_accent_is_shown_as_it_is(repo, tmp_path):
+    work, start, name = Git(str(tmp_path / "g")), git(repo, "rev-parse", "HEAD"), "café één.txt"
+    for branch in ("one", "two"):
+        git(repo, "checkout", "-q", "-b", branch, start)
+        (repo / name).write_text(f"{branch}\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", branch)
+    changes = work.changes(str(repo), start)
+    assert [item["path"] for item in changes["files"]] == [name] and f"+++ b/{name}" in changes["diff"]
+    with pytest.raises(MergeConflict) as conflict:
+        work.add_base(str(repo), "two", git(repo, "rev-parse", "one"), "x")
+    assert conflict.value.files == [name]
+    git(repo, "rm", "-q", name)
+    git(repo, "commit", "-qm", "gone")
+    assert work.deleted_files(str(repo), changes["head_commit"], "HEAD") == [name]
 
 
 def test_merge_conflict_changes_nothing(merge_setup, repo):
