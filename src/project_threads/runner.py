@@ -34,7 +34,7 @@ from .models import free_stream
 from .news import FROM as NEWS, ThreadNews
 from .own_settings import KIND as SETTING, SCHEMAS as SETTING_TOOLS, OwnSettings, prompt as settings_prompt
 from .schedules import Schedules
-from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store
+from .store import ACTIVE_STATUSES, ASKING, OPEN_STATUSES, WAITING, Store, hide_keys
 from .threads_view import plan_of
 from .tools import (ASK_TOOLS, READ_TOOLS, SHOW_TOOLS, STEP_TOOLS, WRITE_TOOLS, FileTools, ToolError, _cut,
                     clean_question, clean_steps, clean_suggestions, main_tools, parse_arguments, suggestions_text)
@@ -722,6 +722,7 @@ class Runner:
 
     def _finish(self, chat: dict, status: str, text: str = "") -> None:
         failed = status in ("error", "stopped")
+        text = self.without_keys(chat, text)
         self.store.update_chat(chat["id"], status=status, restarts=0, error=text if failed else "",
                                summary=" ".join(re.sub(r"[`*#]", "", text).split())[:_SUMMARY_CHARS])
         self.store.log(chat["project_id"], chat["id"], status, ok=status != "error", text=_short(text))
@@ -730,6 +731,10 @@ class Runner:
             self.report(chat, status, f"{text}\n\n{pull}" if pull else text)
         elif failed:
             self.messages.give(chat["id"], f"No answer, the chat stopped: {text}", start=not self._closing)
+
+    def without_keys(self, chat: dict, text: str) -> str:
+        """What the main chat reads of a thread that can know a key of the user. The main chat has internet."""
+        return hide_keys(text, self.store.known_secrets) if self.store.get_chat(chat["id"])["home_since"] else text
 
     @staticmethod
     def _pull_text(chat: dict) -> str:
@@ -1371,7 +1376,7 @@ class Runner:
         if name == "list_threads":
             folders = self.store.code_folders(project, also_removed=True)
             where = {folder["folder"]: f"in {name}" for name, folder in code_folders.named(folders).items()} if len(folders) > 1 else {}
-            return threads_view.overview(self, project["id"], where, arguments.get("text"))
+            return hide_keys(threads_view.overview(self, project["id"], where, arguments.get("text")), self.store.known_secrets)
         if name == git_view.TOOL:
             return await asyncio.to_thread(self._look_in_git(project, arguments).read, arguments)
         if name == "read_thread":
@@ -1381,11 +1386,12 @@ class Runner:
             answer = next((message["content"] for message in reversed(messages)
                            if message["role"] == "assistant" and message["content"]), "[no answer yet]")
             files = (await self.changes(chat))["files"]
-            return (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\n"
+            shown = (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\n"
                     f"{self._pull_text(chat)}\nTask: {task[:4000]}\n"
                     f"Last answer: {answer[:6000]}\n"
                     + "".join(f"Step: {step['text']}, {step['status']}\n" for step in plan_of(messages)) + "Changed files: "
                     + (", ".join(item["path"] for item in files) or "none"))
+            return self.without_keys(chat, shown)
         if name == "update_overview":
             overview = text("overview")
             if len(overview) > MAX_OVERVIEW_CHARS:
