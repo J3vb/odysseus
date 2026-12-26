@@ -11,7 +11,7 @@ from tests.test_project_voice_js import run
 SOURCE = Path(__file__).resolve().parents[1] / "static" / "js" / "dashboard.js"
 # What the page takes from its other files.
 AROUND = """
-const MODULES = [], CLAUDE_SOURCE = {}, REFRESH_MS = 0;
+const MODULES = [], CLAUDE_SOURCE = {}, CREDIT_SOURCE = {}, REFRESH_MS = 0;
 const many = (count, one, more) => `${count} ${count === 1 ? one : more}`;
 const whyReady = pull => `why ${pull}`;
 const capital = text => text[0].toUpperCase() + text.slice(1), withCode = text => text;

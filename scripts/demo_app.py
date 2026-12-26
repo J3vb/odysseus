@@ -107,6 +107,11 @@ def add_sample_data(folder: str) -> None:
         # Nothing listens on this address, so nothing answers either.
         db.add(ModelEndpoint(id="demo", name="Demo server", base_url="http://127.0.0.1:9/v1", is_enabled=True, endpoint_kind="local",
                              cached_models=json.dumps([MODEL]), model_refresh_mode="disabled"))
+        # The Claude subscription row, so Settings, Add Models has its Usage button and the API credit block.
+        # A subscription row is only visible to its owner, so it gets the test user.
+        db.add(ModelEndpoint(id="claude-demo", name="Claude Subscription", base_url="https://claude-code.invalid/v1",
+                             is_enabled=True, endpoint_kind="api", model_type="llm", supports_tools=False, owner=USER,
+                             cached_models=json.dumps(["claude-opus"]), model_refresh_mode="disabled"))
         db.commit()
     repo = os.path.join(folder, "code")
     os.makedirs(repo)
@@ -288,6 +293,15 @@ def serve(folder: str, port: int) -> None:
     dotenv.load_dotenv = lambda *args, **kwargs: False  # .env of a real Odysseus next to this code holds keys and addresses
     add_sample_data(folder)
     keep_laptop(folder)
+    # The API credit with sample numbers, so both places have something to show without the internet.
+    # With a reference date and a starting balance, like the real use: $191.81 on the 26th.
+    from src.parameters import save_parameter
+
+    save_parameter("CLAUDE_CREDIT_ADMIN_KEY", "sk-ant-DEMO")
+    save_parameter("CLAUDE_CREDIT_SINCE", "2026-12-20T00:00:00+01:00")
+    import routes.claude_credit_routes as credit_routes
+
+    credit_routes._cost_since = lambda key, anchor, now=None: {"amount": 0.0, "currency": "USD", "refreshed_at": None}
     import uvicorn
 
     from app import app

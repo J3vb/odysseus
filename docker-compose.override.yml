@@ -188,6 +188,9 @@ services:
       - ./static/js/chatRenderer.js:/app/static/js/chatRenderer.js:ro
       - ./static/js/chatgptSubscriptionUsage.js:/app/static/js/chatgptSubscriptionUsage.js:ro
       - ./static/js/claudeSubscription.js:/app/static/js/claudeSubscription.js:ro
+      - ./static/js/claudeCredit.js:/app/static/js/claudeCredit.js:ro
+      - ./static/js/dashboardCredit.js:/app/static/js/dashboardCredit.js:ro
+      - ./routes/claude_credit_routes.py:/app/routes/claude_credit_routes.py:ro
       - ./static/js/providerDeviceFlow.js:/app/static/js/providerDeviceFlow.js:ro
       - ./static/js/providers.js:/app/static/js/providers.js:ro
 

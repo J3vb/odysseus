@@ -798,6 +798,10 @@ app.include_router(setup_chatgpt_subscription_routes())
 from routes.claude_subscription_routes import setup_claude_subscription_routes
 app.include_router(setup_claude_subscription_routes(lambda: odysseus_updates.act("check")))
 
+# The Anthropic API credit: an estimate from the Usage and Cost Analytics API
+from routes.claude_credit_routes import setup_claude_credit_routes
+app.include_router(setup_claude_credit_routes())
+
 # TTS
 from routes.tts_routes import setup_tts_routes
 app.include_router(setup_tts_routes(tts_service))
