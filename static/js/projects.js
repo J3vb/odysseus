@@ -374,15 +374,44 @@ function stateText(chat) {
   return needsPull(chat) ? 'not on GitHub yet' : 'ready to merge';
 }
 
-export function markdown(text) {
-  const holder = document.createElement('template');
-  holder.innerHTML = markdownModule.mdToHtml(text);
-  // The model writes this text. An image address in it would be loaded without a click.
-  for (const image of holder.content.querySelectorAll('img')) {
+// The model writes this text. Nothing in it may make the browser fetch an address by itself, because such an address can
+// carry a key to someone else without a click. So everything that can load something goes out. A link stays a link.
+const LOADS = 'input, video, audio, source, track, picture, embed, object, portal, fencedframe, model, link, meta, base, '
+  + 'form, frame, frameset, applet, bgsound, style, script';
+const ADDRESSES = new Set(['src', 'srcset', 'poster', 'background', 'ping', 'lowsrc', 'dynsrc', 'data', 'action',
+  'formaction', 'manifest', 'icon', 'imagesrcset', 'xlink:href']);
+// Styles as markdown.js writes them itself: plain words and numbers. No address fits in these, also not in pieces.
+const PLAIN_STYLE = /^(?:\s*[a-z-]+\s*:(?:[\w\s.,%#-]|var\(--[\w-]+\))*(?:;|$))*\s*$/i;
+const EMOJI_STYLE = /^--em:url\('\/api\/emoji\/[0-9a-f-]+\.svg'\)$/;
+// The drawing that markdown.js makes of an svg. It brings rules of its own that let nothing load.
+const OWN_DRAWING = 'iframe.chat-svg-preview[sandbox=""]:not([src])';
+const DRAWING_RULES = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'none';";
+
+export function withoutLoading(root) {
+  for (const image of root.querySelectorAll('img')) {
     image.replaceWith(h('a', { href: image.getAttribute('src'), target: '_blank', rel: 'noopener noreferrer' },
       image.alt || image.getAttribute('src')));
   }
-  return h('div', { class: 'projects-text' }, holder.content);
+  for (const node of root.querySelectorAll(LOADS)) node.remove();
+  for (const node of root.querySelectorAll('*')) {
+    const isDrawing = node.matches(OWN_DRAWING) && (node.getAttribute('srcdoc') || '').split('<body>')[0].includes(DRAWING_RULES);
+    if (node.tagName === 'IFRAME' && !isDrawing) {
+      node.remove();
+      continue;
+    }
+    for (const { name, value } of [...node.attributes]) {
+      const key = name.toLowerCase();
+      if (ADDRESSES.has(key) || key.startsWith('on') || (key === 'srcdoc' && !isDrawing) || (key === 'href' && node.tagName !== 'A')
+        || (key === 'style' && !PLAIN_STYLE.test(value) && !EMOJI_STYLE.test(value))) node.removeAttribute(name);
+    }
+  }
+  return root;
+}
+
+export function markdown(text) {
+  const holder = document.createElement('template');
+  holder.innerHTML = markdownModule.mdToHtml(text);
+  return h('div', { class: 'projects-text' }, withoutLoading(holder.content));
 }
 
 // ── Pictures that the user sends ──
