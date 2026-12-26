@@ -15,3 +15,5 @@ This is a fork of Odysseus. Work goes into the branch `custom`.
   `python3 scripts/demo_app.py --help` tells about the other steps. What your change needs and is not in the sample data, add
   in `add_sample_data`. Look at the picture yourself with `look_at_picture` when you have that tool, and repair what is
   not right. Then show it with `show_file` and remove the file after that.
+  The tool `check_page` is not for this code: the page of Odysseus needs a test user and sample data, and only this
+  script gives them.

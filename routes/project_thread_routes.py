@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
 from src.constants import DATA_DIR, PROJECT_THREADS_DIR
-from src.project_threads import basis, code_folders, commands, done_check, exam_view, home, library, memory, models, normal_chat, schedules, timing
+from src.project_threads import basis, code_folders, commands, done_check, exam_view, home, library, memory, models, normal_chat, page_check, schedules, timing
 from src.project_threads.exam import MAX_ROUNDS, ROUNDS
 from src.project_threads.exam_runner import Exam
 from src.project_threads.git_ops import Git, GitError, MergeConflict
@@ -109,6 +109,11 @@ class CommandRules(BaseModel):
     home: Optional[bool] = None
     always: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
     never: Optional[list[str]] = Field(default=None, max_length=commands.MAX_RULES)
+
+
+class PageSettings(BaseModel):
+    command: str = Field(default="", max_length=page_check.MAX_COMMAND_CHARS)
+    address: str = Field(default="", max_length=page_check.MAX_ADDRESS_CHARS)
 
 
 class HomeAddress(BaseModel):
@@ -610,6 +615,17 @@ def setup_project_thread_routes(folder: Optional[str] = None, runner: Optional[R
             raise HTTPException(400, str(exc)) from exc
         service().store.update_project(project_id, **fields)
         service().commands.ask_again(project_id)
+        return show_project(service().store.get_project(project_id))
+
+    @router.put("/projects/{project_id}/page-check")
+    async def change_page_check(request: Request, project_id: str, body: PageSettings):
+        """How a thread starts the page of this project to look at it. Both empty: the files are shown as they are."""
+        normal_project_for(request, project_id)
+        try:
+            command, address = page_check.clean_settings(body.command, body.address)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        service().store.update_project(project_id, page_command=command, page_address=address)
         return show_project(service().store.get_project(project_id))
 
     @router.put("/projects/{project_id}/home")

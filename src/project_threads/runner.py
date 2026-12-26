@@ -26,6 +26,7 @@ from .eyes import Eyes
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
+from .page_check import PageCheck
 from .pictures import Pictures
 from .project_messages import KIND as PROJECT, SCHEMA as MESSAGE_PROJECT, TOOL as MESSAGE_TOOL, ProjectMessages, is_from_project
 from .pulls import Busy, PullRequests
@@ -211,6 +212,7 @@ class Runner:
         self.commands = Commands(self)
         self.pictures = Pictures(self)
         self.eyes = Eyes(self)
+        self.page_check = PageCheck(self)
         self.connections = Connections(self)
         self.messages = ProjectMessages(self)
         self.schedules = Schedules(self)
@@ -914,7 +916,7 @@ class Runner:
                 if others:
                     extra.append(self.messages.prompt(others))
                 tools = schemas + ([MESSAGE_PROJECT] if others and not on_dashboard else []) + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
-                    self.pictures.schemas(kind)) + self.eyes.schemas(kind, target.sees)
+                    self.pictures.schemas(kind)) + self.eyes.schemas(kind, target.sees) + self.page_check.schemas(kind, target.sees, can_run)
                 offer = await asyncio.to_thread(self.connections.offer, chat_id) if kind == "thread" else None
                 if offer:
                     if offer.tokens > budget // 2:
@@ -1213,6 +1215,10 @@ class Runner:
             elif name in self.eyes.names:
                 result, pictures = await asyncio.to_thread(self.eyes.call, project, chat, files, arguments)
                 made.extend(pictures)
+            elif name in self.page_check.names:
+                result, pictures, shown = await self.page_check.call(project, chat, arguments)
+                made.extend(pictures)
+                about.update(shown)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif name == "update_steps" and chat["kind"] == "thread":
