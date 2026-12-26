@@ -33,7 +33,7 @@ export function pointText({ how, ok, why, refused }, { by, checked, finishing, a
   return `Not proven: ${reason}.${busy ? ` ${worker} goes on by itself.` : ''}`;
 }
 
-export function doneParts({ h, icon, button, api, attempt, effort, answer }) {
+export function doneParts({ h, icon, withCode, api, attempt, effort }) {
   const mark = state => h('span', { class: `projects-done-mark is-${state}`, 'aria-hidden': 'true' },
     icon({ done: 'check', failed: 'cross', back: 'sentBack', open: 'open' }[state], 20));
 
@@ -56,35 +56,30 @@ export function doneParts({ h, icon, button, api, attempt, effort, answer }) {
   function pointRow(chat, point, number, worker, busy) {
     const state = point.ok ? 'done' : point.why || point.refused ? 'failed' : 'open';
     const [link, box] = point.why ? proof(chat, number, point.how === 'kept' ? 'Output' : 'Test') : [];
-    return h('li', {}, mark(state), h('div', {}, h('span', {}, point.text),
+    return h('li', {}, mark(state), h('div', {}, h('span', {}, withCode(point.text)),
       h('small', {}, pointText(point, chat.done_check, worker, busy), link && ' ', link), box));
   }
 
   function roundRow({ state, text, small, notes = [], folded }) {
-    const list = notes.map(note => h('p', {}, note));
+    const list = notes.map(note => h('p', {}, withCode(note)));
     return h('li', {}, mark(state), h('div', {}, h('span', {}, text), small && h('small', {}, small),
       folded ? h('details', {}, h('summary', {}, folded), list) : list));
   }
 
-  // On a phone the list is closed at first, because the chat needs the room.
-  function panel(chat, worker, { busy, readOnly, open, onToggle }) {
+  function panel(chat, worker, busy) {
     const done = chat.done_check;
     if (!done) return null;
-    const { question } = chat;
     const lines = roundLines(done, worker);
     if (done.accepted) lines.push({ state: 'open', text: 'You took it as it is', notes: done.wrong });
     if (done.alone && done.checked) lines.push({ state: 'open', text: 'Only the tests looked at this', small: `${worker} wrote the list itself. Nobody compared the result with your task.` });
     if (done.finishing) lines.push({ state: 'open', text: `${done.by} ${busy ? 'finishes' : 'finished'} it itself`, small: 'Nobody else checked that part.' });
-    const buttons = !readOnly && done.stuck && question?.check && h('div', { class: 'projects-pull-actions' }, question.options.map((option, index) =>
-      button(option.label, () => answer(chat.id, question.message_id, index), { kind: option.recommended ? 'is-main' : '', title: option.detail })));
     const sections = [
       h('section', {}, h('small', {}, `Written by ${done.by} before the work began.`),
         h('ul', {}, done.points.map((point, index) => pointRow(chat, point, index + 1, worker, busy)))),
-      lines.length > 0 && h('section', {}, h('h3', {}, done.alone ? (done.checked ? 'Checked by nobody' : 'Proof') : `Checked by ${done.by}`), h('ul', {}, lines.map(roundRow)), buttons),
+      lines.length > 0 && h('section', {}, h('h3', {}, done.alone ? (done.checked ? 'Checked by nobody' : 'Proof') : `Checked by ${done.by}`), h('ul', {}, lines.map(roundRow))),
     ];
-    return h('details', { class: 'projects-done', open: open || Boolean(buttons) },
-      h('summary', { onclick: event => onToggle(!event.currentTarget.parentElement.open) }, h('strong', {}, 'Done when'), h('span', { class: 'projects-muted' }, countText(done))),
-      ...(buttons ? sections.reverse() : sections));
+    // What went wrong first, when that is why the thread asks something.
+    return h('div', { class: 'projects-done' }, ...(done.stuck ? sections.reverse() : sections));
   }
 
   function settings(section, project, { name: found, model: finder }, modelSelect, readModel, save) {

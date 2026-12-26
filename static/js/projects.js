@@ -40,7 +40,7 @@ const PICTURE_SIDE = 1920;
 const PICTURE_BYTES = 3_000_000;
 const STATUS_LABELS = {
   idle: 'ready for your message', queued: 'waiting for a free place', running: 'working', done: 'done',
-  stopped: 'stopped', error: 'error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
+  stopped: 'stopped', error: 'stopped with an error', merged: 'merged', asking: 'has a question for you', waiting: 'waits for you',
 };
 const LOG_LABELS = {
   message: 'Message', recap: 'Summary', model: 'Model', tool: 'Tool', copy: 'Copy made', commit: 'Saved', merge: 'Merge',
@@ -49,17 +49,19 @@ const LOG_LABELS = {
   'second brain': 'Second brain',
 };
 const TABS = [['threads', 'Threads'], ['files', 'Files'], ['schedules', 'Scheduled'], ['memory', 'Memory'], ['log', 'Log'], ['settings', 'Settings']];
+// What the state of a pull request means: in a sentence (now), in a few words (words), why it waits for the user, and the button
+// that tries again, with a short form for the list.
 const PULLS = {
-  testing: { dot: 'running', now: 'Tests are running on GitHub' },
-  landing: { dot: 'done', now: 'Tests are green. Merges by itself.' },
-  green: { dot: 'done', now: 'Tests are green. Ready to merge.', why: 'tests are green, ready to merge' },
-  held: { dot: 'done', now: 'Look at this before it merges', why: 'look before it merges' },
-  failed: { dot: 'error', now: 'The tests stay red', why: 'its tests stay red', retry: 'Let the thread try again' },
-  conflict: { dot: 'error', now: 'In conflict with newer code', why: 'it conflicts with newer code', retry: 'Let the thread solve it' },
-  blocked: { dot: 'error', now: 'Could not be sent to GitHub', why: 'its work could not be sent to GitHub', retry: 'Send it again' },
-  red: { dot: 'running', now: 'The thread is repairing the tests' },
-  closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', why: 'its pull request was closed', retry: 'Open a new pull request' },
-  merged: { dot: 'merged', now: 'Merged' },
+  testing: { dot: 'running', now: 'Tests are running on GitHub', words: 'tests are running on GitHub' },
+  landing: { dot: 'done', now: 'Tests are green. Merges by itself.', words: 'merges by itself' },
+  green: { dot: 'done', now: 'Tests are green', words: 'ready to merge', why: 'tests are green, ready to merge' },
+  held: { dot: 'done', now: 'Look at this before it merges', words: 'ready to merge', why: 'look before it merges' },
+  failed: { dot: 'error', now: 'The tests stay red', words: 'tests stay red', why: 'its tests stay red', retry: 'Let the thread try again', short: 'Try again' },
+  conflict: { dot: 'error', now: 'In conflict with newer code', words: 'conflict', why: 'it conflicts with newer code', retry: 'Let the thread solve it', short: 'Solve' },
+  blocked: { dot: 'error', now: 'Could not be sent to GitHub', words: 'not sent to GitHub', why: 'its work could not be sent to GitHub', retry: 'Send it again', short: 'Send again' },
+  red: { dot: 'running', now: 'The thread is repairing the tests', words: 'repairing the tests' },
+  closed: { dot: 'stopped', now: 'Pull request closed. The work is kept.', words: 'pull request closed', why: 'its pull request was closed', retry: 'Open a new pull request' },
+  merged: { dot: 'merged', now: 'Merged', words: 'merged' },
 };
 const STEP_MARKS = { done: ['check', 'done'], doing: ['busy', 'working on it'], todo: ['open', 'not done'], failed: ['cross', 'failed'] };
 const ACTIONS = {
@@ -93,16 +95,16 @@ const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_f
 const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
-const RESOLVED = 'Resolved';
+const IDLE = 'Idle';
+const FINISHED = 'Finished';
 const GROUPS = [
-  ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat)],
-  ['On GitHub', chat => isOnGithub(chat)],
-  ['Working', chat => isBusy(chat)],
-  ['Stopped', chat => chat.status === 'stopped' || chat.status === 'error'],
-  ['Done', chat => isDone(chat)],
-  ['Merged', chat => chat.status === 'merged'],
-  [RESOLVED, () => false],
+  ['Needs you', chat => isAsking(chat) || isWaiting(chat) || isReady(chat) || chat.status === 'error'],
+  ['Working', chat => isAtWork(chat)],
+  [IDLE, chat => chat.status !== 'merged'],
+  [FINISHED, () => true],
 ];
+// What an open thread can show in the place of its chat.
+const VIEWS = { chat: 'Chat', done: 'Done when', changes: 'Changes', tests: 'Tests', time: 'Time' };
 const IMAGE_TYPES = {
   svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
 };
@@ -129,6 +131,12 @@ const ICONS = {
   open: '<circle cx="12" cy="12" r="9.5"/>',
   sentBack: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="M9.5 7 6 10.5 9.5 14M6.5 10.5h8a3 3 0 0 1 0 6H12"/>',
   busy: '<circle cx="12" cy="12" r="9.5" stroke-width="3" stroke-dasharray="3 4.46"/>',
+  ask: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="M9 9.3a3 3 0 1 1 4.3 2.7c-.9.5-1.3 1-1.3 2M12 17.2v.1"/>',
+  alert: '<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path class="projects-tick" d="M12 6.5v7M12 17.2v.1"/>',
+  turn: '<circle cx="12" cy="12" r="9.5" stroke-width="3" opacity="0.25"/><path d="M12 2.5a9.5 9.5 0 0 1 9.5 9.5" stroke-width="3"/>',
+  dots: '<circle cx="12" cy="12" r="9.5" stroke-width="2.6" stroke-dasharray="1 5"/>',
+  tick: '<circle cx="12" cy="12" r="9.5"/><path d="m8 12.3 2.8 2.8L16 9.5"/>',
+  search: '<circle cx="10.5" cy="10.5" r="7"/><path d="m21 21-5.4-5.4"/>',
   merge: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9M8 6c1 4 4 6 7.5 6"/>',
 };
 
@@ -154,9 +162,11 @@ let _schedules = [];
 const _openFolders = new Set();
 let _mainPane = null;
 let _voice = null;
-let _doneOpen; // if the list "Done when" is open, after the user chose that
 let _threadPane = null;
 let _tab = 'threads';
+let _search = '';
+let _listTop = 0; // how far the list of threads was scrolled when another screen took its place
+let _settings = 0; // the part of the settings that is open
 let _rows = new Map();
 let _content = new Map();
 let _opening = 0;
@@ -187,6 +197,12 @@ export function icon(name, size = 16) {
   const holder = document.createElement('template');
   holder.innerHTML = `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
   return holder.content.firstElementChild;
+}
+
+// Words between backticks get the letters of code.
+export function withCode(text) {
+  const pieces = text.split('`');
+  return pieces.length % 2 ? pieces.map((piece, index) => (index % 2 ? h('code', {}, piece) : piece)) : text;
 }
 
 export function button(label, onclick, options = {}) {
@@ -227,16 +243,7 @@ async function attempt(work) {
 
 const commands = commandParts({ h, icon, button, api, attempt, popMenu, confirmLines, current: () => _project });
 const effort = effortParts({ h, icon, popMenu, find: (endpointId, model) => findModel(endpointId, model) });
-const doneCheck = doneParts({
-  h, icon, button, api, attempt, effort,
-  answer: (chatId, message_id, option) => attempt(async () => {
-    try {
-      await api(`/chats/${chatId}/answer`, 'POST', { message_id, option });
-    } finally {
-      await refresh();
-    }
-  }),
-});
+const doneCheck = doneParts({ h, icon, withCode, api, attempt, effort });
 const timeView = timeParts({ h, api, attempt, copy: uiModule.copyToClipboard });
 const projectMessages = messageParts({ h, api, attempt });
 const ownSettings = ownSettingParts({ h, icon, button, api, attempt, openSchedules: () => show('schedules') });
@@ -261,7 +268,11 @@ const madeFiles = () => _files.filter(file => file.kind !== 'sent');
 const threads = () => _chats.filter(chat => chat.kind === 'thread');
 const isOnGithub = chat => !isOpen(chat) && ['testing', 'landing'].includes(chat.pull?.state);
 const isReady = chat => chat.status === 'done' && chat.has_changes && !['testing', 'landing', 'red', 'closed'].includes(chat.pull?.state);
-const isDone = chat => !isReady(chat) && !isOnGithub(chat) && (chat.status === 'done' || chat.status === 'idle');
+// Also while GitHub tests it, or between two tries to get the tests green.
+const isAtWork = chat => isBusy(chat) || isOnGithub(chat) || (chat.status === 'done' && chat.pull?.state === 'red');
+// Stopped by the user or by an error, and nothing goes on without the user.
+const hasStopped = chat => chat.status === 'error' || (chat.status === 'stopped' && !isOnGithub(chat));
+const isDone = chat => !isReady(chat) && !isAtWork(chat) && (chat.status === 'done' || chat.status === 'idle');
 // The code folder that a thread works in. The first one belongs to the project itself.
 const codeOf = chat => _project.folders.find(code => code.id === chat?.folder) || _project.folders[0];
 const openFolders = () => _project.folders.filter(code => !code.removed);
@@ -307,7 +318,7 @@ function needsUser(chat) {
   if (isAsking(chat)) return `question ${chat.question?.message_id}`;
   if (isWaiting(chat)) return waitsFor(chat);
   if (isReady(chat)) return PULLS[chat.pull?.state]?.why || (needsPull(chat) ? 'it has no pull request yet' : 'ready to merge');
-  if (isSeen(chat) || isOnGithub(chat) || chat.status === 'merged') return '';
+  if (isSeen(chat) || isAtWork(chat) || chat.status === 'merged') return '';
   if (chat.pull?.state === 'closed') return PULLS.closed.why;
   if (chat.status === 'error') return 'it stopped with an error';
   return chat.status === 'stopped' ? 'it has stopped' : 'read its answer';
@@ -330,17 +341,34 @@ function statusDot(status) {
   return h('span', { class: `projects-dot is-${status}` });
 }
 
-// Blue is only for work that can be merged and for a question.
+// The sign in front of a thread. Its shape says what is going on, so the colour does not have to.
+function markKind(chat) {
+  if (isResolved(chat) || chat.status === 'merged') return ['tick', 'quiet'];
+  if (isAsking(chat)) return ['ask', 'ask'];
+  if (isWaiting(chat)) return ['ask', 'wait'];
+  if (chat.status === 'error') return ['alert', 'bad'];
+  if (chat.status === 'queued') return ['dots', 'busy'];
+  if (isAtWork(chat)) return ['turn', 'busy'];
+  if (isReady(chat)) return PULLS[chat.pull?.state]?.dot === 'error' ? ['alert', 'bad'] : ['check', 'ready'];
+  return ['dots', 'quiet'];
+}
+
+const markNode = ([symbol, kind], size) => h('span', { class: `projects-mark is-${kind}${symbol === 'turn' ? ' is-turning' : ''}`, 'aria-hidden': 'true' }, icon(symbol, size));
+const stateMark = (chat, size = 16) => markNode(markKind(chat), size);
+
+// The small dot in the search of Odysseus. Blue is only for work that can be merged and for a question.
 function dotKind(chat) {
   if (isAsking(chat)) return 'done';
-  if (chat.pull && !isWaiting(chat) && (isReady(chat) || isOnGithub(chat))) return PULLS[chat.pull.state].dot;
+  if (chat.pull && !isOpen(chat) && (isReady(chat) || isAtWork(chat))) return PULLS[chat.pull.state].dot;
   return isDone(chat) ? 'stopped' : chat.status;
 }
 
+// What a thread does or waits for, in a few words.
 function stateText(chat) {
-  if (chat.pull && !isOpen(chat) && chat.status !== 'error') return PULLS[chat.pull.state].now;
+  if (chat.pull && !isOpen(chat) && !hasStopped(chat)) return PULLS[chat.pull.state].words;
   if (chat.memory) return 'waits for memory';
-  return isReady(chat) && !needsPull(chat) ? 'ready to merge' : STATUS_LABELS[chat.status];
+  if (!isReady(chat)) return STATUS_LABELS[chat.status];
+  return needsPull(chat) ? 'not on GitHub yet' : 'ready to merge';
 }
 
 export function markdown(text) {
@@ -445,6 +473,7 @@ class ChatPane {
     this.messages = [];
     this.nodes = new Map();
     this.unfolded = new Set();
+    this.view = 'chat'; // or another one of VIEWS, only for a thread
     this.liveText = '';
     this.following = true;
     this.position = 0;
@@ -479,8 +508,9 @@ class ChatPane {
     this.archived = h('div', { class: 'projects-ask projects-archived', hidden: true }, h('div', { class: 'projects-ask-text' }, 'This project is archived'),
       h('small', {}, 'You can still read everything. Threads and scheduled tasks do not run.'),
       button('Unarchive', () => archiveProject(_project, false), { kind: 'is-main' }));
-    this.node = h('div', { class: 'projects-pane' }, this.scroller,
-      this.foot = h('div', { class: 'projects-foot' }, this.toNewest, this.activity, this.question,
+    this.other = h('div', { class: 'projects-thread-view', hidden: true });
+    this.node = h('div', { class: 'projects-pane' }, this.scroller, this.other,
+      this.foot = h('div', { class: 'projects-foot' }, this.toNewest, this.activity, this.question, this.next = h('div', { hidden: true }),
         this.composer = h('div', { class: 'projects-composer' }, this.tray.node,
           this.plus, this.picker, this.input, this.stopButton, this.sendButton),
         this.archived, this.modeLine = h('div', { class: 'projects-mode-line' })));
@@ -560,13 +590,13 @@ class ChatPane {
   }
 
   needsKey() {
-    return JSON.stringify([threads().map(needsUser), isArchived(), _files.length, chatById(this.chatId)?.inbox, _isHome && activeProjects().map(project => [project.id, project.name])]);
+    return JSON.stringify([threads().map(chat => [needsUser(chat), stateText(chat)]), isArchived(), _files.length, chatById(this.chatId)?.inbox, _isHome && activeProjects().map(project => [project.id, project.name])]);
   }
 
   render(forceScroll = false) {
     this.needs = this.needsKey();
     const calls = new Map(this.messages.flatMap(message => (message.meta.tool_calls || []).map(call => [call.id, call])));
-    const reports = new Map(this.messages.filter(message => message.role === 'report')
+    const reports = this.reports = new Map(this.messages.filter(message => message.role === 'report')
       .map(message => [message.meta.chat_id, message.id]));
     const turns = splitTurns(this.messages);
     // Messages do not change, so a node is only made again when the files or threads it shows did.
@@ -632,8 +662,9 @@ class ChatPane {
     const file = shownBy(message, calls.get(message.meta.call_id), this.chatId);
     const made = message.meta.name === 'make_pictures'
       ? (message.meta.pictures || []).map(picture => _files.find(item => item.id === picture.id)).filter(Boolean) : [];
-    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), thread && [thread.title, thread.status, dotKind(thread)]], () => {
-      if (thread) return startedRow(thread);
+    const isBelow = Boolean(thread) && this.reports.get(thread.id) > message.id && Boolean(needsUser(thread));
+    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), thread && [thread.title, stateText(thread), markKind(thread), isBelow]], () => {
+      if (thread) return isBelow ? startedLine(thread) : startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
       if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
       if (message.meta.passed) return home.passed(message);
@@ -666,13 +697,12 @@ class ChatPane {
     if (message.meta.brain_saved) result.push(this.keep(`brain-${message.id}`, [], () => brain.card(message.meta.brain_saved)));
     const { suggested } = message.meta;
     if (suggested) {
-      const started = suggested.map(item => chatById(item.chat_id)).map(chat => chat && [chat.title, chat.status, dotKind(chat)]);
+      const started = suggested.map(item => chatById(item.chat_id)).map(chat => chat && [chat.title, stateText(chat), markKind(chat)]);
       result.push(this.keep(`suggested-${message.id}`, [suggested, started, isArchived()], () => suggestedNode(this, message)));
     }
     if (message.meta.ask) {
       const reply = this.messages.find(item => item.id > message.id && item.role === 'user');
-      // The list above the chat has the buttons of this question.
-      if (reply || !message.meta.ask.check) result.push(this.keep(`ask-${message.id}`, [reply?.id], () => (reply
+      result.push(this.keep(`ask-${message.id}`, [reply?.id], () => (reply
         ? answeredNode(message.meta.ask, reply.meta.answer_to === message.id && reply.content)
         : askNode(this.chatId, { message_id: message.id, ...message.meta.ask }))));
     }
@@ -716,7 +746,7 @@ class ChatPane {
     const busy = isBusy(chat);
     const seconds = chat.live ? Math.max(0, Math.round(Date.now() / 1000 - chat.live.since)) : 0;
     const doing = chat.status === 'queued' ? STATUS_LABELS.queued : chat.live?.activity || 'working';
-    this.activity.textContent = busy ? `${doing}, ${seconds}s` : chat.error;
+    this.activity.textContent = busy ? `${doing}, ${seconds}s` : this.next.hidden ? chat.error : ''; // the block below it says it too
     this.activity.classList.toggle('is-error', !busy && chat.status === 'error');
     this.renderQuestion(chat);
     this.stopButton.hidden = !busy;
@@ -860,8 +890,13 @@ function startedThread(message) {
 
 function startedRow(chat) {
   return h('button', { type: 'button', class: 'projects-needs-open is-started', onclick: () => attempt(() => openThread(chat.id)) },
-    statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title)),
-    h('small', {}, isReady(chat) ? 'ready' : STATUS_LABELS[chat.status]), icon('right', 14));
+    stateMark(chat), h('span', {}, h('strong', {}, chat.title)),
+    h('small', {}, stateText(chat)), icon('right', 14));
+}
+
+// Further down in the chat this thread needs the user, so here only its name.
+function startedLine(chat) {
+  return h('button', { type: 'button', class: 'projects-started-line', onclick: () => attempt(() => openThread(chat.id)) }, 'Started ', h('span', {}, chat.title));
 }
 
 // Threads that the main chat proposes. Nothing starts before the user presses a button.
@@ -980,11 +1015,11 @@ function askNode(chatId, ask, thread = null) {
   });
   const node = h('div', { class: 'projects-ask', role: 'group', 'aria-label': ask.question },
     thread && h('button', { type: 'button', class: 'projects-ask-from', onclick: () => attempt(() => openThread(thread.id)) },
-      statusDot('done'), h('span', {}, h('strong', {}, thread.title), ' asks'), 'Open thread', icon('right', 14)),
-    h('div', { class: 'projects-ask-text' }, ask.question),
+      stateMark(thread), h('span', {}, h('strong', {}, thread.title), ' asks'), 'Open thread', icon('right', 14)),
+    h('div', { class: 'projects-ask-text' }, withCode(ask.question)),
     ask.options.map((option, index) => h('button', {
       type: 'button', class: `projects-ask-option ${option.recommended ? 'is-advised' : ''}`, onclick: () => answer(index),
-    }, h('span', {}, option.label, option.detail && h('small', {}, option.detail)), option.recommended && h('em', {}, 'Recommended'))),
+    }, h('span', {}, withCode(option.label), option.detail && h('small', {}, withCode(option.detail))), option.recommended && h('em', {}, 'Recommended'))),
     !thread && h('small', {}, 'Or type your own answer below'));
   return node;
 }
@@ -992,18 +1027,15 @@ function askNode(chatId, ask, thread = null) {
 function answeredNode(ask, label) {
   return h('div', { class: 'projects-ask is-answered' },
     h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': 'answered' }, icon('check', 18)),
-    h('div', {}, label || 'Answered in your own words', h('small', {}, ask.question)));
+    h('div', {}, label ? withCode(label) : 'Answered in your own words', h('small', {}, withCode(ask.question))));
 }
 
 function needsLine(chat, why) {
   if (!why) return null;
   if (chat.question) return askNode(chat.id, chat.question, chat);
-  const files = madeFiles().filter(file => file.chat_id === chat.id).slice(0, 4);
   return h('div', { class: 'projects-needs' },
     h('button', { type: 'button', class: 'projects-needs-open', onclick: () => attempt(() => openThread(chat.id)) },
-      statusDot(dotKind(chat)), h('span', {}, h('strong', {}, chat.title), isReady(chat) && why === 'ready to merge' ? ' is ready to merge' : ` needs you: ${why}`),
-      countText(chat.done_check) && h('small', {}, countText(chat.done_check)), icon('right', 14)),
-    h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
+      stateMark(chat), h('span', {}, h('strong', {}, chat.title), h('small', {}, capital(why))), icon('right', 14)));
 }
 
 function messageNode(message, first) {
@@ -1066,13 +1098,18 @@ async function openProject(id) {
   forgetFiles();
   _rows = new Map();
   _threadPane = null;
+  _search = '';
+  _listTop = 0;
   _tab = _isHome ? 'home' : 'threads';
   _mainPane = new ChatPane(_chats.find(chat => chat.kind === 'main').id, _isHome ? 'Say something to Odysseus' : 'Ask something or give a task');
   part('chat').replaceChildren(_mainPane.node);
   _voice?.close();
   _voice = new ProjectVoice(id, _mainPane, { h, icon, button, attempt, address: _isHome ? '/' : '' });
   if (_isHome) renderHomeModel();
-  else renderAll();
+  else {
+    renderAll();
+    part('body').scrollTop = 0;
+  }
   await _mainPane.load(true);
   if (!_isHome || window.innerWidth >= 768) _mainPane.input.focus({ preventScroll: true });
 }
@@ -1143,9 +1180,19 @@ function schedule() {
 
 function show(tab) {
   if (_isHome) return;
-  if (tab !== _tab && _view) part('body').scrollTop = 0;
+  const from = _tab;
+  leaveList();
   _tab = tab;
   renderAll();
+  if (!_view) return;
+  // The list comes back where it was, after a look at one thread or file.
+  if (tab !== from) part('body').scrollTop = tab === 'threads' && ['thread', 'file'].includes(from) ? _listTop : 0;
+  // On a narrow window this side stands below the chat.
+  if (window.matchMedia('(max-width: 900px)').matches) part('body').parentElement.scrollIntoView({ block: 'nearest' });
+}
+
+function leaveList() {
+  if (_tab === 'threads' && _view) _listTop = part('body').scrollTop;
 }
 
 function renderAll() {
@@ -1158,6 +1205,7 @@ function renderAll() {
   _view.classList.toggle('is-archived', isArchived());
   const body = part('body');
   body.className = 'projects-body';
+  delete body.dataset.layout;
   if (!_project || _tab === 'new-project') renderNewProject(body);
   else if (_tab === 'new-thread') renderNewThread(body);
   else if (_tab === 'settings') renderSettings(body);
@@ -1199,11 +1247,6 @@ function renderModelLine() {
     line.dataset.state = state;
     line.replaceChildren(...[statusDot(model ? 'merged' : 'idle'),
       h('span', { class: 'projects-muted' }, model ? [findModel(_project.main_endpoint_id, model)?.shown || model, PLACES[findModel(_project.main_endpoint_id, model)?.where]?.short].filter(Boolean).join(', ') : 'No model chosen. Choose one in Settings.'), modeButton()].filter(Boolean));
-  }
-  const inThread = _tab === 'thread' && _threadPane?.modeLine;
-  if (inThread && inThread.dataset.state !== state) {
-    inThread.dataset.state = state;
-    inThread.replaceChildren(...[modeButton()].filter(Boolean));
   }
   renderNote();
 }
@@ -1292,9 +1335,9 @@ function ownWorkPanel(code) {
   return panel;
 }
 
-// Resolved starts folded, also for someone who chose which groups are folded before it existed.
-const foldedGroups = () => stored(GROUPS_FOLDED_KEY, ['Merged']);
-const isShown = name => foldedGroups().includes(name) === (name === RESOLVED);
+// What is finished starts folded, also for someone who chose which groups are folded before it existed.
+const foldedGroups = () => stored(GROUPS_FOLDED_KEY, []);
+const isShown = name => Boolean(_search.trim()) || foldedGroups().includes(name) === (name === FINISHED);
 
 function toggleGroup(name) {
   const folded = foldedGroups();
@@ -1321,76 +1364,139 @@ async function resolveDone() {
   await attempt(refresh);
 }
 
+function searchField() {
+  const input = h('input', {
+    type: 'search', class: 'projects-search-input', placeholder: 'Search threads', 'aria-label': 'Search threads', value: _search,
+    oninput: () => {
+      _search = input.value;
+      renderThreads();
+    },
+  });
+  return h('label', { class: 'projects-search' }, icon('search', 15), input);
+}
+
+function isFound(chat) {
+  const words = [chat.title, chat.summary, chat.pull?.number > 0 && `#${chat.pull.number}`].filter(Boolean).join(' ').toLowerCase();
+  return words.includes(_search.trim().toLowerCase());
+}
+
+// The threads per group. One that stopped halfway for an answer goes first, then what changed last. The ones that work keep their place.
+function groupsOf(list) {
+  const groups = GROUPS.map(([name]) => [name, []]);
+  for (const chat of list) groups[isResolved(chat) ? GROUPS.length - 1 : GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
+  const isHalfway = chat => isAsking(chat) || isWaiting(chat);
+  for (const [, chats] of groups) {
+    chats.sort((a, b) => isBusy(b) - isBusy(a) || isHalfway(b) - isHalfway(a) || (isBusy(a) ? 0 : b.updated_at - a.updated_at));
+  }
+  return groups;
+}
+
 function renderThreads() {
   const body = part('body');
   const list = threads();
-  const groups = GROUPS.map(([name]) => [name, []]);
-  for (const chat of list) groups[isResolved(chat) ? GROUPS.length - 1 : GROUPS.findIndex(([, fits]) => fits(chat))][1].push(chat);
-  const canClear = !isArchived() && list.some(canResolve);
-  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), _files.map(file => file.id), foldedGroups(), canClear]);
+  const groups = groupsOf(list.filter(isFound));
   for (const chat of list) {
     if (!_rows.has(chat.id)) _rows.set(chat.id, threadRow(chat.id));
     _rows.get(chat.id).update(chat);
   }
+  const canClear = !isArchived() && list.some(canResolve);
+  const layout = JSON.stringify([groups.map(([, chats]) => chats.map(chat => chat.id)), foldedGroups(), canClear, _search]);
   if (body.dataset.layout === layout && body.childElementCount) return;
   body.dataset.layout = layout;
-  const made = madeFiles();
-  if (!list.length && !made.length) {
+  if (!list.length) {
     body.replaceChildren(h('div', { class: 'projects-empty' }, 'No threads yet. Ask for a change in the chat, or start a thread yourself.'));
     return;
   }
-  const newest = made.slice(0, 3);
-  body.replaceChildren(
-    ...(newest.length ? [groupSection('Made by threads', made.length, isShown('Made by threads'),
-      h('div', { class: 'projects-strip' }, newest.map(file => fileCard(file)),
-        made.length > newest.length && h('button', { type: 'button', class: 'projects-card is-more', onclick: () => show('files') }, 'View all')))] : []),
-    ...groups.filter(([, chats]) => chats.length).map(([name, chats]) => groupSection(name, chats.length, isShown(name),
+  // The field for searching stays in place, because someone can be typing in it.
+  if (!body.querySelector('.projects-search')) body.replaceChildren(searchField(), h('div', { class: 'projects-groups' }));
+  const shown = groups.filter(([, chats]) => chats.length);
+  body.querySelector('.projects-groups').replaceChildren(
+    ...(shown.length ? shown.map(([name, chats]) => groupSection(name, chats.length, isShown(name),
       chats.map(chat => _rows.get(chat.id).node),
-      name === 'Done' && canClear && h('button', {
-        type: 'button', class: 'projects-group-clear', title: 'Move the threads that you have read to Resolved', onclick: resolveDone,
-      }, 'Resolve all'))));
+      name === IDLE && canClear && h('button', {
+        type: 'button', class: 'projects-group-clear', title: 'Move the threads that you have read to Finished', onclick: resolveDone,
+      }, 'Clear'))) : [h('div', { class: 'projects-empty' }, `No thread with "${_search.trim()}"`)]));
 }
 
+// What the user most likely wants to do with a thread that waits: a button in the list, what it does, and the work.
+function nextStep(chat) {
+  if (isArchived() || isBusy(chat) || isResolved(chat)) return null;
+  if (isAsking(chat)) return ['Answer', 'See the question', () => openThread(chat.id)];
+  if (isWaiting(chat)) return ['Decide', 'See what it waits for', () => openThread(chat.id)];
+  if (chat.status === 'error') return ['Try again', 'Let the thread go on where it stopped', () => goOn(chat)];
+  if (!isReady(chat)) return null;
+  const { problem, can_retry: canRetry, state } = chat.pull || {};
+  if (problem) return ['Solve', 'See what is wrong', () => openThread(chat.id)];
+  if (canRetry) return [PULLS[state].short, PULLS[state].retry, () => pullAction(chat, 'retry')];
+  if (needsPull(chat)) return ['Send', 'Open a pull request', () => pullAction(chat, 'retry')];
+  return ['Review', 'Look at the changes and merge', () => openThread(chat.id, 'changes')];
+}
+
+async function goOn(chat) {
+  await api(`/chats/${chat.id}/messages`, 'POST', { text: 'Go on where you stopped.', pictures: [], zone: '' });
+  await refresh();
+}
+
+// The line behind the title in the list.
+function lineText(chat) {
+  if (isBusy(chat)) return chat.status === 'queued' ? 'Waiting for a free place' : capital(chat.live?.activity || 'working');
+  if (chat.memory) return 'Waits for free memory to make pictures';
+  if (isWaiting(chat)) return chat.connection ? `Wants to use a connection: ${connections.what(chat.connection)}` : chat.asked ? commands.wants(chat) : chat.summary;
+  if (isAsking(chat)) return withCode(chat.question?.question || chat.summary);
+  if (hasStopped(chat)) return chat.error || capital(STATUS_LABELS[chat.status]);
+  if (chat.status === 'merged') return sentences('Merged', changeText(chat));
+  const { state, note } = chat.pull || {};
+  if (state && state !== 'green') return note || PULLS[state].now;
+  if (!isReady(chat)) return chat.summary || capital(STATUS_LABELS[chat.status]);
+  return sentences(state ? PULLS.green.now : needsPull(chat) ? 'Ready, but not on GitHub yet' : 'Ready to merge',
+    [changeText(chat), countText(chat.done_check)].filter(Boolean).join(', '));
+}
+
+const sentences = (...parts) => parts.filter(Boolean).join('. ');
+
 function threadRow(id) {
-  const dot = statusDot('idle');
-  const when = h('span', { class: 'projects-muted' });
-  const now = h('div', { class: 'projects-row-now' });
-  const model = h('span');
-  const changes = h('span', { class: 'projects-row-changes' });
-  const cards = h('div', { class: 'projects-strip' });
+  const mark = h('span', { class: 'projects-row-mark' });
   const title = h('span', { class: 'projects-row-title' });
+  const now = h('div', { class: 'projects-row-now' });
+  const picture = h('span', { class: 'projects-row-picture' });
+  const step = h('span', { class: 'projects-row-step' });
+  const when = h('span', { class: 'projects-row-when' });
   const node = h('div', {
     class: 'projects-row',
-    onclick: event => !event.target.closest('.projects-card') && attempt(() => openThread(id)),
-  }, dot, h('div', { class: 'projects-row-main' },
-    h('button', { type: 'button', class: 'projects-row-open' }, title, when),
-    now, h('div', { class: 'projects-row-meta projects-muted' }, model, changes), cards), threadMenuButton(id));
+    onclick: event => !event.target.closest('.projects-row-picture, .projects-row-step') && attempt(() => openThread(id)),
+  }, mark, h('div', { class: 'projects-row-main' }, h('button', { type: 'button', class: 'projects-row-open' }, title), now),
+  picture, step, h('div', { class: 'projects-row-end' }, when, threadMenuButton(id)));
+  // Only what is new is drawn again, so a click or the keyboard focus is not lost.
+  const isNew = (place, key) => {
+    const { key: before } = place.dataset;
+    place.dataset.key = key;
+    return key !== before;
+  };
+  const stepButton = (label, about) => button(label, async event => {
+    const pressed = event.currentTarget;
+    pressed.disabled = true;
+    await attempt(() => nextStep(chatById(id))?.[2]());
+    pressed.disabled = false;
+  }, { kind: 'is-small', title: about });
   return {
     node,
     update(chat) {
-      dot.className = `projects-dot is-${dotKind(chat)}`;
-      title.textContent = chat.title;
+      const kind = markKind(chat);
+      const next = nextStep(chat);
+      node.dataset.kind = kind[1];
+      node.classList.toggle('is-needed', Boolean(next));
+      if (isNew(mark, kind.join())) mark.replaceChildren(markNode(kind, 17));
+      title.textContent = title.title = chat.title;
+      title.classList.toggle('is-new', !next && Boolean(needsUser(chat)));
       when.textContent = isBusy(chat) ? 'now' : ago(chat.updated_at);
-      const text = isBusy(chat)
-        ? (chat.status === 'queued' ? 'Waiting for a free place' : chat.live?.activity || 'working')
-        : chat.memory ? 'Waits for free memory to make pictures'
-        : isWaiting(chat) ? (chat.connection ? `Wants to use a connection: ${connections.what(chat.connection)}` : commands.wants(chat))
-          : (!isDone(chat) && !isAsking(chat) && chat.pull && (chat.pull.note || PULLS[chat.pull.state].now))
-            || (isAsking(chat) ? `Asks: ${chat.question?.question || chat.summary}` : chat.summary) || chat.error || STATUS_LABELS[chat.status];
-      now.replaceChildren(...[text].flat());
-      now.classList.toggle('is-error', chat.status === 'error');
-      model.textContent = `${_project.folders.length > 1 ? `${codeOf(chat).name}, local` : 'Local'}, ${
-        chat.model || _project.thread_model || 'no model'}`;
-      const count = [chat.pull?.number && `#${chat.pull.number}`, changeText(chat), countText(chat.done_check)].filter(Boolean).join(', ');
-      if (changes.dataset.count !== count) {
-        changes.dataset.count = count;
-        changes.replaceChildren(...(count ? [icon('merge', 13), count] : []));
-      }
-      const files = madeFiles().filter(file => file.chat_id === id).slice(0, 3);
-      const key = files.map(file => file.id).join();
-      if (cards.dataset.key !== key) {
-        cards.dataset.key = key;
-        cards.replaceChildren(...files.map(file => fileCard(file)));
+      const line = [lineText(chat)].flat();
+      const words = line.map(piece => piece.textContent ?? piece).join('');
+      if (isNew(now, words)) now.replaceChildren(...line);
+      now.title = words;
+      if (isNew(step, next ? `${next[0]}, ${next[1]}` : '')) step.replaceChildren(...(next ? [stepButton(next[0], next[1])] : []));
+      const file = next && madeFiles().find(item => item.chat_id === id && item.kind !== 'page');
+      if (isNew(picture, file ? file.id : '')) {
+        picture.replaceChildren(...(file ? [h('button', { type: 'button', title: file.name, 'aria-label': `Open ${file.name}`, onclick: () => openFile(file) }, filePreview(file, true))] : []));
       }
     },
   };
@@ -1403,9 +1509,11 @@ function threadMenuButton(id) {
     type: 'button', class: 'projects-more', title: 'Thread actions', 'aria-label': 'Thread actions', 'aria-haspopup': 'menu',
     onclick: event => {
       const chat = chatById(id);
+      const canClose = !isOpen(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
       popMenu(event, [
-        isResolved(chat) ? ['Reopen', () => resolveThread(chat, false)] : !isBusy(chat) && ['Mark as resolved', () => resolveThread(chat, true)],
+        isResolved(chat) ? ['Reopen', () => resolveThread(chat, false)] : !isBusy(chat) && ['Move to Finished', () => resolveThread(chat, true)],
         ['Rename', () => renameThread(chat)],
+        canClose && ['Close the pull request', () => closePull(chat)],
         ['Delete', () => deleteThread(chat), true],
       ]);
     },
@@ -1493,10 +1601,29 @@ const readModel = select => (select.value ? JSON.parse(select.value) : ['', ''])
 
 function renderThread(body) {
   body.className = 'projects-body is-thread';
-  body.replaceChildren(h('div', { 'data-part': 'thread-head' }), h('div', { class: 'projects-thread-body', 'data-part': 'thread-body' }));
+  body.replaceChildren(h('div', { 'data-part': 'thread-head' }), h('div', { class: 'projects-thread-body' }, _threadPane.node));
   renderThreadHead();
-  if (_threadPane.view === 'changes') attempt(() => renderChanges(part('thread-body')));
-  else part('thread-body').replaceChildren(_threadPane.node);
+}
+
+function viewThread(view) {
+  _threadPane.view = view;
+  renderThreadHead();
+}
+
+// The views that have something to show, each with a number where that helps.
+function viewsOf(chat, current) {
+  const { pull, done_check: done } = chat;
+  const numbers = {
+    chat: '', done: done && countText(done).replace(' proven', ''), changes: chat.has_changes && (changeText(chat).split(', ')[1] || ''),
+    tests: pull?.checks.length > 0 && greenText(pull), time: '',
+  };
+  return Object.entries(numbers).filter(([name, number]) => typeof number === 'string' || name === current);
+}
+
+function headText(chat) {
+  const { state, note } = chat.pull || {};
+  return sentences(capital([isResolved(chat) && 'finished', stateText(chat)].filter(Boolean).join(', ')),
+    !isOpen(chat) && ['testing', 'landing', 'red'].includes(state) && note);
 }
 
 function renderThreadHead() {
@@ -1504,49 +1631,97 @@ function renderThreadHead() {
   const chat = chatById(_threadPane.chatId);
   if (!head || !chat) return;
   timeView.refresh(chat, isBusy(chat));
-  const state = JSON.stringify([isArchived(), chat.title, chat.resolved, chat.status, chat.has_changes, chat.change_count, chat.endpoint_id, chat.model, chat.thinking, _project.thread_endpoint_id, _project.thread_model, _project.thread_thinking, _models.length, chat.pull, _threadPane.view, chat.done_check, chat.question?.message_id]);
+  renderThreadLine(chat);
+  const { view } = _threadPane;
+  const state = JSON.stringify([view, isArchived(), isResolved(chat), chat.title, chat.status, chat.error, chat.summary, Boolean(chat.memory), chat.question,
+    chat.has_changes, chat.change_count, chat.head_commit, chat.pull, chat.done_check, _project.folders]);
   if (head.dataset.state === state) return;
   head.dataset.state = state;
-  const select = modelSelect(chat.endpoint_id, chat.model, `${_project.thread_model || 'none chosen'}, from the project`, {
-    disabled: isBusy(chat) || isArchived(), 'aria-label': 'Model of this thread',
+  const focused = head.contains(document.activeElement) && document.activeElement.dataset.view;
+  head.replaceChildren(
+    h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
+      h('div', {}, h('h2', { title: chat.title }, chat.title), h('div', { class: 'projects-thread-meta' }, stateMark(chat, 14),
+        h('span', {}, headText(chat)),
+        chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer', title: `Into ${codeOf(chat).base_branch}` }, `Pull request #${chat.pull.number}`),
+        _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`))),
+      threadMenuButton(chat.id)),
+    h('div', { class: 'projects-views', role: 'tablist' }, viewsOf(chat, view).map(([name, number]) => h('button', {
+      type: 'button', role: 'tab', class: `projects-view-tab${name === view ? ' is-active' : ''}`, 'aria-selected': String(name === view), 'data-view': name,
+      onclick: () => viewThread(name),
+    }, VIEWS[name], number && h('small', {}, number)))));
+  if (focused) head.querySelector(`[data-view="${focused}"]`)?.focus();
+  renderThreadView(chat);
+  renderNext(chat);
+}
+
+// The views take turns in the same place. The field for a message stays below them.
+function renderThreadView(chat) {
+  const { view, scroller, other } = _threadPane;
+  scroller.hidden = view !== 'chat';
+  other.hidden = view === 'chat';
+  // Drawn again only when what it shows is new, so nothing jumps while someone reads.
+  const shows = JSON.stringify([view, { done: [chat.done_check, isBusy(chat)], changes: chat.head_commit, tests: chat.pull?.checks }[view]]);
+  if (other.dataset.shows === shows) return;
+  other.dataset.shows = shows;
+  if (other.dataset.view !== view) {
+    other.dataset.view = view;
+    other.replaceChildren();
+    other.scrollTop = 0;
+  }
+  _threadPane.shownCommit = '';
+  if (view === 'changes') attempt(() => renderChanges(_threadPane));
+  else if (view === 'done') other.replaceChildren(doneCheck.panel(chat, workerName(chat), isBusy(chat)) || '');
+  else if (view === 'tests') other.replaceChildren(testList(chat.pull));
+  else if (view === 'time') other.replaceChildren(timeView.panel(chat));
+}
+
+// One block above the field for a message says what the thread needs from the user. Its first button is what most likely comes next.
+function renderNext(chat) {
+  const { next: place, view, shownCommit } = _threadPane;
+  const { pull } = chat;
+  const isFree = !isOpen(chat) && !isArchived();
+  const problem = isFree && pull?.problem;
+  const canMerge = isFree && chat.has_changes && (pull ? pull.can_merge : !needsPull(chat));
+  const retry = isFree && problem !== 'folder' && (pull ? pull.can_retry && PULLS[pull.state].retry : needsPull(chat) && 'Open a pull request');
+  const buttons = [
+    isAsking(chat) && view !== 'chat' && button('Answer', () => viewThread('chat')),
+    problem === 'login' && signInButton(),
+    problem === 'changed' && h('a', { class: 'projects-btn', href: pull.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open on GitHub'),
+    isFree && hasStopped(chat) && button(chat.status === 'error' ? 'Try again' : 'Go on', () => attempt(() => goOn(chat))),
+    canMerge && (view === 'changes' ? button('Merge', () => attempt(() => mergeThread(chat.id)), { symbol: 'merge', disabled: !shownCommit })
+      : button('Look and merge', () => viewThread('changes'))),
+    retry && button(retry, () => pullAction(chat, 'retry')),
+  ].filter(Boolean);
+  buttons[0]?.classList.add('is-main');
+  place.hidden = !buttons.length && problem !== 'folder';
+  place.className = `projects-next is-${markKind(chat)[1]}`;
+  place.replaceChildren(...(place.hidden ? [] : [
+    h('div', { class: 'projects-next-line' }, stateMark(chat, 18), h('span', {}, lineText(chat)), h('span', { class: 'projects-next-buttons' }, buttons)),
+    pull?.state === 'failed' && pull.failure && h('pre', { class: 'projects-diff projects-failure', tabIndex: 0 }, pull.failure),
+    problem === 'folder' && ownWorkPanel(codeOf(chat)),
+  ].filter(Boolean)));
+}
+
+// The model of the thread stands where the model of the main chat stands.
+function renderThreadLine(chat) {
+  const line = _threadPane.modeLine;
+  const { thread_endpoint_id: endpointId, thread_model: model, thread_thinking: thinking } = _project;
+  const state = JSON.stringify([chat.endpoint_id, chat.model, chat.thinking, endpointId, model, thinking, _models, isBusy(chat), isArchived(), _project.commands.on, _project.commands.mode]);
+  if (line.dataset.state === state) return;
+  line.dataset.state = state;
+  const select = modelSelect(chat.endpoint_id, chat.model, model ? `${findModel(endpointId, model)?.shown || model}, from the project` : 'No model chosen', {
+    disabled: isBusy(chat) || isArchived(), 'aria-label': 'Model of this thread', title: 'Model of this thread',
     onchange: () => attempt(async () => {
-      const [endpoint_id, model] = readModel(select);
-      await api(`/chats/${chat.id}`, 'PATCH', { endpoint_id, model });
-      await refresh();
+      const [endpoint_id, chosen] = readModel(select);
+      delete line.dataset.state; // also when it was refused, so the line shows the model that it keeps
+      try {
+        await api(`/chats/${chat.id}`, 'PATCH', { endpoint_id, model: chosen });
+      } finally {
+        await refresh();
+      }
     }),
   });
-  const onChanges = _threadPane.view === 'changes';
-  const canMerge = !isArchived() && chat.has_changes && !isOpen(chat) && (chat.pull ? chat.pull.can_merge : !needsPull(chat));
-  const problem = !isOpen(chat) && chat.pull?.problem;
-  const retry = !isArchived() && !isOpen(chat) && problem !== 'folder' && (chat.pull ? chat.pull.can_retry && PULLS[chat.pull.state].retry : needsPull(chat) && 'Open a pull request');
-  const canClose = !isArchived() && !isOpen(chat) && chat.pull?.number > 0 && !['closed', 'merged'].includes(chat.pull.state);
-  head.replaceChildren(...[
-    h('div', { class: 'projects-thread-title' }, iconButton('Back to all threads', 'back', () => show('threads')),
-      h('h2', {}, chat.title),
-      h('span', { class: 'projects-actions' },
-        (chat.has_changes || onChanges) && button(onChanges ? 'Chat' : 'Changes', () => {
-          _threadPane.view = onChanges ? 'chat' : 'changes';
-          renderAll();
-        }),
-        canMerge && button('Merge', () => attempt(() => mergeThread(chat.id)), { kind: 'is-main', symbol: 'merge' }),
-        threadMenuButton(chat.id))),
-    h('div', { class: 'projects-thread-meta projects-muted' }, statusDot(dotKind(chat)),
-      h('span', {}, isResolved(chat) ? `resolved, ${stateText(chat)}` : stateText(chat)),
-      chat.pull?.number > 0 && h('a', { href: chat.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `Pull request #${chat.pull.number}`),
-      chat.pull?.number > 0 && h('span', {}, `into ${codeOf(chat).base_branch}`),
-      _project.folders.length > 1 && h('span', { title: codeOf(chat).repo_path }, `in ${codeOf(chat).name}`),
-      chat.has_changes && h('span', {}, changeText(chat)), select,
-      effortButton(chat)),
-    pullPanel(chat),
-    problem === 'folder' && !isArchived() && ownWorkPanel(codeOf(chat)),
-    (retry || canClose) && h('div', { class: 'projects-pull-actions' },
-      problem === 'login' && signInButton(),
-      retry && button(retry, () => pullAction(chat, 'retry'), { kind: canMerge || problem === 'login' ? '' : 'is-main' }),
-      canClose && button('Close the pull request', () => closePull(chat))),
-    onChanges || doneCheck.panel(chat, workerName(chat), {
-      busy: isBusy(chat), readOnly: isArchived(), open: _doneOpen ?? window.innerWidth >= 768, onToggle: open => { _doneOpen = open; } }),
-    onChanges || timeView.panel(chat),
-  ].filter(node => node instanceof Node));
+  line.replaceChildren(...[select, effortButton(chat), modeButton()].filter(Boolean));
 }
 
 function effortButton(chat) {
@@ -1563,24 +1738,18 @@ function workerName(chat) {
   return (findModel(id, model)?.shown || model).split('/').pop().split('-')[0] || 'the thread';
 }
 
-function pullPanel(chat) {
-  const { pull } = chat;
-  if (!pull || pull.state === 'merged') return null;
-  const note = pull.note && pull.note !== 'Tests are green' && pull.problem !== 'folder' && h('div', { class: 'projects-pull-note' }, pull.note);
+const countedTests = pull => pull.checks.filter(check => check.counts);
+const greenText = pull => `${countedTests(pull).filter(check => ['ok', 'skip'].includes(check.state)).length} of ${countedTests(pull).length}`;
+const TEST_WORDS = { wait: 'running', ok: 'green', skip: 'skipped' };
+
+function testList(pull) {
   const order = check => (check.counts ? { red: 0, wait: 1 }[check.state] ?? 2 : 3);
-  const checks = [...pull.checks].sort((a, b) => order(a) - order(b));
-  const counted = checks.filter(check => check.counts);
-  const list = checks.length > 0 && h('details', {
-    class: 'projects-checks', open: _threadPane.checksOpen ?? ['testing', 'failed'].includes(pull.state),
-  }, h('summary', { onclick: event => { _threadPane.checksOpen = !event.currentTarget.parentElement.open; } }, `Tests on GitHub, ${counted.filter(check => ['ok', 'skip'].includes(check.state)).length} of ${counted.length} green`),
-  h('ul', {}, checks.map(check => {
+  return h('ul', { class: 'projects-checks' }, [...pull.checks].sort((a, b) => order(a) - order(b)).map(check => {
     const [mark, kind] = CHECK_MARKS[check.state];
     return h('li', { class: check.counts ? kind : '' },
       h('span', { class: 'projects-check-mark', 'aria-hidden': 'true' }, mark), h('span', {}, check.name),
-      h('span', { class: 'projects-muted' }, check.counts ? { red: check.note ? `${check.note} failed` : 'failed', wait: 'running', skip: 'skipped' }[check.state] : 'does not count'));
-  })));
-  const failure = pull.state === 'failed' && pull.failure && h('pre', { class: 'projects-diff projects-failure', tabIndex: 0 }, pull.failure);
-  return h('div', { class: 'projects-pull' }, note, list, failure);
+      h('span', { class: 'projects-muted' }, check.counts ? TEST_WORDS[check.state] || [check.note, 'failed'].filter(Boolean).join(' ') : 'does not count'));
+  }));
 }
 
 async function pullAction(chat, action) {
@@ -1605,30 +1774,35 @@ export function diffNode(diff) {
   }));
 }
 
-async function renderChanges(body) {
-  const id = _threadPane.chatId;
-  const changes = await api(`/chats/${id}/changes`);
-  if (id !== _threadPane?.chatId || _threadPane.view !== 'changes' || !body.isConnected) return;
+async function renderChanges(pane) {
+  const changes = await api(`/chats/${pane.chatId}/changes`);
+  if (pane !== _threadPane || pane.view !== 'changes') return;
   // Merging approves exactly the version that is on the screen.
-  _threadPane.shownCommit = changes.head_commit;
+  pane.shownCommit = changes.head_commit;
+  renderNext(chatById(pane.chatId));
   if (!changes.files.length) {
-    body.replaceChildren(h('div', { class: 'projects-empty' }, 'There are no changes to merge.'));
+    pane.other.replaceChildren(h('div', { class: 'projects-empty' }, 'There are no changes to merge.'));
     return;
   }
-  body.replaceChildren(h('div', { class: 'projects-changes' },
-    h('ul', { class: 'projects-changed' }, changes.files.map(file => h('li', {}, file.path,
-      h('span', { class: 'projects-muted' }, ` +${file.added} -${file.removed}`)))),
+  const parts = changes.diff.split(/^(?=diff --git )/m);
+  pane.other.replaceChildren(h('div', { class: 'projects-changes' },
     changes.truncated && h('div', { class: 'is-error' }, 'This change is too large to show completely.'),
-    diffNode(changes.diff)));
+    changes.files.map((file, index) => changedFile(file, parts[index]))));
+}
+
+function changedFile(file, part = '') {
+  const start = part.indexOf('\n@@');
+  const head = start < 0 ? part : part.slice(0, start);
+  const what = head.includes('\nnew file') ? 'new' : head.includes('\ndeleted file') ? 'deleted' : '';
+  return h('details', { class: 'projects-file', open: true },
+    h('summary', {}, icon('right', 14), h('strong', {}, file.path), what && h('small', {}, what),
+      // git gives a dash for a file that is not text
+      file.added !== '-' && h('span', {}, h('span', { class: 'is-plus' }, `+${file.added}`), ' ', h('span', { class: 'is-minus' }, `-${file.removed}`))),
+    start < 0 ? h('p', { class: 'projects-muted' }, part.includes('\nBinary files') ? 'Not a text file' : part ? 'No text to show' : 'Too large to show')
+      : diffNode(part.slice(start + 1).trimEnd()));
 }
 
 async function mergeThread(id) {
-  if (_threadPane.view !== 'changes') {
-    _threadPane.view = 'changes';
-    renderAll();
-    uiModule.showToast('Look at the changes first, then press Merge again');
-    return;
-  }
   const commit = _threadPane.shownCommit;
   if (!commit) return;
   const chat = chatById(id);
@@ -1699,7 +1873,7 @@ function renderFiles() {
   const sent = _files.filter(file => file.kind === 'sent');
   const group = (title, files) => files.length > 0 && h('section', { class: 'projects-files' },
     h('div', { class: 'projects-files-head' }, h('h3', {}, `${title}, ${files.length}`)),
-    h('div', { class: 'projects-strip is-wrapped' }, files.map(file => fileCard(file))));
+    h('div', { class: 'projects-strip' }, files.map(file => fileCard(file))));
   part('body').replaceChildren(...[
     added.section(_project.id, _documents, _openFolders, refresh),
     group('Made by threads', made), group('Pictures that you sent', sent),
@@ -1727,6 +1901,7 @@ function openFile(file) {
     return;
   }
   const from = _tab;
+  leaveList();
   _tab = 'file';
   renderTabs();
   const chat = chatById(file.chat_id);
@@ -1934,7 +2109,7 @@ function renderSettings(body) {
   const goal = textArea(_project.goal, 3, { maxLength: 4000 });
   const instructions = textArea(_project.instructions, 4, { maxLength: 12000 });
   const overview = textArea(_project.overview, 8, { maxLength: 12000 });
-  form(body, 'Settings', [
+  form(body, 'General', [
     noModels(), field('Name', name), field('Goal', goal),
     withEffort('Model of the main chat', main, mainEffort.row), withEffort('Model of the threads', thread, threadEffort.row),
     h('small', { class: 'projects-muted' }, 'Higher effort thinks longer. With Claude it uses more of your plan, with an API model it costs more. A thread follows this, unless you choose another effort in the thread.'),
@@ -1965,7 +2140,18 @@ function renderSettings(body) {
   const others = h('section', { class: 'projects-form projects-github' });
   projectMessages.settings(others, own);
   const code = h('section', { class: 'projects-form projects-github', 'data-part': 'folders' });
-  body.append(code, finished, rules, allowed, others, h('div', { 'data-part': 'github' }));
+  const parts = [['General', [body.firstElementChild]], ['Code and GitHub', [code, h('div', { 'data-part': 'github' })]], ['Finished work', [finished]],
+    ['Commands', [rules]], ['Connections', [allowed, others]]];
+  const page = h('div', { class: 'projects-settings-page' }, parts.map(([, nodes]) => h('div', {}, nodes)));
+  const menu = h('nav', { class: 'projects-settings-menu', 'aria-label': 'Settings' }, parts.map(([name], index) => h('button', { type: 'button', onclick: () => open(index) }, name)));
+  const open = index => {
+    _settings = index;
+    [...page.children].forEach((node, at) => { node.hidden = at !== index; });
+    [...menu.children].forEach((node, at) => node.setAttribute('aria-current', String(at === index)));
+    body.scrollTop = 0;
+  };
+  body.replaceChildren(h('div', { class: 'projects-settings' }, menu, page));
+  open(_settings);
   renderFolders(code);
   renderGithubs();
 }
@@ -2222,7 +2408,7 @@ async function confirmLines(lines, options) {
 const many = (amount, word) => `${amount} ${word}${amount === 1 ? '' : 's'}`;
 
 const activeProjects = () => _projects.filter(project => !project.archived);
-const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+export const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
 
 async function archiveProject(project, on) {
   const working = _projects.find(item => item.id === project.id)?.working || 0;
@@ -2559,6 +2745,11 @@ export async function refreshHome() {
 }
 
 export const whyReady = pull => PULLS[pull]?.why || 'ready to merge';
+
+// The same sign as in the list, for a line of the dashboard.
+export function needMark(kind) {
+  return markNode({ question: ['ask', 'ask'], approval: ['ask', 'wait'], ready: ['check', 'ready'] }[kind] || ['alert', 'bad'], 17);
+}
 
 export const homeVoice = () => (_isHome ? _voice : null);
 

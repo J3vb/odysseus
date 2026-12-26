@@ -707,7 +707,7 @@ class DoneCheck:
         call = f"check-{uuid.uuid4().hex}"
         finish = [] if state["alone"] else [
             {"label": _finish(state["by"]), "detail": "It goes on with the work itself, so nobody checks it after that.", "recommended": True}]
-        ask = {"question": f"This is still not right. {_cut(wrong[0])}{f' And {len(wrong) - 1} more.' if len(wrong) > 1 else ''}", "check": True, "options": [
+        ask = {"question": f"This is still not right. {_cut(wrong[0])}{f' And {len(wrong) - 1} more.' if len(wrong) > 1 else ''}", "options": [
             *finish, {"label": AGAIN, "detail": "The same model goes on with what is wrong.", "recommended": not finish},
             {"label": ACCEPT, "detail": "The work counts as done with these mistakes.", "recommended": False}]}
         text = "Still not right:\n" + "\n".join(f"- {item}" for item in wrong)

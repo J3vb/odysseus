@@ -1121,5 +1121,5 @@ def test_a_field_with_suggestions_can_be_made():
 
 def test_a_thread_without_a_pull_request_shows_no_zeros():
     source = (Path(__file__).resolve().parents[1] / "static/js/projects.js").read_text()
-    head = source[source.index("function renderThreadHead"):source.index("function pullPanel")]
-    assert "pull?.number &&" not in head and head.count("pull?.number > 0 &&") == 3
+    head = source[source.index("function renderThreadHead"):source.index("function renderThreadView")]
+    assert "pull?.number &&" not in source and head.count("pull?.number > 0 &&") == 1
