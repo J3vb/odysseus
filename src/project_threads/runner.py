@@ -22,6 +22,7 @@ from .commands import RUN_COMMAND, Commands, WaitForUser
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
 from .done_check import FROM as CHECK, PROVE_POINT, TOOL as PROVE_TOOL, DoneCheck
+from .eyes import Eyes
 from .git_ops import Git, GitError, remove_folder
 from .github import Github
 from .github_login import GithubLogin
@@ -209,6 +210,7 @@ class Runner:
         self.github_login = GithubLogin(store, connect)
         self.commands = Commands(self)
         self.pictures = Pictures(self)
+        self.eyes = Eyes(self)
         self.connections = Connections(self)
         self.messages = ProjectMessages(self)
         self.schedules = Schedules(self)
@@ -912,7 +914,7 @@ class Runner:
                 if others:
                     extra.append(self.messages.prompt(others))
                 tools = schemas + ([MESSAGE_PROJECT] if others and not on_dashboard else []) + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
-                    self.pictures.schemas(kind))
+                    self.pictures.schemas(kind)) + self.eyes.schemas(kind, target.sees)
                 offer = await asyncio.to_thread(self.connections.offer, chat_id) if kind == "thread" else None
                 if offer:
                     if offer.tokens > budget // 2:
@@ -1060,12 +1062,21 @@ class Runner:
         self.store.add_message(chat_id, "assistant", text, meta)
         self.live[chat_id]["text"] = ""
 
-    async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
-        """The newest pictures of the user, as far as there is room for them."""
-        if not target.sees:
-            return {}
+    def _sees_now(self, target: models.ModelTarget) -> bool:
+        """A model that can see, on a server that did not refuse its pictures a moment ago."""
         since = self._blind.get((target.url, target.model))
-        if since is not None and time.monotonic() - since < _BLIND_SECONDS:
+        return target.sees and (since is None or time.monotonic() - since >= _BLIND_SECONDS)
+
+    def can_see(self, project: dict, chat: dict) -> bool:
+        """If the model of this chat gets pictures at its next step."""
+        try:
+            return self._sees_now(self._target(project, chat))
+        except models.ModelUnavailable:
+            return False
+
+    async def _pictures(self, stored: list[dict], room: int, target: models.ModelTarget) -> dict[str, str]:
+        """The newest pictures of the chat, as far as there is room for them."""
+        if not self._sees_now(target):
             return {}
         wanted = [picture["id"] for message in stored for picture in message["meta"].get("pictures", [])]
         count = min(context.MAX_PICTURES, room // 2 // context.PICTURE_TOKENS)
@@ -1198,6 +1209,9 @@ class Runner:
                 about.update(shown)
             elif name in self.pictures.names:
                 result, pictures = await self.pictures.call(project, chat, files, call, arguments)
+                made.extend(pictures)
+            elif name in self.eyes.names:
+                result, pictures = await asyncio.to_thread(self.eyes.call, project, chat, files, arguments)
                 made.extend(pictures)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)

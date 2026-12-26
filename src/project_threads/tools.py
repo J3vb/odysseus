@@ -4,8 +4,10 @@ Commands are in commands.py, the internet is in web.py."""
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
+import warnings
 from typing import Any, Callable, Optional
 
 from src.agent_runtime.path_policy import _is_sensitive_path
@@ -24,6 +26,11 @@ _MAX_NAMES = 30
 SHOWN_KINDS = {".svg": "image", ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
                ".webp": "image", ".html": "page"}
 _MAX_SHOWN_BYTES = 10_000_000
+# What a model can look at, by the first bytes of the file. The limit is the one for a picture that the user sends.
+_SEEN_KINDS = {b"\x89PNG\r\n\x1a\n": (".png",), b"\xff\xd8\xff": (".jpg", ".jpeg")}
+_MAX_SEEN_BYTES = 5_000_000
+# A small file can hold a picture that takes gigabytes to open. A screen of 5120 by 2880 is 15 million.
+_MAX_SEEN_PIXELS = 20_000_000
 _ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
@@ -38,6 +45,30 @@ _STEP_STATES = {"done": "done", "completed": "done", "doing": "doing", "in_progr
 
 class ToolError(ValueError):
     pass
+
+
+def _open_picture(name: str, content: bytes) -> None:
+    """Refuse a picture that cannot be opened in full, or that is too large to open.
+
+    The model server refuses a whole question when one picture in it is damaged. That picture stays in the chat, so
+    every later step would fail on it."""
+    from PIL import Image
+
+    try:
+        with warnings.catch_warnings():
+            # Pillow warns from 89 million pixels. The limit here is lower, and it is checked before the picture is opened.
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as image:
+                width, height = image.size
+                if width * height > _MAX_SEEN_PIXELS:
+                    raise ToolError(f"{name} is {width} by {height} pixels. That is too large to look at, make a smaller picture.")
+                image.load()
+    except ToolError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ToolError(f"{name} has too many pixels to look at. Make a smaller picture.") from exc
+    except Exception as exc:  # Pillow has many errors for a damaged file, and each of them means the same here
+        raise ToolError(f"{name} cannot be opened as a picture. It is damaged or not complete. Make it again.") from exc
 
 
 def _schema(name: str, description: str, properties: dict, required: tuple[str, ...]) -> dict:
@@ -459,6 +490,25 @@ class FileTools:
         if len(data) > _MAX_SHOWN_BYTES:
             raise ToolError("The content is too long")
         return name, kind, data
+
+    def load_picture(self, path: str) -> tuple[str, bytes]:
+        """Name and bytes of a picture in the project that a model can look at."""
+        full, relative = self._resolve(path)
+        extension = os.path.splitext(relative)[1].lower()
+        if extension in (".svg", ".html", ".htm"):
+            raise ToolError(f"{relative} is text, not a picture. Read it with read_file, or make a screenshot of it and look at that.")
+        if not any(extension in names for names in _SEEN_KINDS.values()):
+            raise ToolError("Only .png and .jpg pictures can be looked at")
+        if not os.path.isfile(full):
+            raise ToolError(f"{relative} does not exist")
+        with open(full, "rb") as handle:
+            content = handle.read(_MAX_SEEN_BYTES + 1)
+        if len(content) > _MAX_SEEN_BYTES:
+            raise ToolError(f"{relative} is too large to look at, the most is {_MAX_SEEN_BYTES // 1_000_000} MB. Make a smaller picture.")
+        if not any(content.startswith(start) for start in _SEEN_KINDS):
+            raise ToolError(f"{relative} is not a .png or .jpg picture inside")
+        _open_picture(relative, content)
+        return relative, content
 
     def delete_file(self, path: str) -> str:
         full, relative = self._resolve(path)

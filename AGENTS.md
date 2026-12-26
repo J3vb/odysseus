@@ -13,4 +13,5 @@ This is a fork of Odysseus. Work goes into the branch `custom`.
       python3 scripts/demo_app.py screen.png --click "#tool-projects-btn" --click "text=Sample project"
 
   `python3 scripts/demo_app.py --help` tells about the other steps. What your change needs and is not in the sample data, add
-  in `add_sample_data`. Show the picture with `show_file` and remove the file after that.
+  in `add_sample_data`. Look at the picture yourself with `look_at_picture` when you have that tool, and repair what is
+  not right. Then show it with `show_file` and remove the file after that.

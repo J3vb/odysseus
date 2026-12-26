@@ -19,6 +19,9 @@ _PRUNE_EVERY = 500
 ACTIVE_STATUSES = ("queued", "running")
 ASKING = "asking"
 WAITING = "waiting"
+# Kinds of shown files that are not made to show: a picture that the user sent, and one that a model looked at.
+SENT, SEEN = "sent", "seen"
+KEEP_SEEN = 12
 # A thread that waits for an answer is not finished, so its work is not sent or merged yet. WAITING is for a command.
 OPEN_STATUSES = (*ACTIVE_STATUSES, ASKING, WAITING)
 
@@ -952,45 +955,74 @@ class Store:
     def shown_path(self, file_id: str) -> str:
         return os.path.join(self.folder, "shown", file_id)
 
+    @staticmethod
+    def _free_name(db, chat_id: str, name: str) -> str:
+        """This name, or the same with a number when the chat already has a file with it."""
+        stem, extension = os.path.splitext(name)
+        taken = {row["name"] for row in db.execute("SELECT name FROM shown_files WHERE chat_id = ?", (chat_id,))}
+        count = 1
+        while name in taken:
+            count += 1
+            name = f"{stem} {count}{extension}"
+        return name
+
     def show_file(self, project_id: str, chat_id: str, name: str, kind: str, content: bytes) -> None:
+        """A file that a chat shows takes the place of the one it showed before under that name.
+
+        A picture with that name that the user sent or that the model looked at is another picture. It stays, with a number
+        in its name, because a chat has one file per name."""
         with self._lock:
             with self._db() as db:
-                old = db.execute(
-                    "SELECT id FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'",
-                    (chat_id, name)).fetchone()
+                same = db.execute("SELECT id, kind FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
+            stays = same is not None and same["kind"] in (SENT, SEEN)
             file_id = uuid.uuid4().hex
             os.makedirs(os.path.join(self.folder, "shown"), mode=0o700, exist_ok=True)
             with open(self.shown_path(file_id), "wb") as handle:
                 handle.write(content)
             with self._db() as db:
-                db.execute("DELETE FROM shown_files WHERE chat_id = ? AND name = ? AND kind != 'sent'", (chat_id, name))
+                if stays:
+                    db.execute("UPDATE shown_files SET name = ? WHERE id = ?", (self._free_name(db, chat_id, name), same["id"]))
+                elif same:
+                    db.execute("DELETE FROM shown_files WHERE id = ?", (same["id"],))
                 db.execute(
                     "INSERT INTO shown_files (id, project_id, chat_id, name, kind, size, created_at) "
                     "VALUES (?,?,?,?,?,?,?)",
                     (file_id, project_id, chat_id, name, kind, len(content), time.time()))
-            if old:
+            if same and not stays:
                 try:
-                    os.remove(self.shown_path(old["id"]))
+                    os.remove(self.shown_path(same["id"]))
                 except OSError:
                     pass
 
     def add_sent_picture(self, project_id: str, chat_id: str, name: str, content: bytes) -> dict:
-        return self.add_picture(project_id, chat_id, name, content, "sent")
+        return self.add_picture(project_id, chat_id, name, content, SENT)
 
     def add_picture(self, project_id: str, chat_id: str, name: str, content: bytes, kind: str) -> dict:
         """Keep a picture next to the older ones. Pasted screenshots often have the same name, so it can get a number."""
-        stem, extension = os.path.splitext(name)
         with self._lock:
             with self._db() as db:
-                taken = {row["name"] for row in db.execute("SELECT name FROM shown_files WHERE chat_id = ?", (chat_id,))}
-            count = 1
-            while name in taken:
-                count += 1
-                name = f"{stem} {count}{extension}"
+                name = self._free_name(db, chat_id, name)
             self.show_file(project_id, chat_id, name, kind, content)
             with self._db() as db:
                 row = db.execute("SELECT id FROM shown_files WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
         return {"id": row["id"], "name": name}
+
+    def add_seen_picture(self, project_id: str, chat_id: str, name: str, content: bytes) -> dict:
+        """Keep a picture that the model of a chat looked at. Every look is kept apart, so before and after a change stay
+        next to each other. Only the newest ones stay, because a thread can look many times."""
+        with self._lock:
+            kept = self.add_picture(project_id, chat_id, name, content, SEEN)
+            with self._db() as db:
+                old = [row["id"] for row in db.execute(
+                    "SELECT id FROM shown_files WHERE chat_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC "
+                    "LIMIT -1 OFFSET ?", (chat_id, SEEN, KEEP_SEEN))]
+                db.executemany("DELETE FROM shown_files WHERE id = ?", [(file_id,) for file_id in old])
+            for file_id in old:
+                try:
+                    os.remove(self.shown_path(file_id))
+                except OSError:
+                    pass
+        return kept
 
     def list_shown_files(self, project_id: str) -> list[dict]:
         with self._db() as db:

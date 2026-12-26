@@ -25,6 +25,7 @@ from src.path_confinement import PathEscape
 from .git_ops import remove_folder
 from .commands import is_only_looking
 from .models import ModelTarget
+from .store import SEEN, SENT
 from .tools import FileTools, ToolError
 
 FROM = "check"
@@ -653,7 +654,8 @@ class DoneCheck:
 
     def _shown(self, project: dict, chat: dict, clone: str, head: str) -> tuple[str, list[dict]]:
         """What the thread showed the user with show_file. That is not part of the code, so the checker cannot find it there."""
-        shown = [item for item in self._store.list_shown_files(project["id"]) if item["chat_id"] == chat["id"] and item["kind"] != "sent"]
+        shown = [item for item in self._store.list_shown_files(project["id"])
+                 if item["chat_id"] == chat["id"] and item["kind"] not in (SENT, SEEN)]
         changed_at = int(self._runner.git.out(clone, "show", "-s", "--format=%ct", head).strip() or 0)
         lines, texts, pictures, room = [], [], [], _SHOWN_CHARS
         for item in shown:
