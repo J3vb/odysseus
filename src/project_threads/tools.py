@@ -237,6 +237,42 @@ def _cut(text: str) -> str:
     return text[:_MAX_OUTPUT_CHARS] + f"\n[cut off, {len(text) - _MAX_OUTPUT_CHARS} more characters]"
 
 
+def lines_part(name: str, lines: list[str], start_line: int, line_count: int) -> str:
+    """The asked lines of a text, as far as whole lines fit in one answer. The first line says which lines these are.
+
+    Cutting it like other output would stop in the middle of a line, while the first line still names all asked lines. A model
+    that goes on after them then misses a part without knowing it."""
+    first = max(1, int(start_line))
+    asked = lines[first - 1:first - 1 + max(1, min(int(line_count), _MAX_LINES))]
+    if not asked:
+        return f"[{name} has {len(lines)} lines]\n"
+
+    def header(last: int) -> str:
+        return f"[{name}, lines {first}-{last} of {len(lines)}]"
+
+    def go_on(last: int) -> str:
+        return f"[This answer is full and stops after line {last}. Go on with start_line={last + 1}.]"
+
+    end = first + len(asked) - 1
+    if len(header(end)) + 1 + len("\n".join(asked)) <= _MAX_OUTPUT_CHARS:
+        return header(end) + "\n" + "\n".join(asked)
+    room, size, fit = _MAX_OUTPUT_CHARS - len(header(end)) - len(go_on(end)) - 2, -1, 0
+    for line in asked:
+        size += len(line) + 1
+        if size > room:
+            break
+        fit += 1
+    if not fit:
+        def too_long(count: int) -> str:
+            return (f"[Line {first} is too long for one answer: this is only the first {count} of its {len(asked[0])} characters. "
+                    f"The next line is start_line={first + 1}.]")
+
+        shown = asked[0][:_MAX_OUTPUT_CHARS - len(header(first)) - len(too_long(len(asked[0]))) - 2]
+        return header(first) + "\n" + shown + "\n" + too_long(len(shown))
+    last = first + fit - 1
+    return header(last) + "\n" + "\n".join(asked[:fit]) + "\n" + go_on(last)
+
+
 def _is_blocked_name(relative: str) -> bool:
     parts = [part.casefold().rstrip(". ") for part in relative.replace("\\", "/").split("/")]
     if any(part == ".git" or part.startswith("git~") for part in parts):
@@ -320,13 +356,7 @@ class FileTools:
 
     def read_file(self, path: str, start_line: int = 1, line_count: int = _MAX_LINES) -> str:
         full, relative = self._resolve(path)
-        lines = self._read(full, relative).splitlines()
-        first = max(1, int(start_line))
-        count = max(1, min(int(line_count), _MAX_LINES))
-        part = lines[first - 1:first - 1 + count]
-        last = first + len(part) - 1
-        header = f"[{relative}, lines {first}-{last} of {len(lines)}]" if part else f"[{relative} has {len(lines)} lines]"
-        return header + "\n" + "\n".join(part)
+        return lines_part(relative, self._read(full, relative).splitlines(), start_line, line_count)
 
     def search_files(self, text: str, path: str = "") -> str:
         if not isinstance(text, str) or not text.strip() or "\n" in text:

@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.project_threads import code_rules, context, library, memory, models, schedules
+from src.project_threads.done_check import DoneCheck
 from src.project_threads.git_ops import Git, GitError, MergeConflict
 from src.project_threads.runner import Busy, Runner
 from src.project_threads.store import RESOLVE_AFTER_S, Store, is_resolved, redact
@@ -147,6 +148,65 @@ def test_an_edit_with_windows_line_endings_does_not_double_them(tools, repo, old
     (repo / "w.txt").write_bytes(b"b\r\na\r\n")
     tools.call("edit_file", {"path": "w.txt", "old_text": old_text, "new_text": old_text + "\r\nc"})
     assert (repo / "w.txt").read_bytes() == old_text.encode() + b"\r\nc" + b"b\r\na\r\n"[len(old_text):]
+
+
+def _long_lines(count):
+    return [f"line {number} " + "x" * 70 for number in range(1, count + 1)]
+
+
+def test_a_short_part_is_read_as_asked(tools, repo):
+    (repo / "a.txt").write_text("one\ntwo\nthree\n")
+    assert tools.call("read_file", {"path": "a.txt"}) == "[a.txt, lines 1-3 of 3]\none\ntwo\nthree"
+    assert tools.call("read_file", {"path": "a.txt", "start_line": 2, "line_count": 1}) == "[a.txt, lines 2-2 of 3]\ntwo"
+    assert tools.call("read_file", {"path": "a.txt", "start_line": 9}) == "[a.txt has 3 lines]\n"
+
+
+def test_a_long_part_stops_at_a_whole_line_and_says_where_it_goes_on(tools, repo):
+    lines = _long_lines(900)
+    (repo / "long.py").write_text("\n".join(lines) + "\n")
+    got, first, answers = [], 1, 0
+    while first <= len(lines):
+        answer = tools.call("read_file", {"path": "long.py", "start_line": first})
+        head, *body = answer.split("\n")
+        is_full = body[-1].startswith("[This answer is full")
+        last = first + len(body) - 1 - is_full
+        # The first line names the lines that are really there, never the ones that were asked and left out.
+        assert head == f"[long.py, lines {first}-{last} of 900]" and len(answer) <= 16_000 and "cut off" not in answer
+        assert is_full == (last < min(900, first + 399))
+        if is_full:
+            assert body.pop() == f"[This answer is full and stops after line {last}. Go on with start_line={last + 1}.]"
+        got, first, answers = got + body, last + 1, answers + 1
+    assert got == lines and answers > 3
+
+
+def test_a_line_that_is_too_long_is_shown_in_part(tools, repo):
+    (repo / "min.js").write_text("a\n" + "b" * 40_000 + "\nc\n")
+    assert tools.call("read_file", {"path": "min.js"}) == (
+        "[min.js, lines 1-1 of 3]\na\n[This answer is full and stops after line 1. Go on with start_line=2.]")
+    answer = tools.call("read_file", {"path": "min.js", "start_line": 2})
+    head, shown, note = answer.split("\n")
+    assert head == "[min.js, lines 2-2 of 3]" and shown == "b" * len(shown) and 15_000 < len(answer) <= 16_000
+    assert note == (f"[Line 2 is too long for one answer: this is only the first {len(shown)} of its 40000 characters. "
+                    "The next line is start_line=3.]")
+    assert tools.call("read_file", {"path": "min.js", "start_line": 3}) == "[min.js, lines 3-3 of 3]\nc"
+
+
+def test_a_long_project_file_is_read_in_whole_lines(tools, repo, tmp_path):
+    store, lines = Store(str(tmp_path / "data")), _long_lines(500)
+    project = store.create_project("me", "Test", str(repo), "custom")
+    library.add(store, project["id"], "notes.md", "\n".join(lines).encode())
+    answer = library.LibraryTools(store, project["id"], tools, can_copy=False).call("read_project_file", {"name": "notes.md"})
+    head, *body, note = answer.split("\n")
+    assert head == f"[notes.md, lines 1-{len(body)} of 500]" and body == lines[:len(body)] and len(answer) <= 16_000
+    assert note == f"[This answer is full and stops after line {len(body)}. Go on with start_line={len(body) + 1}.]"
+
+
+def test_the_checker_still_gets_every_line_of_a_long_file(tools, repo):
+    lines = _long_lines(600)
+    (repo / "long.py").write_text("\n".join(lines) + "\n")
+    text = DoneCheck._files(tools, ["long.py"])
+    assert [line for line in text.split("\n") if line.startswith("line ")] == lines
+    assert "[long.py, lines 1-" in text and " of 600]" in text
 
 
 def test_read_only_tools_have_no_write(repo, tmp_path):
