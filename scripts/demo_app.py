@@ -59,12 +59,18 @@ def environment(folder: str, port: int) -> dict[str, str]:
             "ANONYMIZED_TELEMETRY": "False"}
 
 
-def sample_picture(width: int = 480, height: int = 270) -> bytes:
-    """A small picture of a page with a title and a few lines, as a .png."""
+def sample_picture(width: int = 480, height: int = 270, game: str = "") -> bytes:
+    """A small picture of a page with a title and a few lines, as a .png. Or of a game: "black" with only its score, or "player"."""
     import struct
     import zlib
 
     def colour(x: int, y: int) -> tuple[int, int, int]:
+        if game:
+            if 14 <= y < 22 and (16 <= x < 76 or width - 70 <= x < width - 16):
+                return 200, 200, 200
+            if game == "player" and y >= height - 40:
+                return 46, 110, 62
+            return (236, 150, 40) if game == "player" and height - 76 <= y and 96 <= x < 132 else (8, 8, 10)
         if y < 36:
             return 38, 50, 72
         if 60 <= y < 74 and 24 <= x < 190:
@@ -159,6 +165,25 @@ def add_sample_data(folder: str) -> None:
         pictures = {"pictures": [{"id": seen["id"], "name": "shots/screen.png"}]} if name == "look_at_picture" else {}
         store.add_message(looked, "tool", result, {"call_id": call["id"], "name": name, "ok": True, **pictures})
     store.add_message(looked, "assistant", "The page shows the hours of a run now. I looked at a screenshot of it: the title and the four lines are there.")
+    # A thread that checked the page of the project in a browser, before and after a repair. See src/project_threads/page_check.py.
+    game = thread("Start button of the game", "done", [("user", "Nothing happens when I press Start in the game")],
+                  summary="The game starts when you press Start.")
+    checks = (
+        ("The screen stays black after Start. The console names game.js line 42: player is undefined. I repair that first.", True,
+         {"address": "http://localhost:5173/", "clicked": ["Start"], "missed": "", "count": 1,
+          "errors": [{"text": "TypeError: player is undefined", "place": "game.js:42"}]}),
+        ("The game starts when you press Start now. I checked the page again: the player is on the screen and the console has no errors.", False,
+         {"address": "http://localhost:5173/", "clicked": ["Start"], "missed": "", "count": 0, "errors": []}))
+    for number, (answer, black, found) in enumerate(checks):
+        change = {"id": f"change-{number}", "type": "function", "function": {
+            "name": "edit_file" if number else "read_file", "arguments": json.dumps({"path": "game.js"})}}
+        check = {"id": f"check-{number}", "type": "function", "function": {"name": "check_page", "arguments": json.dumps({"click": ["Start"]})}}
+        store.add_message(game, "assistant", "", {"tool_calls": [change, check]})
+        store.add_message(game, "tool", "Changed game.js" if number else "const player = players[0];", {"call_id": change["id"], "name": change["function"]["name"], "ok": True})
+        shot = store.add_seen_picture(project["id"], game, "page.png", sample_picture(game="black" if black else "player"))
+        store.add_message(game, "tool", f"[Checked the page in {9 - number} s: http://localhost:5173/]", {
+            "call_id": check["id"], "name": "check_page", "ok": True, "page": found, "pictures": [{"id": shot["id"], "name": "page.png"}], "seconds": 9 - number})
+        store.add_message(game, "assistant", answer)
 
     # A finished exam on the sample tasks, so the Progress tab of Second brain has results to copy and runs to open. See src/project_threads/exam.py.
     exam_folder = os.path.join(DATA_DIR, "project_threads", "exam")
@@ -252,13 +277,15 @@ class Browser:
             raise DemoError("There is no Chromium here. Set CHROME_BIN when it is in another place.")
         theirs_in, self._out = os.pipe()
         self._in, theirs_out = os.pipe()
-        # The browser reads from 3 and writes to 4. First out of the way, because these pipes can have those numbers already.
-        script = 'exec 10<&"$1" 11>&"$2"; exec 3<&10 4>&11 10<&- 11>&-; shift 2; exec "$@"'
-        self._process = subprocess.Popen(
-            ["bash", "-c", script, "-", str(theirs_in), str(theirs_out), program, "--headless=new", "--no-sandbox", "--disable-gpu",
-             "--disable-dev-shm-usage", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
-             f"--user-data-dir={os.path.join(folder, 'browser')}", f"--window-size={size[0]},{size[1]}", "about:blank"],
-            pass_fds=(theirs_in, theirs_out), env={**os.environ, "HOME": folder, "TMPDIR": folder}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        # The browser reads from 3 and writes to 4. This puts the two pipes there, whatever numbers they have here.
+        from src.project_threads.page_probe import launch
+        self._process = launch(
+            [program, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+             "--disable-background-networking", "--remote-debugging-pipe", f"--user-data-dir={os.path.join(folder, 'browser')}",
+             f"--window-size={size[0]},{size[1]}", "about:blank"],
+            theirs_in, theirs_out, env={**os.environ, "HOME": folder, "TMPDIR": folder}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.close(theirs_in)
         os.close(theirs_out)
         self._count, self._rest, self._session, self.errors = 0, b"", "", []

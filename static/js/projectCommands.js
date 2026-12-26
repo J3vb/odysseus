@@ -218,5 +218,35 @@ export function commandParts({ h, icon, button, api, attempt, popMenu, confirmLi
     }
   }
 
-  return { line, row, question, settings, modeButton, wants: chat => (chat.asked ? sentence('Wants to run', chat.asked.command).text : ['Wants to run a command']) };
+  // The part "Page check" of the project settings: how a thread starts the page of this project to look at it.
+  function pageCheck(section, project, saved) {
+    const input = (value, placeholder, maxLength) => h('input', {
+      type: 'text', class: 'projects-field-input', value, placeholder, maxLength, spellcheck: false, autocapitalize: 'off' });
+    const command = input(project.page_command, 'npm run dev', 500);
+    const address = input(project.page_address, 'http://localhost:5173/', 300);
+    const save = h('button', { type: 'submit', class: 'projects-btn' }, 'Save');
+    const field = (label, node) => h('label', { class: 'projects-field' }, h('span', {}, label), node);
+    section.replaceChildren(...[
+      h('h2', {}, 'Page check'),
+      h('div', { class: 'projects-field' }, 'A thread opens the page of this project in a browser, clicks in it, reads the console and looks at a screenshot. '
+        + 'That happens in its own copy of the code, without internet and without your keys, so it does not ask you first.'),
+      !project.commands.on && h('div', { class: 'projects-muted' }, 'This works when threads can run commands. That is off for this project.'),
+      h('form', {
+        class: 'projects-page-check',
+        onsubmit: async event => {
+          event.preventDefault();
+          save.disabled = true;
+          const fresh = await attempt(() => api(`/projects/${project.id}/page-check`, 'PUT', { command: command.value, address: address.value }));
+          save.disabled = false;
+          if (!fresh) return;
+          saved(fresh);
+          if (section.isConnected) pageCheck(section, fresh, saved);
+        },
+      }, field('Start command', command), field('Address of the page', address),
+      h('div', { class: 'projects-muted' }, 'Leave both empty when the page is only files. Odysseus then opens index.html.'),
+      h('div', {}, save)),
+    ].filter(Boolean));
+  }
+
+  return { line, row, question, settings, pageCheck, modeButton, wants: chat => (chat.asked ? sentence('Wants to run', chat.asked.command).text : ['Wants to run a command']) };
 }

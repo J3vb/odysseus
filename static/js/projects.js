@@ -92,7 +92,7 @@ const ACTIONS = {
   search_chat: [text => `Looked for "${text}" in this chat`, count => `Looked for ${count} things in this chat`],
 };
 // These show something in the chat themselves, so they need no line in the list.
-const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'save_brain', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', ...CHANGES];
+const OWN_PLACE = ['start_thread', 'suggest_threads', 'update_overview', 'show_file', 'update_steps', 'ask_user', 'remember', 'save_brain', 'message_thread', 'message_project', 'read_settings', 'answer_question', 'propose_project', 'check_page', ...CHANGES];
 const FROM = { main: 'From the main chat', schedule: 'Scheduled', problem: 'From the tab Problems' };
 const sentBy = meta => FROM[meta.from] || projectMessages.from(meta);
 const CHECK_MARKS = { ok: ['✓', 'is-green'], skip: ['✓', 'is-green'], red: ['✕', 'is-red'], wait: ['·', 'is-wait'] };
@@ -666,12 +666,14 @@ class ChatPane {
     const made = message.meta.name === 'make_pictures'
       ? (message.meta.pictures || []).map(picture => _files.find(item => item.id === picture.id)).filter(Boolean) : [];
     const seen = seenBy(message);
+    const checked = checkedPage(message);
     const isBelow = Boolean(thread) && this.reports.get(thread.id) > message.id && Boolean(needsUser(thread));
-    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), seen.map(item => item.file.id), thread && [thread.title, stateText(thread), markKind(thread), isBelow]], () => {
+    const shown = this.keep(message.id, [file?.id, made.map(item => item.id), seen.map(item => item.file.id), checked && [checked.file?.id], thread && [thread.title, stateText(thread), markKind(thread), isBelow]], () => {
       if (thread) return isBelow ? startedLine(thread) : startedRow(thread);
       if (file) return file.kind === 'page' ? fileCard(file) : shownFile(file);
       if (made.length) return h('div', { class: `projects-made ${made.length > 1 ? 'is-many' : ''}` }, made.map(madeCard));
       if (seen.length) return h('div', { class: 'projects-strip' }, seen.map(seenCard));
+      if (checked) return pageCard(checked);
       if (message.meta.passed) return home.passed(message);
       if (message.meta.sent_to) return projectMessages.sent(message, calls.get(message.meta.call_id));
       if (message.meta.ok && message.meta.name === 'remember') {
@@ -869,6 +871,10 @@ function actionLines(tools, calls) {
       groups.push({ line: { text: 'The message to another project was not sent', status: 'failed' } });
       continue;
     }
+    if (name === 'check_page' && !ok) {
+      groups.push({ line: { text: 'Could not check the page', status: 'failed' } });
+      continue;
+    }
     if (!ok || OWN_PLACE.includes(name)) continue;
     const detail = toolDetail(calls.get(message.meta.call_id));
     const last = groups[groups.length - 1];
@@ -988,6 +994,32 @@ function seenBy(message) {
 function seenCard({ file, name }) {
   return h('button', { type: 'button', class: 'projects-card is-seen', title: `The model looked at ${name}`, onclick: () => openFile(file) },
     filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, `Looked at ${name.split('/').pop()}`)));
+}
+
+// What the model of a thread found when it checked the page of the project. The screenshot is there as long as it is kept.
+function checkedPage(message) {
+  const { name, page, pictures, seconds } = message.meta;
+  if (name !== 'check_page' || !page) return null;
+  const [picture] = pictures || [];
+  return { ...page, seconds, picture: picture?.name, file: picture && _files.find(item => item.id === picture.id) };
+}
+
+function pageCard({ address, clicked, missed, errors, count, seconds, picture, file }) {
+  const fact = (label, ...lines) => h('div', {}, h('span', {}, label), ...lines);
+  return h('div', { class: 'projects-page' },
+    h('div', { class: 'projects-page-head is-done' },
+      h('span', { class: 'projects-steps-mark', role: 'img', 'aria-label': 'done' }, icon('check', 18)),
+      h('strong', {}, 'Checked the page'), seconds >= 0 && h('small', {}, `${seconds} s`)),
+    h('div', { class: 'projects-page-body' },
+      h('div', { class: 'projects-page-facts' },
+        fact('Address', h('code', {}, address)),
+        (clicked.length > 0 || missed) && fact('Clicked', clicked.length > 0 && h('div', {}, clicked.join(', ')),
+          missed && h('div', { class: 'is-error' }, `Not found: ${missed}`)),
+        fact('Console', h('div', { class: count ? 'is-error' : '' }, count ? `${count} error${count > 1 ? 's' : ''}` : 'No errors'),
+          errors.map(error => h('div', { class: 'projects-page-error is-error' }, h('code', {}, error.text), error.place && h('small', {}, error.place))),
+          count > errors.length && h('div', { class: 'projects-muted' }, `and ${count - errors.length} more`))),
+      file && h('button', { type: 'button', class: 'projects-card is-seen', title: 'The screenshot of the page', onclick: () => openFile(file) },
+        filePreview(file, true), h('span', { class: 'projects-card-name' }, h('span', {}, picture)))));
 }
 
 const inGb = bytes => `${(bytes / 1024 ** 3).toFixed(bytes < 10 * 1024 ** 3 ? 1 : 0)} GB`;
@@ -1282,8 +1314,19 @@ function commandSettings(section) {
   const own = _project.id;
   commands.settings(section, _project, project => {
     if (_project?.id !== own) return;
+    const turned = project.commands.on !== _project.commands.on;
     _project = project;
     renderModelLine();
+    // The page check says if it can work. What the user typed there stays when nothing changes for it.
+    if (turned && part('page-check')) pageCheckSettings(part('page-check'));
+  });
+}
+
+function pageCheckSettings(section) {
+  const own = _project.id;
+  commands.pageCheck(section, _project, project => {
+    if (_project?.id === own) _project = project;
+    uiModule.showToast('Page check saved');
   });
 }
 
@@ -2148,6 +2191,8 @@ function renderSettings(body) {
   const own = _project.id;
   const rules = h('section', { class: 'projects-form projects-github', 'data-part': 'rules' });
   commandSettings(rules);
+  const pageCheck = h('section', { class: 'projects-form projects-github', 'data-part': 'page-check' });
+  pageCheckSettings(pageCheck);
   const finished = h('section', { class: 'projects-form projects-github' });
   doneCheck.settings(finished, _project, { name: _checker, model: _models.find(item => item.where === 'subscription' && item.shown === _checker) }, modelSelect, readModel, async fields => {
     const project = await api(`/projects/${own}`, 'PATCH', fields);
@@ -2160,7 +2205,7 @@ function renderSettings(body) {
   projectMessages.settings(others, own);
   const code = h('section', { class: 'projects-form projects-github', 'data-part': 'folders' });
   const parts = [['General', [body.firstElementChild]], ['Code and GitHub', [code, h('div', { 'data-part': 'github' })]], ['Finished work', [finished]],
-    ['Commands', [rules]], ['Connections', [allowed, others]]];
+    ['Commands', [rules, pageCheck]], ['Connections', [allowed, others]]];
   const page = h('div', { class: 'projects-settings-page' }, parts.map(([, nodes]) => h('div', {}, nodes)));
   const menu = h('nav', { class: 'projects-settings-menu', 'aria-label': 'Settings' }, parts.map(([name], index) => h('button', { type: 'button', onclick: () => open(index) }, name)));
   const open = index => {

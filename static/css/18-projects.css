@@ -376,8 +376,10 @@ body.projects-open .chat-container { display: none; }
 .projects-command-risk { color: var(--warn); font-size: 13px; }
 .projects-command-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .projects-command-buttons .projects-btn { flex-wrap: wrap; gap: 0 6px; padding: 6px 14px; white-space: normal; text-align: left; }
-.projects-view :is(.projects-command, .projects-rules, .projects-step-text, .projects-row-now, .projects-ask, .projects-next-line, .projects-done, summary) code { padding: 0; border: 0; background: none; color: inherit; font: 12.5px/1.5 'Fira Code', monospace; overflow-wrap: anywhere; }
+.projects-view :is(.projects-command, .projects-rules, .projects-step-text, .projects-row-now, .projects-ask, .projects-next-line, .projects-done, .projects-page, summary) code { padding: 0; border: 0; background: none; color: inherit; font: 12.5px/1.5 'Fira Code', monospace; overflow-wrap: anywhere; }
 .projects-view summary code + .projects-muted { margin-left: 10px; white-space: nowrap; }
+.projects-page-check { display: flex; flex-direction: column; gap: 12px; }
+.projects-page-check input { font: 13px/1.5 'Fira Code', monospace; }
 .projects-rules { display: grid; gap: 4px; }
 .projects-rules strong { color: inherit; font-weight: 600; }
 .projects-rules ul { display: grid; gap: 6px; margin: 6px 0 2px; padding: 0; list-style: none; }
@@ -552,6 +554,18 @@ body.projects-open .chat-container { display: none; }
 .projects-card.is-seen { width: min(280px, 100%); }
 .projects-card.is-seen .projects-preview { height: auto; min-height: 82px; }
 .projects-card.is-seen img { height: auto; max-height: 200px; object-fit: contain; }
+/* What the model found when it checked the page: the facts left, the screenshot right, and under each other where it is narrow. */
+.projects-page { padding: 12px 14px; border: 1px solid var(--projects-line); border-radius: 10px; }
+.projects-page-head { display: flex; align-items: center; gap: 10px; line-height: 1.4; }
+.projects-page-head strong { flex: 1; min-width: 0; font-weight: 600; }
+.projects-page-head small { font-size: 13px; opacity: 0.7; white-space: nowrap; }
+.projects-page-body { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 20px; margin-top: 10px; }
+.projects-page-facts { flex: 2 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere; }
+.projects-page-facts > div > span { display: block; font-size: 13px; opacity: 0.7; }
+.projects-page-error { margin-top: 2px; }
+.projects-page-error :is(code, small) { display: block; }
+.projects-page-error small { color: var(--fg); font: 12.5px/1.5 'Fira Code', monospace; opacity: 0.7; }
+.projects-page .projects-card { flex: 1 1 220px; max-width: 320px; }
 .projects-card-name { display: flex; justify-content: space-between; gap: 8px; padding: 7px 10px; font-size: 13px; }
 .projects-card-name > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .projects-preview { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; border-radius: 8px; margin-bottom: 16px; }

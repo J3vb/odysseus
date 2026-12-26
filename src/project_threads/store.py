@@ -235,6 +235,8 @@ _ADDED_COLUMNS = (
     ("chats", "pr_turn", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_approved", "INTEGER NOT NULL DEFAULT 0"),
     ("chats", "pr_heard", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "page_command", "TEXT NOT NULL DEFAULT ''"),
+    ("projects", "page_address", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # What belongs to a code folder. A project holds this for its first folder, the table folders for the others.
