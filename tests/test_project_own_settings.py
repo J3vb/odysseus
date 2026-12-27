@@ -6,8 +6,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.project_threads import commands, models, own_settings
+from pydantic import ValidationError
+
+from routes.project_thread_routes import Schedule
+from src.project_threads import commands, models, own_settings, schedules
 from src.project_threads.git_ops import GitError
+from src.project_threads.tools import ToolError
 from tests.test_project_threads import call, git, repo, settle, setup  # noqa: F401
 
 WEDNESDAY = datetime(2026, 12, 23, 20, 0, tzinfo=ZoneInfo("Europe/Brussels")).timestamp()
@@ -276,3 +280,135 @@ async def test_a_yes_to_full_access_answers_the_open_question_of_a_thread(app, m
     runner.store.update_chat(main["id"], asked=json.dumps({**saved, "answer": "yes"}))
     runner.settings.call(project, main, asked, values)
     assert resumed == [chat["id"]]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("15m", "every 15m"),
+    ("every 15m", "every 15m"),
+    ("every 15 minutes", "every 15m"),
+    ("30m", "every 30m"),
+    ("hourly", "every 1h"),
+    ("every hour", "every 1h"),
+    ("60 minutes", "every 1h"),
+    ("2h", "every 2h"),
+    ("every 2 hours", "every 2h"),
+    ("5m", "every 5m"),
+    ("24h", "every 24h"),
+    ("1440m", "every 24h"),
+])
+def test_clean_interval_accepts_friendly_forms_within_bounds(raw, expected):
+    assert schedules.clean_interval(raw) == expected
+    assert schedules.interval_seconds(raw) == schedules.interval_seconds(expected)
+
+
+@pytest.mark.parametrize("bad", ["4m", "every 1m", "0m", "25h", "every 25 hours", "1.5h", "daily", "once", ""])
+def test_clean_interval_rejects_out_of_bounds_or_invalid_forms(bad):
+    assert schedules.interval_seconds(bad) is None
+    with pytest.raises(ToolError):
+        schedules.clean_interval(bad)
+
+
+def test_interval_next_run_and_when_text():
+    assert schedules.next_run("every 15m", "", "", "Europe/Brussels", WEDNESDAY) == WEDNESDAY + 900
+    assert schedules.next_run("every 2 hours", "00:00", "", "UTC", WEDNESDAY) == WEDNESDAY + 7200
+    with pytest.raises(ToolError, match="cannot be used"):
+        schedules.next_run("every 15m", "00:00", "", "Nowhere", WEDNESDAY)
+
+    assert own_settings.when_text({"repeat": "every 15m", "at": "00:00", "day": ""}) == "Every 15 minutes"
+    assert own_settings.when_text({"repeat": "every 1h", "at": "00:00", "day": ""}) == "Every hour"
+    assert own_settings.when_text({"repeat": "every 2h", "at": "00:00", "day": ""}) == "Every 2 hours"
+    assert own_settings.when_text({"repeat": "daily", "at": "08:00", "day": ""}) == "Every day at 08:00"
+    assert own_settings.when_text({"repeat": "weekdays", "at": "09:00", "day": ""}) == "Every weekday at 09:00"
+    assert own_settings.when_text({"repeat": "0", "at": "08:00", "day": ""}) == "Every Monday at 08:00"
+    assert own_settings.when_text({"repeat": "once", "at": "09:00", "day": "2026-12-25"}) == "Friday 25 December at 09:00, once"
+
+
+@pytest.mark.asyncio
+async def test_interval_schedules_can_be_created_listed_updated_cancelled_and_undone(app):
+    runner, project, fake = app
+    main = main_of(runner, project)
+    fake.script["main"] = [
+        [call("schedule_task", task="Check queue", repeat="every 30 minutes")],
+        [call("read_settings")],
+        [call("schedule_task", task="Ping", repeat="daily")],
+        said("Done.")]
+    await ask(runner, main)
+    created, listed, missing_time = tools_of(runner, main)
+    schedule, = runner.store.list_schedules(project["id"])
+    assert (schedule["repeat"], schedule["at"], schedule["day"], schedule["target"]) == ("every 30m", "00:00", "", "thread")
+    assert schedule["next_at"] == WEDNESDAY + 1800
+    assert created["meta"]["changed"]["text"] == "Every 30 minutes, as a new thread."
+    assert "Every 30 minutes" in listed["content"]
+    assert not missing_time["meta"]["ok"]
+
+    fake.script["main"] = [
+        [call("schedule_task", id=schedule["id"], task="Check queue", repeat="hourly")],
+        [call("cancel_schedule", id=schedule["id"])],
+        said("Updated.")]
+    await ask(runner, main)
+    _, _, _, updated, cancelled = tools_of(runner, main)
+    assert updated["meta"]["changed"]["text"] == "Every hour, as a new thread."
+    assert cancelled["meta"]["changed"]["text"] == "Was every hour."
+    assert runner.store.list_schedules(project["id"]) == []
+
+    runner.settings.undo(project, main, cancelled["id"])
+    restored, = runner.store.list_schedules(project["id"])
+    assert (restored["repeat"], restored["is_on"], restored["next_at"]) == ("every 1h", 1, WEDNESDAY + 3600)
+
+    fake.script["main"] = [[call("schedule_task", task="Fresh interval", repeat="15m")], said("Created.")]
+    await ask(runner, main)
+    fresh = tools_of(runner, main)[-1]
+    assert len(runner.store.list_schedules(project["id"])) == 2
+    runner.settings.undo(project, main, fresh["id"])
+    assert [item["id"] for item in runner.store.list_schedules(project["id"])] == [restored["id"]]
+
+
+def test_dashboard_schedules_and_no_change_setting(app):
+    runner, project, _ = app
+    desk = runner.dashboard.open(project["owner"])
+    runner.store.update_project(desk["id"], zone="Europe/Brussels")
+    desk = runner.store.get_project(desk["id"])
+    chat = main_of(runner, desk)
+
+    schema_names = [item["function"]["name"] for item in own_settings.DASHBOARD_SCHEMAS]
+    assert schema_names == ["list_schedules", "schedule_task", "cancel_schedule"]
+    assert "list_schedules" in own_settings.OwnSettings.names
+    plan_params = own_settings.DASHBOARD_SCHEMAS[1]["function"]["parameters"]
+    assert "where" not in plan_params["properties"] and plan_params["required"] == ["task", "repeat"]
+
+    runner.store.add_message(chat["id"], "user", "Schedule a check")
+    with pytest.raises(ToolError, match="no project settings"):
+        runner.settings.call(desk, chat, {"id": "c0", "function": {"name": "change_setting"}}, {"setting": "goal", "value": "x"})
+
+    empty_text, _ = runner.settings.call(desk, chat, {"id": "c1", "function": {"name": "list_schedules"}}, {})
+    assert "Wednesday 23 December 2026, 20:00" in empty_text and "Scheduled tasks: none" in empty_text
+
+    result, extra = runner.settings.call(
+        desk, chat, {"id": "c2", "function": {"name": "schedule_task"}},
+        {"task": "Check all projects", "repeat": "every 2 hours", "where": "new thread"})
+    assert "Every 2 hours, in the main chat." in result
+    assert extra["changed"]["text"] == "Every 2 hours, in the main chat."
+    saved, = runner.store.list_schedules(desk["id"])
+    assert (saved["target"], saved["repeat"], saved["at"], saved["next_at"]) == ("main", "every 2h", "00:00", WEDNESDAY + 7200)
+
+    listed_text, _ = runner.settings.call(desk, chat, {"id": "c3", "function": {"name": "list_schedules"}}, {})
+    assert f"Scheduled task {saved['id']}: Check all projects. Every 2 hours" in listed_text
+    assert "next run Wednesday 23 December 2026, 22:00" in listed_text
+
+    cancel_text, cancel_extra = runner.settings.call(
+        desk, chat, {"id": "c4", "function": {"name": "cancel_schedule"}}, {"id": saved["id"]})
+    assert "Removed: Check all projects" in cancel_text and runner.store.list_schedules(desk["id"]) == []
+    undo_msg = runner.store.add_message(chat["id"], "tool", cancel_text, meta={"changed": cancel_extra["changed"]})
+    runner.settings.undo(desk, chat, undo_msg["id"])
+    assert runner.store.list_schedules(desk["id"])[0]["repeat"] == "every 2h"
+
+
+def test_schedule_api_model_accepts_and_canonicalizes_intervals():
+    first = Schedule(task="Ping", repeat="30m", zone="Europe/Brussels", target="thread")
+    assert (first.repeat, first.at) == ("every 30m", "00:00")
+    second = Schedule(task="Ping", repeat="every 2 hours", at="", zone="UTC", target="main")
+    assert (second.repeat, second.at) == ("every 2h", "00:00")
+    for bad in ({"repeat": "daily", "at": ""}, {"repeat": "every 2m"}, {"repeat": "weekly"}):
+        with pytest.raises(ValidationError):
+            Schedule(**{"task": "Ping", "zone": "UTC", "target": "main", **bad})
+

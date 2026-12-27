@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as clock
@@ -25,13 +26,52 @@ _WEEKDAYS = {"daily": range(7), "weekdays": range(5), **{str(day): (day,) for da
 THREAD = "chat:"  # with the id of a thread behind it: go on with that thread
 NEW_THREAD = {"kind": "thread", "endpoint_id": "", "model": ""}  # uses the model of the project
 REPEATS = (*_WEEKDAYS, "once")
+INTERVALS = ("every 15m", "every 30m", "every 1h", "every 2h", "every 4h", "every 6h", "every 12h")
+MIN_INTERVAL_SECONDS = 5 * 60
+MAX_INTERVAL_SECONDS = 24 * 60 * 60
+_INTERVAL_RE = re.compile(r"^(?:every\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$")
 WAITS = "waits for the model server, then starts by itself"
+
+
+def _parse_interval(value: str) -> Optional[tuple[str, int]]:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.strip().lower().split())
+    if text in ("hourly", "every hour", "every 1 hour", "1 hour"):
+        return "every 1h", 3600
+    match = _INTERVAL_RE.match(text)
+    if not match:
+        return None
+    amount, unit = int(match.group(1)), match.group(2)
+    is_hour = unit.startswith("h")
+    seconds = amount * (3600 if is_hour else 60)
+    if not (MIN_INTERVAL_SECONDS <= seconds <= MAX_INTERVAL_SECONDS):
+        return None
+    if is_hour:
+        return f"every {amount}h", seconds
+    return (f"every {amount // 60}h" if amount % 60 == 0 else f"every {amount}m"), seconds
+
+
+def clean_interval(value: str) -> str:
+    """Canonicalize an interval repeat string, enforcing 5m to 24h in whole minutes or hours."""
+    parsed = _parse_interval(value)
+    if parsed is None:
+        raise ToolError("Interval must be between 5 minutes and 24 hours, in whole minutes or hours (such as every 15m or every 2h)")
+    return parsed[0]
+
+
+def interval_seconds(repeat: str) -> Optional[int]:
+    """Seconds between runs for an interval repeat, or None for clock-based repeats."""
+    parsed = _parse_interval(repeat)
+    return parsed[1] if parsed else None
 
 
 def next_run(repeat: str, at: str, day: str, zone: str, after: float) -> Optional[float]:
     """The first moment after the given one, on the clock of the user. Nothing when a single moment is over."""
     try:
         where = ZoneInfo(zone)
+        if (seconds := interval_seconds(repeat)) is not None:
+            return after + seconds
         moment = clock.fromisoformat(at)
         if repeat == "once":
             found = datetime.combine(date.fromisoformat(day), moment, where).timestamp()

@@ -19,9 +19,9 @@ from typing import AsyncIterator, Callable, Iterable, Optional
 
 from src import llm_core
 
-from . import basis, models, web
+from . import basis, git_view, models, web
 from .brain import PROMPT as BRAIN_PROMPT, ProjectBrain
-from .commands import APPROVE, MODE_NUMBERS, RUN_COMMAND
+from .commands import APPROVE, MODE_NUMBERS, READ_COMMAND_OUTPUT, RUN_COMMAND
 from .exam import FINISHED, RUNNING, STOPPED, Files, load_tasks, plan
 from .exam_code import ExamCode
 from .git_ops import GitError, remove_folder
@@ -46,7 +46,8 @@ _TESTS = ("\n\nThe tests for this are already in {files}. Some of them fail now.
           "without breaking anything else.")
 _NO_INTERNET = "There is no internet here, also not for commands. Everything that you need is in the code folder."
 _TOOLS = frozenset(tool["function"]["name"] for tool in (
-    *READ_TOOLS, *SHOW_TOOLS, *ASK_TOOLS, *MEMORY_TOOLS, *SKILL_TOOLS, *WRITE_TOOLS, *STEP_TOOLS, RUN_COMMAND))
+    *READ_TOOLS, *SHOW_TOOLS, *ASK_TOOLS, *MEMORY_TOOLS, *SKILL_TOOLS, *WRITE_TOOLS, *STEP_TOOLS,
+    RUN_COMMAND, READ_COMMAND_OUTPUT, git_view.READ_GIT))
 
 
 class ExamStore(Store):
@@ -103,7 +104,8 @@ class ExamRunner(Runner):
 
     def prompt(self, project: dict, kind: str, can_run: bool, extra: Iterable[str]) -> str:
         left_out = (BRAIN_PROMPT, settings_prompt(kind))
-        return super().prompt(project, kind, can_run, [part for part in extra if part not in left_out]).replace(web.prompt(), _NO_INTERNET)
+        kept = [part for part in extra if part not in left_out and "save_skill" not in part]
+        return super().prompt(project, kind, can_run, kept).replace(web.prompt(), _NO_INTERNET)
 
     async def _call_tool(self, project, chat, files, web_tools, added, call, made, about) -> tuple[str, bool]:
         name = call["function"]["name"]

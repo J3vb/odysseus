@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 from typing import AsyncIterator, Optional
 from urllib.parse import urlparse
 
@@ -102,6 +104,26 @@ def is_cloud(endpoint_id: str) -> bool:
         return row is not None and _where(row) != LOCAL
 
 
+def _companion_sees(base_url: str, model: str) -> Optional[bool]:
+    """Read whether a local Companion model has an mmproj projector available."""
+    from src.constants import DATA_DIR
+
+    state_path = Path(DATA_DIR) / "laptop-models" / "state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    state_port = state.get("port")
+    if state_port is not None and urlparse(base_url or "").port != state_port:
+        return None
+    for item in state.get("models") or ():
+        if isinstance(item, dict) and item.get("id") == model and isinstance(item.get("images"), bool):
+            return item["images"]
+    return None
+
+
 def resolve(owner: str, endpoint_id: str, model: str) -> ModelTarget:
     from core.database import SessionLocal
     from src.chatgpt_subscription import ChatGPTSubscriptionError, is_chatgpt_subscription_base
@@ -119,9 +141,11 @@ def resolve(owner: str, endpoint_id: str, model: str) -> ModelTarget:
         except ChatGPTSubscriptionError as exc:
             raise ModelUnavailable(str(exc)) from exc
         local = _where(row) == LOCAL
+        companion_sees = _companion_sees(base, model) if local else None
+        sees = companion_sees if companion_sees is not None else not is_chatgpt_subscription_base(base)
         return ModelTarget(build_chat_url(base), model, build_headers(api_key, base), local,
-                           text_tools=not local and (is_subscription_endpoint(base) or row.supports_tools is False),
-                           sees=not is_chatgpt_subscription_base(base))
+                           text_tools=is_subscription_endpoint(base) or row.supports_tools is False,
+                           sees=sees)
 
 
 def wants_thoughts(target: ModelTarget) -> bool:

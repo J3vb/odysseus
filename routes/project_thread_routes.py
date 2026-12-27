@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -14,7 +15,7 @@ from typing import Annotated, Callable, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from routes.laptop_pictures_routes import open_laptop
 from src.auth_helpers import require_user
@@ -220,11 +221,29 @@ class ChatUpdate(BaseModel):
 
 class Schedule(BaseModel):
     task: str = Field(max_length=_MAX_TEXT)
-    repeat: Literal[schedules.REPEATS]
-    at: str = Field(pattern=r"^\d\d:\d\d$")
+    repeat: str = Field(max_length=40)
+    at: str = Field(default="", max_length=5)
     day: str = Field(default="", max_length=10)
     zone: str = Field(max_length=100)
     target: str = Field(pattern=r"^(thread|main|chat:[0-9a-f]{32})$")
+
+    @field_validator("repeat")
+    @classmethod
+    def check_repeat(cls, value: str) -> str:
+        if value in schedules.REPEATS:
+            return value
+        try:
+            return schedules.clean_interval(value)
+        except ToolError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @model_validator(mode="after")
+    def check_at(self) -> "Schedule":
+        if schedules.interval_seconds(self.repeat) is not None:
+            self.at = self.at or "00:00"
+        if not re.fullmatch(r"\d\d:\d\d", self.at):
+            raise ValueError("at must be HH:MM")
+        return self
 
 
 class Switch(BaseModel):

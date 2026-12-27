@@ -13,6 +13,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -26,8 +27,10 @@ import urllib.parse
 
 MARK = "@@odysseus-page-check@@"
 START_S, LOAD_S, STEP_S, SETTLE_S, AFTER_CLICK_S, ANSWER_S = 90, 30, 8, 2, 0.7, 60
-MAX_WAIT_S, MAX_CLICKS, MAX_ERRORS, MAX_ERROR_CHARS, MAX_OUTPUT_CHARS, MAX_DIALOGS = 30, 10, 12, 400, 3_000, 5
+MAX_WAIT_S, MAX_CLICKS, MAX_FILLS, MAX_ERRORS, MAX_ERROR_CHARS, MAX_OUTPUT_CHARS = 30, 10, 10, 12, 400, 3_000
+MAX_SERVER_ERROR_CHARS, MAX_PAGE_TEXT_CHARS, MAX_DIALOGS = 1_500, 800, 5
 SIZE, MIN_SIDE, MAX_SIDE = (1280, 800), 200, 2_000
+_SERVER_ERROR = re.compile(r"Traceback|ERR!|500 Internal Server Error|\b(?:CRITICAL|FATAL|ERROR)\b|\bException\b|\bError(?::|\s*\()|(?:\w+Error|\w+Exception):")
 # A screenshot with many colours is large as a .png. Above this it is made again as a .jpg, less sharp each time.
 MAX_PICTURE_CHARS = 4_000_000
 _BROWSERS = ("chromium", "chromium-browser", "google-chrome", "chrome")
@@ -77,6 +80,53 @@ _FIND = """(wanted => {
   const box = found.getBoundingClientRect();
   return { x: box.left + box.width / 2, y: box.top + box.height / 2, name: label(found).slice(0, 80) || found.tagName.toLowerCase() };
 })"""
+_FILL = """((wanted, value) => {
+  const seen = item => item.getClientRects().length && getComputedStyle(item).visibility !== 'hidden';
+  const clean = text => (text || '').replace(/\\s+/g, ' ').trim();
+  const isField = item => item.matches('input, textarea, select, [contenteditable=""], [contenteditable="true"]');
+  const labelText = item => {
+    const labels = item.labels ? [...item.labels].map(el => clean(el.innerText)).filter(Boolean).join(' ') : '';
+    return labels || clean(item.placeholder) || clean(item.getAttribute('aria-label')) || clean(item.title) || clean(item.name) || clean(item.id);
+  };
+  let found = null;
+  try {
+    for (const item of document.querySelectorAll(wanted)) {
+      if (!seen(item)) continue;
+      found = isField(item) ? item : item.querySelector('input, textarea, select, [contenteditable=""], [contenteditable="true"]');
+      if (found && seen(found)) break;
+      found = null;
+    }
+  } catch { found = null; }
+  if (!found) {
+    const text = clean(wanted).toLowerCase();
+    let best = null;
+    for (const item of text ? document.querySelectorAll('input, textarea, select, [contenteditable=""], [contenteditable="true"]') : []) {
+      if (!seen(item)) continue;
+      const own = labelText(item).toLowerCase();
+      if (!own.includes(text)) continue;
+      if (!best || own.length < best.size) best = { item, size: own.length };
+    }
+    found = best && best.item;
+  }
+  if (!found) return null;
+  found.scrollIntoView({ block: 'center', inline: 'center' });
+  found.focus();
+  if (found.tagName === 'SELECT') {
+    const opt = [...found.options].find(o => o.value === value) || [...found.options].find(o => clean(o.text).toLowerCase() === clean(value).toLowerCase());
+    const next = opt ? opt.value : value;
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    if (desc && desc.set) desc.set.call(found, next); else found.value = next;
+  } else if (found.isContentEditable) {
+    found.textContent = value;
+  } else {
+    const proto = found.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(found, value); else found.value = value;
+  }
+  found.dispatchEvent(new Event('input', { bubbles: true }));
+  found.dispatchEvent(new Event('change', { bubbles: true }));
+  return { name: labelText(found).slice(0, 80) || found.tagName.toLowerCase() };
+})"""
 
 
 class Stop(Exception):
@@ -119,6 +169,28 @@ def _tail(path: str) -> str:
             return file.read()[-MAX_OUTPUT_CHARS:].strip()
     except OSError:
         return ""
+
+
+def _server_errors(path: str) -> str:
+    """Extract error or traceback lines with context from a server log, capped at MAX_SERVER_ERROR_CHARS."""
+    text = _tail(path)
+    if not text:
+        return ""
+    lines = text.splitlines()
+    hits = [idx for idx, line in enumerate(lines) if _SERVER_ERROR.search(line)]
+    if not hits:
+        return ""
+    ranges: list[list[int]] = []
+    for idx in hits:
+        lo, hi = max(0, idx - 2), min(len(lines), idx + 4)
+        while hi < len(lines) and (lines[hi][:1] in (" ", "\t") or lines[hi].lstrip().startswith(('File "', "at "))):
+            hi += 1
+        if ranges and lo <= ranges[-1][1] + 2:
+            ranges[-1][1] = max(ranges[-1][1], hi)
+        else:
+            ranges.append([lo, hi])
+    joined = "\n...\n".join("\n".join(lines[lo:hi]) for lo, hi in ranges).strip()
+    return joined[-MAX_SERVER_ERROR_CHARS:].strip()
 
 
 def launch(words: list[str], reads: int, writes: int, **how) -> subprocess.Popen:
@@ -209,8 +281,18 @@ class Heard:
             # Every browser asks for this picture by itself. That it is missing says nothing about the page.
             if not urllib.parse.urlsplit(entry.get("url") or "").path.endswith("/favicon.ico"):
                 self._error(entry.get("text") or "Error", entry.get("url"), entry.get("lineNumber"))
-        elif method == "Network.responseReceived" and about.get("type") == "Document" and about.get("requestId") == self._document:
-            self.status = int((about.get("response") or {}).get("status") or 0)
+        elif method == "Network.responseReceived":
+            response = about.get("response") or {}
+            status = int(response.get("status") or 0)
+            if about.get("type") == "Document" and about.get("requestId") == self._document:
+                self.status = status
+            elif status >= 400:
+                url = str(response.get("url") or "")
+                parts = urllib.parse.urlsplit(url)
+                if not parts.path.endswith("/favicon.ico"):
+                    short = (f"{parts.netloc}{parts.path}" if parts.scheme in ("http", "https") and parts.netloc != self._site
+                             else (parts.path + (f"?{parts.query}" if parts.query else "") or url))
+                    self._error(f"HTTP {status} for {short[-120:]}", url, None)
         elif method == "Network.requestWillBeSent" and about.get("type") == "Document" and not self._document:
             self._document = about.get("requestId") or ""
         elif method == "Page.javascriptDialogOpening":
@@ -349,6 +431,15 @@ class Browser:
                 return True
         return False
 
+    def fill(self, wanted: str, value: str) -> str:
+        """The name of what was filled, or '' when no visible input fits."""
+        until = time.monotonic() + STEP_S
+        while not (found := self.run(f"{_FILL}({json.dumps(wanted)}, {json.dumps(value)})")):
+            if time.monotonic() > until:
+                return ""
+            self.listen(0.2)
+        return found["name"]
+
     def click(self, wanted: str) -> str:
         """The name of what was clicked, or '' when nothing visible fits."""
         until = time.monotonic() + STEP_S
@@ -386,26 +477,42 @@ def size_of(wanted) -> tuple[int, int]:
     return max(MIN_SIDE, min(width, MAX_SIDE)), max(MIN_SIDE, min(height, MAX_SIDE))
 
 
-def watch(folder: str, size: tuple[int, int], page: str, wait: float, clicks: list[str], drawing: tuple[str, ...]) -> dict:
-    """Open the page in a browser, click what was asked, and tell what was seen and heard."""
+def watch(folder: str, size: tuple[int, int], page: str, wait: float, clicks: list[str], drawing: tuple[str, ...],
+          fills: list[dict] = ()) -> dict:
+    """Open the page in a browser, fill and click what was asked, and tell what was seen and heard."""
     browser = Browser(folder, size, drawing)
     try:
         loaded = browser.open(page)
         browser.listen(wait)
-        clicked, missed = [], ""
-        for wanted in clicks:
-            name = browser.click(wanted)
+        filled, missed_fill = [], ""
+        for item in fills:
+            name = browser.fill(item["selector"], item["text"])
             if not name:
-                missed = wanted
+                missed_fill = item["selector"]
                 break
-            clicked.append(name)
+            filled.append(name)
             browser.listen(AFTER_CLICK_S)
-        if clicked:
+        clicked, missed = [], ""
+        if not missed_fill:
+            for wanted in clicks:
+                name = browser.click(wanted)
+                if not name:
+                    missed = wanted
+                    break
+                clicked.append(name)
+                browser.listen(AFTER_CLICK_S)
+        if filled or clicked:
             browser.listen(wait)
-        # First the last two questions to the browser, then what was heard, so the count fits the list.
-        title, picture, heard = str(browser.run("document.title") or "")[:200], browser.picture(), browser.heard
-        return {"title": title, "status": heard.status, "loaded": loaded, "clicked": clicked, "missed": missed, "errors": heard.errors,
-                "error_count": heard.error_count, "outside": heard.outside, "dialogs": heard.dialogs, "picture": picture}
+        # First the last questions to the browser, then what was heard, so the count fits the list.
+        title = str(browser.run("document.title") or "")[:200]
+        raw_text = str(browser.run("document.body ? document.body.innerText : ''") or "")
+        page_text = "\n".join(
+            line for line in (" ".join(part.split()) for part in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+            if line)[:MAX_PAGE_TEXT_CHARS]
+        picture, heard = browser.picture(), browser.heard
+        return {"title": title, "status": heard.status, "loaded": loaded, "filled": filled, "missed_fill": missed_fill,
+                "clicked": clicked, "missed": missed, "errors": heard.errors, "error_count": heard.error_count,
+                "outside": heard.outside, "dialogs": heard.dialogs, "page_text": page_text, "picture": picture}
     finally:
         browser.close()
 
@@ -413,6 +520,14 @@ def watch(folder: str, size: tuple[int, int], page: str, wait: float, clicks: li
 def look(asked: dict) -> dict:
     command, address = str(asked.get("command") or "").strip(), str(asked.get("address") or "").strip()
     clicks = [str(item) for item in asked.get("click") or [] if str(item).strip()][:MAX_CLICKS]
+    fills = []
+    for item in (asked.get("fill") or [])[:MAX_FILLS]:
+        if isinstance(item, dict) and str(item.get("selector") or "").strip():
+            fills.append({"selector": str(item["selector"]).strip(), "text": str(item.get("text") or "")})
+        elif isinstance(item, str) and "=" in item:
+            selector, _, value = item.partition("=")
+            if selector.strip():
+                fills.append({"selector": selector.strip(), "text": value})
     wait = SETTLE_S if asked.get("wait") is None else max(0.0, min(float(asked["wait"]), MAX_WAIT_S))
     size = size_of(asked.get("size") or "")
     folder = tempfile.mkdtemp(prefix="page-")
@@ -429,13 +544,15 @@ def look(asked: dict) -> dict:
         if not command:
             check_files(os.getcwd(), page)
         try:
-            seen = watch(folder, size, page, wait, clicks, _DRAWS_3D)
+            seen = watch(folder, size, page, wait, clicks, _DRAWS_3D, fills)
         except Gone:
-            seen = {**watch(folder, size, page, wait, clicks, _NO_3D), "no_3d": True}
+            seen = {**watch(folder, size, page, wait, clicks, _NO_3D, fills), "no_3d": True}
         if server and server.poll():
             raise Stop(f"The start command ended with exit code {server.returncode} while the page was open, so this may not be the "
                        f"page of this copy. It printed:\n{_tail(os.path.join(folder, 'start.log')) or '[nothing]'}")
-        return {"ok": True, "address": page, "served": not command, **seen, "seconds": round(time.monotonic() - started, 1)}
+        server_errors = _server_errors(os.path.join(folder, "start.log")) if server else ""
+        return {"ok": True, "address": page, "served": not command, **seen, "server_errors": server_errors,
+                "seconds": round(time.monotonic() - started, 1)}
     except Stop as exc:
         return {"ok": False, "why": str(exc), "address": address}
     finally:

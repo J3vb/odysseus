@@ -50,6 +50,35 @@ export const UI_VIS_MAP = {
 // Keys hidden by default on first run (no localStorage yet).
 export const UI_VIS_DEFAULT_OFF = new Set(['rag-toggle-btn', 'text-emojis', 'chat-fullwidth']);
 
+// Legacy panels hidden by default on this fork until toggled on in Settings -> Appearance.
+export const UI_VIS_LEGACY_OFF = new Set([
+  'email-section',
+  'tool-calendar',
+  'tool-compare',
+  'tool-research',
+  'tool-gallery',
+  'tool-library',
+  'tool-memory',
+  'tool-notes',
+  'tool-tasks',
+]);
+
+/**
+ * Apply fork defaults to a raw saved visibility map without altering
+ * resolveVisibility's upstream contract. Explicit user choices in `state`
+ * (true or false) always win.
+ *
+ * @param {Record<string, boolean>} state
+ * @returns {Record<string, boolean>}
+ */
+export const applyLegacyUiDefaults = (state = {}) => {
+  const out = { ...state };
+  for (const key of UI_VIS_LEGACY_OFF) {
+    if (!(key in out)) out[key] = false;
+  }
+  return out;
+};
+
 /**
  * Resolve every UI_VIS_MAP selector to visible (true) or hidden (false) for the
  * given saved state. Pure: no DOM, no localStorage — app.js applies the result.

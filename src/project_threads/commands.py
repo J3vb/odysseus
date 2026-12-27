@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import shlex
+import shutil
+import threading
 import time
 import uuid
 from typing import Callable, Optional
@@ -18,7 +20,7 @@ from .box_server import KEY, MAX_SECONDS, SOCKET
 from .git_ops import GitError
 from .home import Home
 from .pulls import Busy
-from .store import WAITING, forms_of
+from .store import WAITING, forms_of, redact
 from .tools import ToolError
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,10 @@ MAX_RULES = 100
 MAX_COMMAND_CHARS = 8_000
 _DEFAULT_MINUTES = 10
 _HEAD_CHARS, _TAIL_CHARS = 3_000, 11_000
+_MAX_FULL_CHARS = 1_000_000
+_MAX_LOGS = 30
+_MAX_READ_OUTPUT_CHARS = 14_000
+_DEFAULT_LOG_LINES, _MAX_LOG_LINES = 120, 300
 _CONNECT_S = 3
 _NOT_THERE = (126, 127)  # what bash says when the program is missing or may not run
 _LINE_LIMIT = 1024 * 1024
@@ -74,6 +80,17 @@ _HOME = {"type": "boolean", "description": "Only when this command has to reach 
                                            "thread has no internet any more, so install and look up what you need first."}
 NO_INTERNET = ("This thread used the home network and the keys of the user, so it has no internet any more: a key could be "
                "sent away with it. Go on without, or tell the user what is missing. A new thread can get that first.")
+READ_COMMAND_OUTPUT = {"type": "function", "function": {
+    "name": "read_command_output",
+    "description": "Read or search the full output of commands that ran in this thread, including middle lines that were left out or "
+                   "older outputs that were shortened. Without arguments it lists the saved command logs of this thread.",
+    "parameters": {"type": "object", "required": [], "properties": {
+        "log": {"type": "integer", "description": "Command log number. Omit without search or start_line to list saved logs, "
+                                                   "or omit with search or start_line to inspect the latest log."},
+        "search": {"type": "string", "description": "Case-insensitive text to search for in the command output."},
+        "start_line": {"type": "integer", "description": "First line to read, starting at 1."},
+        "line_count": {"type": "integer",
+                       "description": f"Number of lines to read, default {_DEFAULT_LOG_LINES}, at most {_MAX_LOG_LINES}."}}}}}
 
 
 def with_home(schema: dict, is_open: bool) -> dict:
@@ -210,10 +227,12 @@ def is_wider(project: dict, change: dict) -> bool:
 # The output
 
 class Output:
-    """Keeps the start and the end of what a command prints."""
+    """Keeps the start and the end of what a command prints, and a capped full copy for saved logs."""
 
     def __init__(self) -> None:
         self._head, self._tail, self._skipped = "", "", 0
+        self._full: list[str] = []
+        self._full_chars = 0
 
     def add(self, text: str) -> None:
         room = _HEAD_CHARS - len(self._head)
@@ -223,12 +242,27 @@ class Output:
         if extra > 0:
             self._skipped += extra
             self._tail = self._tail[extra:]
+        if self._full_chars < _MAX_FULL_CHARS:
+            chunk = text[:_MAX_FULL_CHARS - self._full_chars]
+            self._full.append(chunk)
+            self._full_chars += len(chunk)
+
+    @property
+    def was_cut(self) -> bool:
+        return self._skipped > 0
+
+    @staticmethod
+    def _clean(raw: str) -> str:
+        text = _COLORS.sub("", raw).replace("\r\n", "\n")
+        # A progress bar writes over its own line. Only the last version counts.
+        return "\n".join(line.rstrip("\r").rpartition("\r")[2] for line in text.split("\n")).strip()
 
     def text(self) -> str:
         middle = f"\n[{self._skipped} characters left out]\n" if self._skipped else ""
-        text = _COLORS.sub("", self._head + middle + self._tail).replace("\r\n", "\n")
-        # A progress bar writes over its own line. Only the last version counts.
-        return "\n".join(line.rstrip("\r").rpartition("\r")[2] for line in text.split("\n")).strip()
+        return self._clean(self._head + middle + self._tail)
+
+    def full_text(self) -> str:
+        return self._clean("".join(self._full))
 
 
 # The connection with the containers
@@ -304,6 +338,7 @@ class Commands:
         self._store = runner.store
         self.boxes = Boxes(runner.store.folder)
         self.home = Home(runner.store)
+        self._log_lock = threading.Lock()
 
     async def available(self, project: dict) -> bool:
         return bool(project["commands_on"]) and await self.boxes.ready()
@@ -395,6 +430,174 @@ class Commands:
                      "that note with remember and replaces.]")
         return text, code == 0
 
+    @staticmethod
+    def _hide_keys(text: str, keys: dict[str, str]) -> str:
+        for name, value in keys.items():
+            for form in forms_of(value) or (value,):
+                text = text.replace(form, f"[{name}]")
+        return text
+
+    def _logs_dir(self, chat_id: str) -> str:
+        if not chat_id or "/" in chat_id or "\\" in chat_id or chat_id in (".", ".."):
+            raise ToolError("Invalid thread id for command logs")
+        return os.path.join(self._store.folder, "command_logs", chat_id)
+
+    def _list_logs(self, chat_id: str) -> list[tuple[int, str]]:
+        folder = self._logs_dir(chat_id)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return []
+        found = []
+        for name in names:
+            if name.endswith(".json") and name[:-5].isdigit():
+                found.append((int(name[:-5]), os.path.join(folder, name)))
+        return sorted(found)
+
+    def _save_log(self, chat_id: str, command: str, state: str, seconds: int, cut: bool, full: str) -> tuple[int, int]:
+        line_count = len(full.splitlines()) if full else 0
+        with self._log_lock:
+            folder = self._logs_dir(chat_id)
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            existing = self._list_logs(chat_id)
+            log_id = (existing[-1][0] if existing else 0) + 1
+            path = os.path.join(folder, f"{log_id}.json")
+            temp = f"{path}.tmp"
+            payload = json.dumps({
+                "id": log_id, "command": command, "state": state, "seconds": seconds,
+                "lines": line_count, "cut": cut, "text": full,
+            }, ensure_ascii=False)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                os.replace(temp, path)
+            except BaseException:
+                try:
+                    os.remove(temp)
+                except OSError:
+                    pass
+                raise
+            for _, old_path in existing[:max(0, len(existing) + 1 - _MAX_LOGS)]:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+        return log_id, line_count
+
+    def remove_logs(self, chat_id: str) -> None:
+        """Delete saved command logs of a thread when it is removed or merged."""
+        if not chat_id or "/" in chat_id or "\\" in chat_id or chat_id in (".", ".."):
+            return
+        shutil.rmtree(self._logs_dir(chat_id), ignore_errors=True)
+
+    def read_output(self, chat: dict, arguments: dict) -> str:
+        """List saved command logs or search/slice one command log of this thread."""
+        log = arguments.get("log")
+        search = arguments.get("search")
+        start_line = arguments.get("start_line")
+        line_count = arguments.get("line_count")
+        if log is not None and (isinstance(log, bool) or not isinstance(log, int) or log < 1):
+            raise ToolError("log must be a whole number of 1 or more")
+        if search is not None and not isinstance(search, str):
+            raise ToolError("search must be text")
+        if start_line is not None and (isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1):
+            raise ToolError("start_line must be a whole number of 1 or more")
+        if line_count is not None and (isinstance(line_count, bool) or not isinstance(line_count, int) or line_count < 1):
+            raise ToolError("line_count must be a whole number of 1 or more")
+        query = search if isinstance(search, str) and search else ""
+        count = _DEFAULT_LOG_LINES if line_count is None else max(1, min(line_count, _MAX_LOG_LINES))
+        logs = self._list_logs(chat["id"])
+        if log is None and not query and start_line is None:
+            if not logs:
+                return "No command logs have been saved in this thread yet."
+            rows = []
+            for _, path in logs:
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        entry = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                cmd = " ".join(str(entry.get("command") or "").split())[:120]
+                cut_note = ", truncated" if entry.get("cut") else ""
+                rows.append(f"- log {entry['id']}: {cmd} [{entry['state']}, {entry['seconds']} s, {entry['lines']} lines{cut_note}]")
+            return f"Saved command logs ({len(rows)}):\n" + "\n".join(rows) if rows else "No command logs have been saved in this thread yet."
+        if not logs:
+            if log is not None:
+                raise ToolError(f"Command log {log} was not found. No command logs have been saved in this thread yet.")
+            return "No command logs have been saved in this thread yet."
+        if log is None:
+            _, path = logs[-1]
+        else:
+            path = next((item_path for item_id, item_path in logs if item_id == log), "")
+            if not path:
+                available = ", ".join(str(item_id) for item_id, _ in logs)
+                raise ToolError(f"Command log {log} was not found. Available logs: {available}")
+        with open(path, encoding="utf-8") as handle:
+            entry = json.load(handle)
+        lines = str(entry.get("text") or "").splitlines()
+        cmd = " ".join(str(entry.get("command") or "").split())[:120]
+        header = f"[Command log {entry['id']}: {cmd} ({entry['state']}, {entry['seconds']} s, {entry['lines']} lines)]"
+        if query:
+            needle = query.lower()
+            begin = (start_line - 1) if start_line else 0
+            hits = [idx for idx in range(begin, len(lines)) if needle in lines[idx].lower()]
+            if not hits:
+                return f"{header}\nNo lines matched {query!r}."
+            ranges: list[list[int]] = []
+            for idx in hits:
+                lo, hi = max(begin, idx - 2), min(len(lines), idx + 4)
+                if ranges and lo <= ranges[-1][1]:
+                    ranges[-1][1] = max(ranges[-1][1], hi)
+                else:
+                    ranges.append([lo, hi])
+            out = [header]
+            used = len(header)
+            note = "\n[output cut off at 14000 characters; narrow your search or read with start_line]"
+            budget = _MAX_READ_OUTPUT_CHARS - len(note)
+            truncated = False
+            for part_index, (lo, hi) in enumerate(ranges):
+                if part_index > 0:
+                    if used + 4 > budget:
+                        truncated = True
+                        break
+                    out.append("---")
+                    used += 4
+                for idx in range(lo, hi):
+                    row = f"{idx + 1}: {lines[idx]}"
+                    if used + 1 + len(row) > budget:
+                        if len(out) == 1:
+                            room = max(0, budget - used - 1)
+                            out.append(row[:room])
+                        truncated = True
+                        break
+                    out.append(row)
+                    used += 1 + len(row)
+                if truncated:
+                    break
+            return "\n".join(out) + (note if truncated else "")
+        first = start_line or 1
+        if not lines or first > len(lines):
+            return f"{header}\n[No lines from line {first}; output has {len(lines)} lines.]"
+        selected = lines[first - 1:first - 1 + count]
+        out = [header]
+        used = len(header)
+        last_shown = first - 1
+        for offset, line in enumerate(selected):
+            row = f"{first + offset}: {line}"
+            next_line = first + offset + 1
+            note = f"\n[output cut off at 14000 characters; continue with start_line={next_line}]"
+            if used + 1 + len(row) + len(note) > _MAX_READ_OUTPUT_CHARS:
+                if last_shown < first:
+                    room = max(0, _MAX_READ_OUTPUT_CHARS - used - 1 - len(note))
+                    out.append(row[:room])
+                    last_shown = first + offset
+                return "\n".join(out) + f"\n[output cut off at 14000 characters; continue with start_line={last_shown + 1}]"
+            out.append(row)
+            used += 1 + len(row)
+            last_shown = first + offset
+        return "\n".join(out)
+
     async def _run_in(self, chat: dict, command: str, box: str, minutes: int, place: str = "") -> tuple[str, Optional[int]]:
         """What it prints, and the exit code when it was not stopped."""
         live = self._runner.live[chat["id"]]
@@ -412,11 +615,16 @@ class Commands:
         state = _STOPPED[why].format(minutes=minutes) if why else "passed" if code == 0 else \
             "ended early, because the next program after a | stopped reading. The result is not known" if code == _READ_ENOUGH else \
             f"failed, exit code {code}"
-        text = output.text()
-        for name, value in keys.items():
-            for form in forms_of(value) or (value,):
-                text = text.replace(form, f"[{name}]")
-        return f"[{state}, {seconds} s]\n{text or '[no output]'}", None if why else code
+        text = self._hide_keys(output.text(), keys)
+        result = f"[{state}, {seconds} s]\n{text or '[no output]'}"
+        if not place:
+            full = redact(self._hide_keys(output.full_text(), keys), self._store.known_secrets)
+            safe_command = redact(self._hide_keys(command, keys), self._store.known_secrets)
+            log_id, line_count = self._save_log(chat["id"], safe_command, state, seconds, output.was_cut, full)
+            if output._skipped > 0:
+                result += (f"\n[Odysseus: full output ({line_count} lines) saved as command log {log_id}. "
+                           f"Use read_command_output with log={log_id} to search or read lines that were left out.]")
+        return result, None if why else code
 
     # Waiting for the user
 

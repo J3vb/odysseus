@@ -61,6 +61,7 @@ services:
       - ./src/llm_core.py:/app/src/llm_core.py:ro
       - ./src/chat_processor.py:/app/src/chat_processor.py:ro
       - ./src/model_context.py:/app/src/model_context.py:ro
+      - ./src/builtin_mcp.py:/app/src/builtin_mcp.py:ro
       - ./routes/chat_routes.py:/app/routes/chat_routes.py:ro
       # Laptop meter in the sidebar; scripts/laptop_meter.py feeds it from Windows.
       - ./app.py:/app/app.py:ro

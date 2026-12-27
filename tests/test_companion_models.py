@@ -637,3 +637,42 @@ def test_other_lengths_are_refused(models, size):
     models.handle({"action": "context", "model": "A", "context": size})
     assert models.state()["error"] == "This length is not possible for this model."
     assert shown(models)["chosen"] == 0
+
+
+def test_state_reports_whether_each_model_can_see_images(models):
+    have(models, "TextOnly")
+    have(models, "Vision")
+    vision = models.library.all()["Vision"]
+    vision["files"].append({"name": "mmproj-Vision-F16.gguf", "size": 1234})
+    models.library.put("Vision", vision)
+
+    assert shown(models, "TextOnly")["images"] is False
+    assert shown(models, "Vision")["images"] is True
+
+
+def test_write_state_exports_redacted_server_log_tail(models):
+    models.server.log = models.folder / "server.log"
+    prev_log = models.folder / "server.previous.log"
+    secret = models._key
+
+    prev_log.write_text(f"prev noise\nauth={secret}\n", encoding="utf-8")
+    models.server.log.write_text("x" * 70_000 + f"\ncurrent line token={secret}\n", encoding="utf-8")
+
+    models.write_state()
+
+    exported = models.shared / "server.log"
+    assert exported.exists()
+    content = exported.read_text(encoding="utf-8")
+    assert "=== Previous server.log ===" in content
+    assert "=== Current server.log ===" in content
+    assert secret not in content
+    assert "[REDACTED]" in content
+    assert "current line token=[REDACTED]" in content
+    # Current tail is capped around 64_000 bytes (not the full 70_000+ bytes).
+    assert len(content) < 66_000
+
+    # Unchanged logs do not rewrite shared/server.log on subsequent write_state() calls.
+    mtime_ns = exported.stat().st_mtime_ns
+    models.write_state()
+    assert exported.stat().st_mtime_ns == mtime_ns
+

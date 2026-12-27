@@ -76,6 +76,12 @@ _BUILTIN_SERVERS = {
     "email":      ("mcp_servers/email_server.py",      "Built-in: Email"),
 }
 
+_LEGACY_BUILTIN_SERVERS = frozenset({"email", "rag", "memory"})
+
+
+def _legacy_builtin_mcp_enabled() -> bool:
+    return os.environ.get("ODYSSEUS_LEGACY_BUILTIN_MCP", "").lower() in ("1", "true", "yes")
+
 # NPX-based built-in servers (run via npx, not Python)
 _BUILTIN_NPX_SERVERS = {
     "builtin_browser": {
@@ -190,7 +196,11 @@ async def register_builtin_servers(mcp_manager):
         except BaseException as e:
             logger.warning(f"Built-in MCP server {name} error: {type(e).__name__}: {e}")
 
+    include_legacy = _legacy_builtin_mcp_enabled()
     for server_id, (script, name) in _BUILTIN_SERVERS.items():
+        if server_id in _LEGACY_BUILTIN_SERVERS and not include_legacy:
+            logger.info(f"Skipping legacy built-in MCP server at startup: {name}")
+            continue
         script_path = os.path.join(base_dir, script)
         if not os.path.exists(script_path):
             logger.warning(f"Built-in MCP server script not found: {script_path}")

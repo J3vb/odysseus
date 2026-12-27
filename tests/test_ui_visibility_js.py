@@ -138,3 +138,50 @@ def test_rail_new_chat_off_hides_new_session():
 def test_explicit_false_takes_precedence_over_default_on():
     m = _resolve({"rag-toggle-btn": True})
     assert m[RAG] is True
+
+
+def _resolve_with_legacy_defaults(state):
+    return _node_eval(
+        f"""
+        const {{ applyLegacyUiDefaults, resolveVisibility }} = await import('./static/js/ui_visibility.js');
+        console.log(JSON.stringify(resolveVisibility(applyLegacyUiDefaults({json.dumps(state)}))));
+        """
+    )
+
+
+def test_legacy_defaults_hide_unused_panels_but_keep_skills_and_core_visible():
+    ui_vis_map = _map()
+    m = _resolve_with_legacy_defaults({})
+    for key in (
+        "email-section",
+        "tool-calendar",
+        "tool-compare",
+        "tool-research",
+        "tool-gallery",
+        "tool-library",
+        "tool-memory",
+        "tool-notes",
+        "tool-tasks",
+    ):
+        assert m[ui_vis_map[key]] is False, key
+    for key in (
+        "sidebar-new-chat",
+        "sidebar-search",
+        "sessions-section",
+        "tool-projects",
+        "tool-cookbook",
+        "tool-skills",
+        "tool-theme",
+        "user-bar",
+        "sidebar-settings-btn",
+        "rail-new-chat",
+    ):
+        assert m[ui_vis_map[key]] is True, key
+
+
+def test_legacy_defaults_allow_user_to_reenable_panel():
+    ui_vis_map = _map()
+    m = _resolve_with_legacy_defaults({"tool-notes": True})
+    assert m[ui_vis_map["tool-notes"]] is True
+    assert m[ui_vis_map["tool-calendar"]] is False
+

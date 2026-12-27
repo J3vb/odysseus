@@ -124,7 +124,9 @@ class Connections:
     # What a thread gets
 
     def offer(self, chat_id: str) -> "Offer":
-        chosen = _chosen(self._store.get_chat(chat_id))
+        chat = self._store.get_chat(chat_id)
+        row = chat if chat["kind"] == "thread" else self._store.get_project(chat["project_id"])
+        chosen = _chosen(row)
         return Offer([server for server in self.servers.list() if server["id"] in chosen] if chosen else [])
 
     async def call(self, project: dict, chat: dict, call: dict, arguments: dict) -> tuple[str, bool, dict]:

@@ -934,7 +934,15 @@ problem_watch = ProblemWatch(
     problem_log, Path(DATA_DIR), project_thread_router.used_store, odysseus_updates.read,
 )
 app.include_router(setup_problem_routes(problem_watch, project_thread_router.runner))
-project_thread_router.when_made(lambda runner: setattr(runner.dashboard, "problems", problem_watch.problems.as_text))
+
+
+def _wire_project_runner(runner) -> None:
+    runner.dashboard.problems = problem_watch.problems.as_text
+    runner.diagnostics.problems_source = problem_watch.problems
+    runner.alerts.on_notify = project_thread_router.laptop_news.tell_alert
+
+
+project_thread_router.when_made(_wire_project_runner)
 
 # Model A/B Comparison
 from routes.compare.compare_routes import setup_compare_routes

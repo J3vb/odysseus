@@ -27,7 +27,7 @@ from .tools import _MAX_SEEN_BYTES, _SEEN_KINDS, ToolError, _open_picture, _sche
 TOOL = "check_page"
 # The longest that every part of the check can take together, see the limits in page_probe.py.
 MAX_SECONDS = 300
-MAX_COMMAND_CHARS, MAX_ADDRESS_CHARS, MAX_PAGE_CHARS, MAX_CLICK_CHARS = 500, 300, 300, 200
+MAX_COMMAND_CHARS, MAX_ADDRESS_CHARS, MAX_PAGE_CHARS, MAX_CLICK_CHARS, MAX_FILL_TEXT_CHARS = 500, 300, 300, 200, 500
 _MAX_OUTPUT_CHARS = 12_000_000
 _MAX_SHOWN_ERRORS, _MAX_SHOWN_CHARS = 5, 200
 _OWN_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -41,9 +41,16 @@ _STOPPED = {
 
 CHECK_PAGE = _schema(
     TOOL, "Open the page of this project in a real browser and look at it with your own eyes. It starts the page from your copy of "
-    "the code, clicks what you ask, and gives you what the console said and a screenshot. You see the screenshot right after "
+    "the code, fills and clicks what you ask, and gives you what the console said and a screenshot. You see the screenshot right after "
     "this call. Use it after a change that can be seen, before you say that it works. The page has no internet.", {
         "page": _text("Which page, such as /settings or game/index.html. Leave it out for the first page"),
+        "fill": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "selector": _text("CSS selector, placeholder, or label of the input"),
+                "text": _text("Text to put in the input")},
+            "required": ["selector", "text"]},
+            "description": "Inputs to fill in this order before clicking, each with selector and text"},
         "click": {"type": "array", "items": {"type": "string"},
                   "description": "What to click, in this order: the text on a button, such as Start, or a CSS selector, such as #menu"},
         "wait": {"type": "integer", "description": f"Seconds to wait before the screenshot, at most {page_probe.MAX_WAIT_S}. "
@@ -80,6 +87,14 @@ def _list(value: Any, most: int) -> list:
     return value[:most] if isinstance(value, list) else []
 
 
+def _lines_text(value: Any, most: int, collapse_spaces: bool = False) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = "".join(ch for ch in value.replace("\r\n", "\n").replace("\r", "\n") if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+    lines = [" ".join(line.split()) for line in text.split("\n")] if collapse_spaces else [line.rstrip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if line.strip())[:most]
+
+
 def read_result(text: str) -> dict:
     """What page_probe.py printed, with every part brought back to what it should be. None of it is trusted."""
     _, mark, found = text.rpartition(page_probe.MARK)
@@ -94,7 +109,7 @@ def read_result(text: str) -> dict:
     errors = [{"text": _words(item.get("text"), page_probe.MAX_ERROR_CHARS), "place": _words(item.get("place"), 120)}
               for item in _list(result.get("errors"), page_probe.MAX_ERRORS) if isinstance(item, dict)]
     count, status, seconds = result.get("error_count"), result.get("status"), result.get("seconds")
-    return {
+    cleaned = {
         "address": _words(result.get("address"), MAX_ADDRESS_CHARS + MAX_PAGE_CHARS), "served": result.get("served") is True,
         "title": _words(result.get("title"), 200), "status": status if isinstance(status, int) and not isinstance(status, bool) else 0,
         "loaded": result.get("loaded") is not False,
@@ -106,6 +121,19 @@ def read_result(text: str) -> dict:
         "seconds": max(0, round(seconds)) if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else 0,
         "picture": result.get("picture") if isinstance(result.get("picture"), str) else "",
     }
+    filled = [item for item in (_words(entry, 80) for entry in _list(result.get("filled"), page_probe.MAX_FILLS)) if item]
+    missed_fill = _words(result.get("missed_fill"), MAX_CLICK_CHARS)
+    page_text = _lines_text(result.get("page_text"), page_probe.MAX_PAGE_TEXT_CHARS, collapse_spaces=True)
+    server_errors = _lines_text(result.get("server_errors"), page_probe.MAX_SERVER_ERROR_CHARS)
+    if filled:
+        cleaned["filled"] = filled
+    if missed_fill:
+        cleaned["missed_fill"] = missed_fill
+    if page_text:
+        cleaned["page_text"] = page_text
+    if server_errors:
+        cleaned["server_errors"] = server_errors
+    return cleaned
 
 
 def read_picture(data: str) -> tuple[str, bytes]:
@@ -139,13 +167,22 @@ def tell(found: dict, sees: bool) -> str:
     if found["title"]:
         lines.append(f"Title: {found['title']}")
     lines += [f"The page showed a message and waited for OK: \"{text}\"" for text in found["dialogs"]]
+    if found.get("filled"):
+        lines.append("Filled: " + ", ".join(found["filled"]))
+    if found.get("missed_fill"):
+        lines.append(f"Not filled: \"{found['missed_fill']}\". Nothing visible has that placeholder, label, or selector.")
     if found["clicked"]:
         lines.append("Clicked: " + ", ".join(found["clicked"]))
     if found["missed"]:
         lines.append(f"Not clicked: \"{found['missed']}\". Nothing visible has that text or fits that selector, so the clicks stopped there.")
+    if found.get("page_text"):
+        text = found["page_text"]
+        lines.append(f"Text on the page:\n{text}" if "\n" in text else f"Text on the page: {text}")
     lines.append("Console: no errors" if not count else f"Console: {count} error{'s' if count > 1 else ''}"
                  + (f", these are the first {len(errors)}" if count > len(errors) else ""))
     lines += [f"- {item['text']}{' (' + item['place'] + ')' if item['place'] else ''}" for item in errors]
+    if found.get("server_errors"):
+        lines.append(f"Server output:\n{found['server_errors']}")
     if found["outside"]:
         lines.append("Files of other sites did not load, because the page check has no internet. Put them in the project.")
     if found["no_3d"]:
@@ -176,8 +213,42 @@ class PageCheck:
         return f"python3 -I -c {shlex.quote(self._source)} {shlex.quote(json.dumps(asked))}"
 
     @staticmethod
+    def _clean_fills(raw_fill: Any) -> list[dict]:
+        if raw_fill is None:
+            return []
+        if isinstance(raw_fill, str):
+            stripped = raw_fill.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    raw_fill = json.loads(stripped)
+                except ValueError as exc:
+                    raise ToolError(f"fill must be a list of at most {page_probe.MAX_FILLS} items with selector and text") from exc
+            elif "=" in raw_fill:
+                raw_fill = [raw_fill]
+            else:
+                raise ToolError(f"fill must be a list of at most {page_probe.MAX_FILLS} items with selector and text")
+        if not isinstance(raw_fill, list) or len(raw_fill) > page_probe.MAX_FILLS:
+            raise ToolError(f"fill must be a list of at most {page_probe.MAX_FILLS} items with selector and text")
+        fills = []
+        for item in raw_fill:
+            if isinstance(item, dict):
+                selector, value = item.get("selector"), item.get("text")
+            elif isinstance(item, str) and "=" in item:
+                selector, _, value = item.partition("=")
+            else:
+                raise ToolError(f"fill must be a list of at most {page_probe.MAX_FILLS} items with selector and text")
+            if (not isinstance(selector, str) or not selector.strip() or len(selector) > MAX_CLICK_CHARS
+                    or not isinstance(value, str) or len(value) > MAX_FILL_TEXT_CHARS):
+                raise ToolError(f"fill must be a list of at most {page_probe.MAX_FILLS} items with selector and text")
+            fills.append({"selector": selector.strip(), "text": value})
+        return fills
+
+    @staticmethod
     def _asked(project: dict, arguments: dict) -> dict:
         page, click, wait, size = (arguments.get(name) for name in ("page", "click", "wait", "size"))
+        fills = PageCheck._clean_fills(arguments.get("fill"))
         click = [click] if isinstance(click, str) else click or []
         if not isinstance(click, list) or len(click) > page_probe.MAX_CLICKS or not all(
                 isinstance(item, str) and item.strip() and len(item) <= MAX_CLICK_CHARS for item in click):
@@ -189,9 +260,12 @@ class PageCheck:
         sides = _SIZE.fullmatch(size) if isinstance(size, str) else None
         if size not in (None, "") and not (sides and all(page_probe.MIN_SIDE <= int(side) <= page_probe.MAX_SIDE for side in sides.groups())):
             raise ToolError(f"size must be width x height, such as 1280x800, with sides from {page_probe.MIN_SIDE} to {page_probe.MAX_SIDE}")
-        return {"command": project["page_command"], "address": project["page_address"], "page": (page or "").strip(),
-                "click": [item.strip() for item in click], "wait": min(wait, page_probe.MAX_WAIT_S) if wait is not None else None,
-                "size": f"{int(sides[1])}x{int(sides[2])}" if sides else ""}
+        asked = {"command": project["page_command"], "address": project["page_address"], "page": (page or "").strip(),
+                 "click": [item.strip() for item in click], "wait": min(wait, page_probe.MAX_WAIT_S) if wait is not None else None,
+                 "size": f"{int(sides[1])}x{int(sides[2])}" if sides else ""}
+        if fills:
+            asked["fill"] = fills
+        return asked
 
     async def call(self, project: dict, chat: dict, arguments: dict) -> tuple[str, list[dict], dict]:
         """Returns the text for the model, the screenshot that comes after it, and what the page shows about the check."""
@@ -230,4 +304,7 @@ class PageCheck:
         # The model reads every error. The page shows the first ones, in short.
         errors = [{"text": item["text"][:_MAX_SHOWN_CHARS], "place": item["place"]} for item in found["errors"][:_MAX_SHOWN_ERRORS]]
         shown = {"address": where(found), "errors": errors, **{key: found[key] for key in ("clicked", "missed", "count")}}
+        for key in ("filled", "missed_fill"):
+            if key in found:
+                shown[key] = found[key]
         return tell(found, sees), [{"id": kept["id"], "name": name}], {"page": shown}

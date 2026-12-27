@@ -95,6 +95,32 @@ def write_json(path, content):
             time.sleep(0.05)
 
 
+def _write_text_atomic(path, content):
+    temporary = path.with_name(path.name + ".tmp")
+    for _ in range(5):
+        try:
+            temporary.write_text(content, encoding="utf-8")
+            os.replace(temporary, path)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _read_log_tail(path, max_bytes):
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            else:
+                fh.seek(0)
+            raw = fh.read()
+    except OSError:
+        return ""
+    return raw.decode("utf-8", errors="replace")
+
+
 def read_json(path, fallback):
     try:
         content = json.loads(path.read_text(encoding="utf-8"))
@@ -550,7 +576,8 @@ class Models:
         self.hermes = Path(hermes or local / "hermes")
         self.library = Library(self.folder)
         self.engine = Engine(self.folder, [self.hermes / "tools"])
-        self.server = server or Server(self.folder, self.engine, self._read_key())
+        self._key = self._read_key()
+        self.server = server or Server(self.folder, self.engine, self._key)
         self._memory = memory
         self._ram = ram
         self._power = power or Power()
@@ -565,6 +592,7 @@ class Models:
         self._notice = ""
         self._gpu_use = None
         self._busy = ""
+        self._synced_log_stamp = None
 
     def _read_key(self):
         """Odysseus reads this key too, to talk to the server."""
@@ -619,6 +647,7 @@ class Models:
                     "cache": self._cache_of(entry) if is_active else None,
                     "slots": self._slots_of(name, status),
                     "run": bool(entry.get("run")),
+                    "images": any(is_projector(file["name"]) for file in entry["files"]),
                     "repo": entry["repo"],
                     "progress": entry.get("progress"),
                 }
@@ -649,8 +678,44 @@ class Models:
             ],
         }
 
+    def _sync_server_log(self):
+        log_path = getattr(self.server, "log", None)
+        if not log_path:
+            return
+        log_path = Path(log_path)
+        prev_path = log_path.with_name("server.previous.log")
+
+        def stat_of(path):
+            try:
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        stamp = (stat_of(prev_path), stat_of(log_path))
+        if stamp == (None, None) and self._synced_log_stamp is None:
+            return
+        target = self.shared / "server.log"
+        if stamp == self._synced_log_stamp and target.exists():
+            return
+
+        prev_text = _read_log_tail(prev_path, 16_000) if stamp[0] is not None else ""
+        curr_text = _read_log_tail(log_path, 64_000) if stamp[1] is not None else ""
+        sections = []
+        if prev_text:
+            sections.append(f"=== Previous server.log ===\n{prev_text.rstrip()}")
+        if curr_text or stamp[1] is not None:
+            sections.append(f"=== Current server.log ===\n{curr_text}")
+        text = "\n\n".join(sections)
+        for secret in {self._key, getattr(self.server, "_key", "")}:
+            if secret:
+                text = text.replace(secret, "[REDACTED]")
+        _write_text_atomic(target, text)
+        self._synced_log_stamp = stamp
+
     def write_state(self):
         write_json(self.shared / "state.json", self.state())
+        self._sync_server_log()
 
     # What a request may ask
 

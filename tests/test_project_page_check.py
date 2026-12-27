@@ -551,7 +551,7 @@ async def test_a_real_thread_checks_a_real_page_in_the_real_box(thread, repo, bo
     assert found["meta"]["ok"], found["content"]
     first, *rest = found["content"].split("\n")
     assert first.startswith("[Checked the page in ") and first.endswith(" s: index.html, served from your copy of the code]")
-    assert rest == ["Title: Started blue", "Clicked: Start", "Console: 1 error",
+    assert rest == ["Title: Started blue", "Clicked: Start", "Text on the page: Start again Start", "Console: 1 error",
                     "- TypeError: Cannot read properties of undefined (reading 'position') (game.js:5)", SEES]
     assert found["meta"]["page"] == {"address": "index.html", "clicked": ["Start"], "missed": "", "count": 1, "errors": [
         {"text": "TypeError: Cannot read properties of undefined (reading 'position')", "place": "game.js:5"}]}
@@ -585,7 +585,7 @@ async def test_a_real_page_that_the_project_starts_itself(thread, repo, box):  #
     await settle(runner)
     first, second = (message for message in runner.store.list_messages(chat["id"]) if message["meta"].get("name") == "check_page")
     assert first["meta"]["ok"], first["content"]
-    assert first["content"].split("\n")[1:] == ["Title: Space game", "Console: no errors", SEES]
+    assert first["content"].split("\n")[1:] == ["Title: Space game", "Text on the page: Start again Start", "Console: no errors", SEES]
     assert first["content"].split("\n")[0].endswith(f" s: http://localhost:{port}/]")
     assert first["meta"]["page"] == {"address": f"http://localhost:{port}/", "clicked": [], "missed": "", "count": 0, "errors": []}
     # The first page ended with its check, so the second one could start at the same address.
@@ -596,3 +596,142 @@ async def test_a_real_page_that_the_project_starts_itself(thread, repo, box):  #
         with open(runner.store.shown_path(kept["id"]), "rb") as file:
             sizes.append(Image.open(file).size)
     assert sorted(sizes) == [(390, 844), page_probe.SIZE]
+
+
+def test_server_errors_extracts_tracebacks_and_ignores_normal_logs(tmp_path):
+    log = tmp_path / "start.log"
+    log.write_text('Serving HTTP on 127.0.0.1 port 8000\n127.0.0.1 - "GET / HTTP/1.1" 200 -\n127.0.0.1 - "GET /none HTTP/1.1" 404 -\n')
+    assert page_probe._server_errors(str(log)) == ""
+
+    trace = (
+        "Server listening on :5000\n"
+        "ok request\n"
+        '127.0.0.1 - "GET /api/data HTTP/1.1" 500 -\n'
+        "Traceback (most recent call last):\n"
+        '  File "app.py", line 14, in get_data\n'
+        "    return 1 / 0\n"
+        "ZeroDivisionError: division by zero\n"
+    )
+    log.write_text(trace)
+    extracted = page_probe._server_errors(str(log))
+    assert "Traceback (most recent call last):" in extracted and "ZeroDivisionError: division by zero" in extracted
+
+    long_trace = "Traceback (most recent call last):\n" + "".join(f'  File "f.py", line {i}\n' for i in range(80)) + "ValueError: boom\n"
+    log.write_text(long_trace)
+    capped = page_probe._server_errors(str(log))
+    assert len(capped) <= page_probe.MAX_SERVER_ERROR_CHARS and capped.endswith("ValueError: boom")
+
+
+def test_heard_records_non_document_http_errors_except_favicon():
+    heard = page_probe.Heard()
+    heard.new_page("http://localhost:5000/")
+    heard.note({"method": "Network.requestWillBeSent", "params": {"type": "Document", "requestId": "doc1"}})
+    heard.note({"method": "Network.responseReceived", "params": {
+        "type": "Document", "requestId": "doc1", "response": {"status": 200, "url": "http://localhost:5000/"}}})
+    heard.note({"method": "Network.responseReceived", "params": {
+        "type": "Fetch", "requestId": "r1", "response": {"status": 200, "url": "http://localhost:5000/api/ok"}}})
+    heard.note({"method": "Network.responseReceived", "params": {
+        "type": "Image", "requestId": "r2", "response": {"status": 404, "url": "http://localhost:5000/favicon.ico"}}})
+    heard.note({"method": "Network.responseReceived", "params": {
+        "type": "XHR", "requestId": "r3", "response": {"status": 500, "url": "http://localhost:5000/api/items?page=1"}}})
+    heard.note({"method": "Network.responseReceived", "params": {
+        "type": "Script", "requestId": "r4", "response": {"status": 403, "url": "https://cdn.example.com/lib.js"}}})
+    assert heard.status == 200 and heard.outside is True
+    assert heard.errors == [
+        {"text": "HTTP 500 for /api/items?page=1", "place": "items"},
+        {"text": "HTTP 403 for cdn.example.com/lib.js", "place": "cdn.example.com/lib.js"},
+    ]
+
+
+def test_read_result_and_tell_handle_server_errors_page_text_and_fills():
+    found = read_result(printed(
+        filled=["Name", "Email"], missed_fill="Phone", page_text="Welcome   Alice\n\nScore:  10",
+        server_errors="Traceback (most recent call last):\n  File \"app.py\", line 3\nRuntimeError: db down\x07",
+        errors=[], error_count=0, clicked=[], title="App"))
+    assert found["filled"] == ["Name", "Email"] and found["missed_fill"] == "Phone"
+    assert found["page_text"] == "Welcome Alice\nScore: 10"
+    assert found["server_errors"] == 'Traceback (most recent call last):\n  File "app.py", line 3\nRuntimeError: db down'
+    told = tell(found, True)
+    assert "Filled: Name, Email" in told
+    assert 'Not filled: "Phone". Nothing visible has that placeholder, label, or selector.' in told
+    assert "Text on the page:\nWelcome Alice\nScore: 10" in told
+    assert 'Server output:\nTraceback (most recent call last):\n  File "app.py", line 3\nRuntimeError: db down' in told
+
+    capped = read_result(printed(page_text="p" * 1_200, server_errors="s" * 2_000, filled=[f"f{i}" for i in range(20)]))
+    assert len(capped["page_text"]) == page_probe.MAX_PAGE_TEXT_CHARS
+    assert len(capped["server_errors"]) == page_probe.MAX_SERVER_ERROR_CHARS
+    assert len(capped["filled"]) == page_probe.MAX_FILLS
+
+
+@pytest.mark.asyncio
+async def test_fill_validation_and_forwarding(checked):
+    runner, project, _, box = checked
+    for bad in (
+        {"fill": "no_equals_here"},
+        {"fill": [{"selector": "#a", "text": "x"}] * 11},
+        {"fill": [{"selector": "  ", "text": "x"}]},
+        {"fill": [{"selector": "#a", "text": 123}]},
+        {"fill": [{"selector": "#a", "text": "x" * 501}]},
+        {"fill": [42]},
+    ):
+        assert "fill must be a list of at most 10 items with selector and text" == await refused(checked, **bad)
+    assert not box.asked
+
+    box.answers = [printed(filled=["Name", "Email"], errors=[], error_count=0)]
+    _, messages = await run(checked, [call("check_page", fill=[{"selector": "Name", "text": "Alice"}, "#email=a@b.com"])], [{"delta": "Filled."}])
+    assert sent(box)[1]["fill"] == [{"selector": "Name", "text": "Alice"}, {"selector": "#email", "text": "a@b.com"}]
+    found = result_of(messages)
+    assert "Filled: Name, Email" in found["content"]
+    assert found["meta"]["page"]["filled"] == ["Name", "Email"]
+
+
+@needs_browser
+def test_real_browser_fills_reads_page_text_and_reports_api_and_server_errors(tmp_path):
+    with __import__("socket").socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server_script = tmp_path / "srv.py"
+    server_script.write_text(
+        "import http.server, sys, traceback\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        if self.path == '/api/fail':\n"
+        "            try:\n"
+        "                1 / 0\n"
+        "            except Exception:\n"
+        "                traceback.print_exc(file=sys.stderr)\n"
+        "                sys.stderr.flush()\n"
+        "            self.send_response(500)\n"
+        "            self.end_headers()\n"
+        "            self.wfile.write(b'err')\n"
+        "            return\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'text/html')\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(b'<!doctype html><title>Form</title><label for=\"n\">Name</label>"
+        "<input id=\"n\"><input id=\"em\" placeholder=\"Email\"><button id=\"go\">Submit</button><div id=\"out\"></div>"
+        "<script>document.querySelector(\"#go\").onclick = () => { "
+        "document.querySelector(\"#out\").textContent = \"Hi \" + document.querySelector(\"#n\").value + \" \" + document.querySelector(\"#em\").value; "
+        "fetch(\"/api/fail\"); };</script>')\n"
+        "    def log_message(self, *args): pass\n"
+        f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
+    )
+    old = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        res = page_probe.look({
+            "command": f"{sys.executable} srv.py",
+            "address": f"http://127.0.0.1:{port}/",
+            "fill": [{"selector": "Name", "text": "Alice"}, "#em=a@b.com"],
+            "click": ["Submit"],
+            "wait": 0.4,
+        })
+    finally:
+        os.chdir(old)
+    assert res["ok"] is True
+    assert res["filled"] == ["Name", "Email"] and res["missed_fill"] == ""
+    assert res["clicked"] == ["Submit"] and res["missed"] == ""
+    assert "Hi Alice a@b.com" in res["page_text"]
+    assert any(err["text"] == "HTTP 500 for /api/fail" for err in res["errors"])
+    assert "ZeroDivisionError: division by zero" in res["server_errors"]
+

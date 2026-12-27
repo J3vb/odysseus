@@ -6,8 +6,10 @@ Provides token estimation for context usage tracking.
 """
 
 import ipaddress
+import json
 import logging
 import sys
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from urllib.parse import urlparse
@@ -53,6 +55,14 @@ def _normalize_base_for_compare(url: str) -> str:
     return url
 
 
+def _is_local_host(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host in _LOCAL_HOSTS or _is_private_ip_literal(host) or _in_tailscale_range(host)
+    except Exception:
+        return False
+
+
 def _configured_endpoint_kind(url: str) -> Optional[str]:
     """Return configured endpoint kind for a chat/base URL when available."""
     target = _normalize_base_for_compare(url)
@@ -78,7 +88,12 @@ def _configured_endpoint_kind(url: str) -> Optional[str]:
                     parsed = urlparse(base)
                     host = (parsed.hostname or "").lower()
                     path = (parsed.path or "").rstrip("/")
-                    if parsed.port != 11434 and "ollama" not in host and (path.endswith("/v1") or "/openai" in path):
+                    if (
+                        not _is_local_host(base)
+                        and parsed.port != 11434
+                        and "ollama" not in host
+                        and (path.endswith("/v1") or "/openai" in path)
+                    ):
                         return "proxy"
                 return "auto"
         finally:
@@ -94,11 +109,7 @@ def is_local_endpoint(url: str) -> bool:
         return False
     if kind == "local":
         return True
-    try:
-        host = urlparse(url).hostname or ""
-        return host in _LOCAL_HOSTS or _is_private_ip_literal(host) or _in_tailscale_range(host)
-    except Exception:
-        return False
+    return _is_local_host(url)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -538,6 +549,12 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
     except Exception as e:
         logger.debug(f"Failed to query context length for {model}: {e}")
 
+    if not api_ctx and is_local_endpoint(endpoint_url):
+        companion_ctx = _companion_state_context(endpoint_url, model)
+        if companion_ctx:
+            logger.info(f"Companion state.json reports context window for {model}: {companion_ctx}")
+            return companion_ctx, True
+
     # For local/self-hosted endpoints, trust the API value (user set --max-model-len)
     # For cloud APIs, use the larger value (API can report low defaults)
     if api_ctx and known:
@@ -556,6 +573,35 @@ def _query_context_length(endpoint_url: str, model: str) -> Tuple[int, bool]:
         return known, True
 
     return DEFAULT_CONTEXT, False
+
+
+def _companion_state_context(endpoint_url: str, model: str) -> Optional[int]:
+    """Read context length for a Companion model from laptop-models/state.json."""
+    try:
+        from src.constants import DATA_DIR
+        state_path = Path(DATA_DIR) / "laptop-models" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(state, dict):
+        return None
+    state_port = state.get("port")
+    if state_port is not None:
+        try:
+            ep_port = urlparse(endpoint_url or "").port
+        except Exception:
+            ep_port = None
+        if ep_port != state_port:
+            return None
+    for entry in state.get("models") or ():
+        if not isinstance(entry, dict) or entry.get("id") != model:
+            continue
+        slots = entry.get("slots")
+        slot_ctx = slots.get("context") if isinstance(slots, dict) else None
+        for candidate in (slot_ctx, entry.get("chosen"), entry.get("context")):
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and int(candidate) > 0:
+                return int(candidate)
+    return None
 
 
 def estimate_text_tokens(value: object) -> int:

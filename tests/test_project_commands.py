@@ -639,3 +639,153 @@ def test_api_rules(client):
     who["name"] = "other"
     assert api.get(f"{project}/commands").status_code == 404
     assert api.patch(f"{project}/commands", json={"mode": "full"}).status_code == 404
+
+
+def test_output_full_text_keeps_middle_and_caps_memory():
+    short = Output()
+    short.add("hello\n")
+    assert not short.was_cut and short.full_text() == "hello"
+
+    output = Output()
+    output.add("head\n10%\r50%\r100%\r\n\x1b[32mgreen\x1b[0m\n")
+    for number in range(1_500):
+        output.add(f"middle-{number:04d}\n")
+    output.add("tail-end\n")
+    assert output.was_cut
+    full = output.full_text()
+    assert full.startswith("head\n100%\ngreen\nmiddle-0000")
+    assert "middle-0750" in full and full.endswith("tail-end")
+    assert "\x1b" not in full and "50%" not in full
+
+    huge = Output()
+    huge.add("a" * 1_200_000)
+    assert len(huge.full_text()) == commands._MAX_FULL_CHARS
+
+
+@pytest.fixture
+def fake_commands(places, repo, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(models, "known_secrets", lambda: ())
+    store, fake = Store(places), FakeModel()
+    runner = Runner(store, Git(places), stream=fake, context_window=lambda target: 32_000,
+                    resolve_model=lambda owner, endpoint, model: models.ModelTarget("http://local", "m", {}))
+    project = store.create_project("me", "Test", str(repo), "custom")
+    chat = store.create_thread(project["id"], "Logs", "", "")
+    runner.live[chat["id"]] = {}
+    return runner, project, chat
+
+
+async def test_command_logs_save_redact_rotate_and_remove(fake_commands):
+    runner, project, chat = fake_commands
+    cmds = runner.commands
+    assert cmds.read_output(chat, {}) == "No command logs have been saved in this thread yet."
+
+    runner.store.known_secrets = ("sk-known-secret-123456",)
+    runner.commands.home.save_key(project["id"], "MY_TOKEN", "topsecret-value-9876")
+    runner.store.update_chat(chat["id"], home_since=time.time())
+
+    middle_lines = "\n".join(f"line {i:04d}" for i in range(1_500))
+    long_output = (
+        "start\n"
+        f"{middle_lines}\n"
+        "token: topsecret-value-9876 and b64 "
+        f"{__import__('base64').b64encode(b'topsecret-value-9876').decode()}\n"
+        "model key sk-known-secret-123456\n"
+        "PASSWORD = 'inline-pass-value'\n"
+        "end-line\n"
+    )
+
+    scripted = [long_output, long_output]
+
+    async def fake_run(folder, command, box, seconds, on_text, keys=None):
+        text = scripted.pop(0)
+        on_text(text)
+        return 1, ""
+
+    cmds.boxes.run = fake_run
+
+    # A temp-copy run (place != "") does not create a command log.
+    temp_out, code = await cmds._run_in(chat, "pytest", "offline", 1, place="p1/temp")
+    assert code == 1 and "saved as command log" not in temp_out
+    assert cmds._list_logs(chat["id"]) == []
+
+    # A thread run with truncated middle saves log 1, redacts secrets, and appends hint.
+    out, code = await cmds._run_in(chat, "pytest --secret=sk-known-secret-123456", "home", 1)
+    assert code == 1
+    assert "[Odysseus: full output (" in out
+    assert "saved as command log 1. Use read_command_output with log=1 to search or read lines that were left out.]" in out
+
+    log_dir = os.path.join(runner.store.folder, "command_logs", chat["id"])
+    assert os.stat(log_dir).st_mode & 0o777 == 0o700
+    saved = json.loads(open(os.path.join(log_dir, "1.json"), encoding="utf-8").read())
+    assert saved["id"] == 1 and saved["cut"] is True and saved["state"] == "failed, exit code 1"
+    assert saved["lines"] == len(saved["text"].splitlines())
+    assert "topsecret-value-9876" not in saved["text"]
+    assert "sk-known-secret-123456" not in saved["text"] and "sk-known-secret-123456" not in saved["command"]
+    assert "inline-pass-value" not in saved["text"]
+    assert "[MY_TOKEN]" in saved["text"] and "***" in saved["text"]
+
+    # Up to 30 logs are retained; running 34 more keeps logs 6..35.
+    for idx in range(2, 36):
+        scripted.append(f"run {idx}\n")
+        short_out, _ = await cmds._run_in(chat, f"echo {idx}", "offline", 1)
+        assert "saved as command log" not in short_out
+    kept_ids = [item_id for item_id, _ in cmds._list_logs(chat["id"])]
+    assert kept_ids == list(range(6, 36))
+
+    cmds.remove_logs(chat["id"])
+    assert not os.path.exists(log_dir)
+
+
+async def test_read_command_output_lists_searches_and_slices(fake_commands):
+    runner, _, chat = fake_commands
+    cmds = runner.commands
+    assert commands.READ_COMMAND_OUTPUT["function"]["name"] == "read_command_output"
+
+    first_lines = "\n".join(
+        ["alpha", "beta", "gamma", "FAILED test_one: AssertionError", "detail 1", "detail 2", "detail 3", "detail 4"]
+        + [f"filler {i}" for i in range(40)]
+        + ["omega", "Another FAILED line", "tail a", "tail b", "tail c"]
+    )
+    outputs = [first_lines, "\n".join(f"item {i}" for i in range(1, 20))]
+
+    async def fake_run(folder, command, box, seconds, on_text, keys=None):
+        on_text(outputs.pop(0))
+        return 0, ""
+
+    cmds.boxes.run = fake_run
+    await cmds._run_in(chat, "pytest -v", "offline", 1)
+    await cmds._run_in(chat, "ls -la", "offline", 1)
+
+    # Without arguments, lists saved logs.
+    listing = cmds.read_output(chat, {})
+    assert "Saved command logs (2):" in listing and "- log 1: pytest -v" in listing and "- log 2: ls -la" in listing
+
+    # Search on log 1 gives 2 lines before and 3 lines after each match with --- between non-adjacent hunks.
+    searched = cmds.read_output(chat, {"log": 1, "search": "failed"})
+    assert "2: beta\n3: gamma\n4: FAILED test_one: AssertionError\n5: detail 1\n6: detail 2\n7: detail 3" in searched
+    assert "---" in searched
+    assert "49: omega\n50: Another FAILED line\n51: tail a\n52: tail b\n53: tail c" in searched
+    assert "8: detail 4" not in searched
+
+    # Omitting log with search or start_line inspects the latest log (log 2).
+    latest_search = cmds.read_output(chat, {"search": "item 15"})
+    assert "[Command log 2: ls -la" in latest_search and "15: item 15" in latest_search
+    latest_slice = cmds.read_output(chat, {"start_line": 10, "line_count": 3})
+    assert "[Command log 2: ls -la" in latest_slice
+    assert "10: item 10\n11: item 11\n12: item 12" in latest_slice and "13: item 13" not in latest_slice
+
+    # No matches message
+    assert "No lines matched 'missing'." in cmds.read_output(chat, {"log": 2, "search": "missing"})
+
+    # Large search/slice output is capped at 14,000 chars.
+    outputs.append("\n".join(f"match-{i:04d} " + "x" * 120 for i in range(400)))
+    await cmds._run_in(chat, "big", "offline", 1)
+    big_search = cmds.read_output(chat, {"search": "match-"})
+    big_slice = cmds.read_output(chat, {"start_line": 1, "line_count": 300})
+    assert len(big_search) <= 14_000 and "cut off at 14000 characters" in big_search
+    assert len(big_slice) <= 14_000 and "cut off at 14000 characters" in big_slice
+
+    for bad in ({"log": 0}, {"log": True}, {"log": 999}, {"start_line": 0}, {"line_count": True}, {"search": 123}):
+        with pytest.raises(ToolError):
+            cmds.read_output(chat, bad)
+

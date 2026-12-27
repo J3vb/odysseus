@@ -210,3 +210,52 @@ def test_signatures_and_thoughts_are_kept_in_the_chat():
     calls = [{"id": "1", "type": "function", "function": {"name": "x", "arguments": "{}"}, "extra_content": {"s": 1}}]
     message = context.to_model_messages([{"role": "assistant", "content": "", "meta": {"tool_calls": calls, "reasoning": "hm"}}])[0]
     assert message["reasoning_content"] == "hm" and message["tool_calls"] == calls
+
+
+def test_local_model_supports_tools_false_and_companion_vision(db, monkeypatch, tmp_path):  # noqa: F811
+    import src.constants as constants
+
+    monkeypatch.setattr(constants, "DATA_DIR", str(tmp_path))
+    state_dir = tmp_path / "laptop-models"
+    state_dir.mkdir(parents=True)
+    (state_dir / "state.json").write_text(
+        json.dumps({
+            "port": 18460,
+            "models": [
+                {"id": "blind-qwen", "images": False},
+                {"id": "vision-qwen", "images": True},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    with db() as session:
+        session.add_all([
+            ModelEndpoint(
+                id="comp",
+                name="Companion",
+                base_url="http://host.docker.internal:18460/v1",
+                api_key="k",
+                supports_tools=False,
+                cached_models='["blind-qwen", "vision-qwen"]',
+            ),
+            ModelEndpoint(
+                id="other_local",
+                name="Other",
+                base_url="http://host.docker.internal:8080/v1",
+                api_key="k",
+                cached_models='["blind-qwen"]',
+            ),
+        ])
+        session.commit()
+
+    blind = models.resolve("me", "comp", "blind-qwen")
+    assert (blind.is_local, blind.text_tools, blind.sees) == (True, True, False)
+
+    vision = models.resolve("me", "comp", "vision-qwen")
+    assert (vision.is_local, vision.text_tools, vision.sees) == (True, True, True)
+
+    # Port 8080 does not match state.json port 18460, so sees stays True.
+    other = models.resolve("me", "other_local", "blind-qwen")
+    assert (other.is_local, other.text_tools, other.sees) == (True, False, True)
+

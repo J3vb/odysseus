@@ -33,7 +33,7 @@ import memoryModule from './js/memory.js';
 import voiceRecorderModule from './js/voiceRecorder.js';
 import censorModule from './js/censor.js';
 import galleryModule from './js/gallery.js?v=20260910promptcopy1';
-import { UI_VIS_DEFAULT_OFF, resolveVisibility } from './js/ui_visibility.js?v=20260829chatstyle12';
+import { UI_VIS_DEFAULT_OFF, UI_VIS_LEGACY_OFF, applyLegacyUiDefaults, resolveVisibility } from './js/ui_visibility.js?v=20260829chatstyle12';
 import tasksModule from './js/tasks.js?v=20260914taskmodel1';
 import projectsModule from './js/projects.js';
 import calendarModule from './js/calendar.js?v=20260914emailsource11';
@@ -2811,8 +2811,8 @@ function initializeEventListeners() {
   function applyUIVis(state) {
     // resolveVisibility computes selector→visible (pure; ui_visibility.js),
     // including the tools-section parent rule that hides every tool rail
-    // launcher when Tools is off. Apply the result to the DOM here.
-    for (const [selector, visible] of Object.entries(resolveVisibility(state))) {
+    // launcher when Tools is off. Apply fork defaults for unset keys here.
+    for (const [selector, visible] of Object.entries(resolveVisibility(applyLegacyUiDefaults(state)))) {
       document.querySelectorAll(selector).forEach(el => {
         el.style.display = visible ? '' : 'none';
       });
@@ -3058,7 +3058,7 @@ function initializeEventListeners() {
   window.saveUIVis = saveUIVis;
   window.applyUIVis = applyUIVis;
   window.UI_VIS_ADMIN_ONLY = UI_VIS_ADMIN_ONLY;
-  window.UI_VIS_DEFAULT_OFF = UI_VIS_DEFAULT_OFF;
+  window.UI_VIS_DEFAULT_OFF = new Set([...UI_VIS_DEFAULT_OFF, ...UI_VIS_LEGACY_OFF]);
 
   (function initUIVisibility() {
     // Apply saved visibility on load

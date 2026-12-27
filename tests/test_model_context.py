@@ -329,3 +329,76 @@ class TestGetContextLength:
 
         endpoint = "http://100.117.136.97:34521/v1/chat/completions"
         assert model_context.get_context_length(endpoint, "unknown-proxy-model") == model_context.DEFAULT_CONTEXT
+
+    @pytest.mark.parametrize("base_url", [
+        "http://localhost:18460/v1",
+        "http://127.0.0.1:18460/v1",
+        "http://192.168.1.5:18460/v1",
+        "http://10.0.0.5:18460/v1",
+        "http://host.docker.internal:18460/v1",
+        "http://100.64.0.1:18460/v1",
+    ])
+    def test_local_auto_endpoint_with_api_key_stays_local(self, monkeypatch, base_url):
+        from src import model_effort
+
+        _install_endpoint_db(monkeypatch, [
+            types.SimpleNamespace(
+                base_url=base_url,
+                endpoint_kind="auto",
+                api_key="local-secret-key",
+                is_enabled=True,
+            )
+        ])
+
+        chat_url = f"{base_url}/chat/completions"
+        assert model_context.is_local_endpoint(chat_url) is True
+        if "localhost" not in base_url and "127.0.0.1" not in base_url:
+            assert model_effort.levels(chat_url, "Qwen4-35B-A3B-UD-IQ4_XS") == {
+                "levels": ["off", "low", "high", "xhigh"],
+                "default": "high",
+            }
+
+    def test_local_endpoint_reads_companion_state_when_live_probe_fails(self, monkeypatch, tmp_path):
+        import json
+        import src.constants as constants
+
+        monkeypatch.setattr(constants, "DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(model_context.httpx, "get", lambda *a, **kw: _FakeResp({}, ok=False))
+        state_dir = tmp_path / "laptop-models"
+        state_dir.mkdir(parents=True)
+        state = {
+            "port": 18460,
+            "models": [
+                {
+                    "id": "Qwen4-35B-A3B-UD-IQ4_XS",
+                    "status": "sleeping",
+                    "slots": {"count": 4, "context": 65536},
+                    "chosen": 32768,
+                    "context": 131072,
+                },
+                {
+                    "id": "Qwen4-9B-Q4_K_M",
+                    "status": "ready",
+                    "slots": None,
+                    "chosen": 32768,
+                    "context": 131072,
+                },
+                {
+                    "id": "Gemma-Auto",
+                    "status": "ready",
+                    "slots": None,
+                    "chosen": 0,
+                    "context": 49152,
+                },
+            ],
+        }
+        (state_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+        endpoint = "http://host.docker.internal:18460/v1/chat/completions"
+        assert model_context.get_context_length_known(endpoint, "Qwen4-35B-A3B-UD-IQ4_XS") == (65536, True)
+        assert model_context.get_context_length_known(endpoint, "Qwen4-9B-Q4_K_M") == (32768, True)
+        assert model_context.get_context_length_known(endpoint, "Gemma-Auto") == (49152, True)
+        # Port mismatch must not leak Companion state onto another local server.
+        other_port = "http://host.docker.internal:11435/v1/chat/completions"
+        assert model_context.get_context_length_known(other_port, "Qwen4-9B-Q4_K_M") == (model_context.DEFAULT_CONTEXT, False)
+

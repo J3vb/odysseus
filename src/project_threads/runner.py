@@ -15,12 +15,14 @@ from typing import AsyncIterator, Callable, Iterable, Iterator, Optional
 
 from src import model_effort
 
-from . import (basis, code_folders, code_rules, context, edit_help, gallery, git_view, library, memory, models, recap, text_tools,
-               threads_view, timing)
+from . import (basis, code_folders, code_rules, context, done_check, edit_help, gallery, git_view, library, memory, models,
+               recap, text_tools, threads_view, timing)
+from .alerts import ALERT_TOOLS, Alerts
 from .brain import PROMPT as BRAIN_PROMPT, SCHEMAS as BRAIN_TOOLS, ProjectBrain
-from .commands import NO_INTERNET, RUN_COMMAND, Commands, WaitForUser, with_home
+from .commands import NO_INTERNET, READ_COMMAND_OUTPUT, RUN_COMMAND, Commands, WaitForUser, with_home
 from .connections import KIND as CONNECTION, PREFIX as CONNECTION_TOOL, Connections
 from .dashboard import TOOLS as DASHBOARD_TOOLS, Dashboard, PROMPT as DASHBOARD_PROMPT
+from .diagnostics import DIAGNOSTIC_TOOLS, Diagnostics
 from .done_check import FROM as CHECK, PROVE_POINT, TOOL as PROVE_TOOL, DoneCheck
 from .eyes import Eyes
 from .git_ops import Git, GitError, remove_folder
@@ -221,6 +223,8 @@ class Runner:
         self.dashboard = Dashboard(self)
         self.brain = ProjectBrain(self)
         self.done_check = DoneCheck(self)
+        self.diagnostics = Diagnostics(self)
+        self.alerts = Alerts(self)
 
     def lock(self, project: dict) -> asyncio.Lock:
         """One change at a time to a code folder and its pull requests."""
@@ -595,6 +599,7 @@ class Runner:
             self.brain.cancel(chat_id)
             self.store.delete_thread(chat_id)
         await self.remove_clone(chat)
+        await asyncio.to_thread(self.commands.remove_logs, chat["id"])
 
     async def has_no_code(self, project: dict) -> bool:
         """A project that began without a code folder, and in which nothing was made yet."""
@@ -648,6 +653,7 @@ class Runner:
         self._slots.pop(project["id"], None)
         for chat in chats:
             await self.remove_clone(chat)
+            await asyncio.to_thread(self.commands.remove_logs, chat["id"])
         folders = [os.path.join(self.store.folder, "threads", project["id"])] + ([project["repo_path"]] if empty else [])
         for folder in folders:
             await asyncio.to_thread(remove_folder, folder)
@@ -871,8 +877,8 @@ class Runner:
         web = WebTools(self.store, project)
         added = library.LibraryTools(self.store, project["id"], files, can_copy=kind == "thread")
         can_run = not on_dashboard and await self.commands.available(project)
-        schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + BRAIN_TOOLS + WEB_TOOLS + (
-            WRITE_TOOLS + STEP_TOOLS if kind == "thread" else
+        schemas = DASHBOARD_TOOLS if on_dashboard else READ_TOOLS + SHOW_TOOLS + ASK_TOOLS + memory.MEMORY_TOOLS + memory.SAVE_SKILL_TOOLS + BRAIN_TOOLS + WEB_TOOLS + DIAGNOSTIC_TOOLS + ALERT_TOOLS + (
+            WRITE_TOOLS + STEP_TOOLS + [self._thread_git_schema()] if kind == "thread" else
             [*code_folders.with_folder([*main_tools(can_run), git_view.READ_GIT], folders), threads_view.LIST_THREADS, recap.SEARCH_CHAT]) + SETTING_TOOLS[kind]
         window, answer_tokens, budget = await self._sizes(target, own_basis, thinking_of(project, chat))
         rules = await asyncio.to_thread(
@@ -886,7 +892,7 @@ class Runner:
         seen: dict[str, int] = {}
         if can_run and kind == "thread":
             at_home = bool(self.commands.home.places(project))
-            schemas = [*schemas, with_home(RUN_COMMAND, at_home), *([with_home(PROVE_POINT, at_home)] if is_checked else [])]
+            schemas = [*schemas, with_home(RUN_COMMAND, at_home), READ_COMMAND_OUTPUT, *([with_home(PROVE_POINT, at_home)] if is_checked else [])]
             await asyncio.to_thread(self.git.show_git, root, self.store.get_chat(chat_id)["base_commit"])
         open_calls, text = self.commands.open_calls(chat), ""
         if kind == "main" and not open_calls:
@@ -908,7 +914,8 @@ class Runner:
                         with self._timed(chat, timing.CHECK, step):
                             await self.done_check.begin(project, chat)
                 skills = await asyncio.to_thread(memory.active_skills, project)
-                extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT, *memory.prompt_parts(self.store.list_notes(project["id"]), skills)]
+                extra = [None if on_dashboard else settings_prompt(kind), BRAIN_PROMPT,
+                         *memory.prompt_parts(self.store.list_notes(project["id"]), skills, can_save_skills=True)]
                 documents = self.store.list_documents(project["id"])
                 extra += [rules, earlier, code_note, self.done_check.prompt(chat_id) if is_checked else ""]
                 if documents:
@@ -923,7 +930,7 @@ class Runner:
                     extra.append(self.messages.prompt(others))
                 tools = schemas + ([MESSAGE_PROJECT] if others and not on_dashboard else []) + (memory.SKILL_TOOLS if skills else []) + (added.schemas if documents else []) + (
                     self.pictures.schemas(kind)) + self.eyes.schemas(kind, target.sees) + self.page_check.schemas(kind, target.sees, can_run)
-                offer = await asyncio.to_thread(self.connections.offer, chat_id) if kind == "thread" else None
+                offer = await asyncio.to_thread(self.connections.offer, chat_id) if (on_dashboard or kind == "thread") else None
                 if offer:
                     if offer.tokens > budget // 2:
                         raise RunFailed("The connections of this thread have more tools than fit in the model. Turn one off with the + below.")
@@ -1215,7 +1222,13 @@ class Runner:
             on_dashboard = bool(project["is_dashboard"])
             if chat["kind"] == "main":
                 self.news.check(name, self.last_from_user(chat["id"]))
-            if on_dashboard and name not in self.dashboard.offered | added.names | self.pictures.names | {"read_skill"}:
+            dashboard_allowed = (
+                self.dashboard.offered | added.names | self.pictures.names | self.diagnostics.names
+                | self.alerts.names | self.settings.dashboard_names | {"read_skill", "save_skill"}
+            )
+            if on_dashboard and name not in dashboard_allowed and not (
+                name.startswith(CONNECTION_TOOL) and name in await asyncio.to_thread(self.connections.offer, chat["id"])
+            ):
                 raise ToolError(f"Tool {name} does not exist here")
             if on_dashboard and name in self.dashboard.names:
                 result, shown = self.dashboard.call(project, chat, name, arguments)
@@ -1244,6 +1257,10 @@ class Runner:
                 result, pictures, shown = await self.page_check.call(project, chat, arguments)
                 made.extend(pictures)
                 about.update(shown)
+            elif name in self.diagnostics.names:
+                result = await self.diagnostics.call(project, name, arguments)
+            elif name in self.alerts.names:
+                result, _ = await asyncio.to_thread(self.alerts.call, project, chat, arguments)
             elif name == "show_file":
                 result = await asyncio.to_thread(self._show_file, project, chat, files, arguments)
             elif name == "update_steps" and chat["kind"] == "thread":
@@ -1255,6 +1272,9 @@ class Runner:
                 result = f"Saved as note {note['id']}: {note['text']}"
             elif name == "read_skill":
                 result = _cut(await asyncio.to_thread(memory.read_skill, project, arguments.get("name")))
+            elif name == "save_skill":
+                saved = await asyncio.to_thread(memory.save_skill, self.store, project, arguments)
+                result = memory.save_skill_text(saved)
             elif name == "ask_user":
                 clean_question(arguments.get("question"), arguments.get("options"))
                 result = "The user sees the question. The next message is the answer."
@@ -1266,10 +1286,20 @@ class Runner:
             elif chat["kind"] == "main" and name == MESSAGE_TOOL:
                 result, sent = self.messages.call(project, chat, call, arguments)
                 about.update(sent)
+            elif name.startswith(CONNECTION_TOOL) and (on_dashboard or chat["kind"] == "thread"):
+                result, ok, about["connection"] = await self.connections.call(project, chat, call, arguments)
             elif chat["kind"] == "main":
                 result = await self._main_tool(project, name, arguments)
-            elif name.startswith(CONNECTION_TOOL):
-                result, ok, about["connection"] = await self.connections.call(project, chat, call, arguments)
+            elif name == "read_command_output" and chat["kind"] == "thread":
+                result = await asyncio.to_thread(self.commands.read_output, chat, arguments)
+            elif name == git_view.TOOL and chat["kind"] == "thread":
+                fresh_chat = self.store.get_chat(chat["id"])
+                if not fresh_chat["base_commit"] or not os.path.isdir(self.clone_path(fresh_chat)):
+                    raise ToolError("This thread has no copy of the code, so there is nothing to see in git")
+                result = await asyncio.to_thread(
+                    git_view.GitView(self.git, self.clone_path(fresh_chat), fresh_chat["base_commit"], self.store.known_secrets).read,
+                    arguments,
+                )
             elif name == PROVE_TOOL and chat["kind"] == "thread":
                 result, ok = await self.done_check.call(project, chat, call, arguments)
             elif name == "run_command":
@@ -1279,7 +1309,7 @@ class Runner:
         except (ToolError, GitError) as exc:
             result, ok = f"Error: {exc}", False
         # A note that replaces another one does change the text at once, else the model keeps seeing both.
-        if ok and (name == "update_overview" or name == "remember" and not arguments.get("replaces")):
+        if ok and (name in ("update_overview", "save_skill") or name == "remember" and not arguments.get("replaces")):
             self._changed_own_prompt.add(chat["id"])
         self.store.log(project["id"], chat["id"], "tool", ok=ok, name=name,
                        arguments=_short(function["arguments"]), output=_short(result),
@@ -1381,17 +1411,8 @@ class Runner:
             return await asyncio.to_thread(self._look_in_git(project, arguments).read, arguments)
         if name == "read_thread":
             chat = self._thread_of(project, text("thread_id"))
-            messages = self.store.list_messages(chat["id"])
-            task = next((message["content"] for message in messages if message["role"] == "user"), "")
-            answer = next((message["content"] for message in reversed(messages)
-                           if message["role"] == "assistant" and message["content"]), "[no answer yet]")
             files = (await self.changes(chat))["files"]
-            shown = (f"Title: {chat['title']}\nStatus: {self.display_status(chat)} {chat['error']}\n"
-                    f"{self._pull_text(chat)}\nTask: {task[:4000]}\n"
-                    f"Last answer: {answer[:6000]}\n"
-                    + "".join(f"Step: {step['text']}, {step['status']}\n" for step in plan_of(messages)) + "Changed files: "
-                    + (", ".join(item["path"] for item in files) or "none"))
-            return self.without_keys(chat, shown)
+            return self.thread_report(project, chat, files)
         if name == "update_overview":
             overview = text("overview")
             if len(overview) > MAX_OVERVIEW_CHARS:
@@ -1399,6 +1420,79 @@ class Runner:
             self.store.update_project(project["id"], overview=overview)
             return "The overview is saved. It replaces the overview that you see at the start of this chat."
         raise ToolError(f"Tool {name} does not exist here")
+
+    @staticmethod
+    def _thread_git_schema() -> dict:
+        function = git_view.READ_GIT["function"]
+        parameters = function["parameters"]
+        props = {key: value for key, value in parameters["properties"].items() if key not in ("thread_id", "folder")}
+        return {**git_view.READ_GIT, "function": {**function, "parameters": {**parameters, "properties": props}}}
+
+    def thread_report(self, project: dict, chat: dict, files: Optional[list[dict]] = None) -> str:
+        messages = self.store.list_messages(chat["id"])
+        task = next((message["content"] for message in messages if message["role"] == "user"), "")
+        answer = next((message["content"] for message in reversed(messages)
+                       if message["role"] == "assistant" and message["content"]), "[no answer yet]")
+        if files is None:
+            if not chat["base_commit"] or not os.path.isdir(self.clone_path(chat)):
+                files = []
+            else:
+                files = self.git.changes(self.clone_path(chat), chat["base_commit"])["files"]
+        lines = [
+            f"Title: {chat['title']}",
+            f"Status: {self.display_status(chat)} {chat['error']}",
+            f"{self._pull_text(chat)}",
+            f"Task: {task[:4000]}",
+            f"Last answer: {answer[:6000]}",
+        ]
+        for step in plan_of(messages):
+            lines.append(f"Step: {step['text']}, {step['status']}")
+        lines.append("Changed files: " + (", ".join(item["path"] for item in files) or "none"))
+
+        checked = done_check.show(chat)
+        if checked:
+            dc_lines = [f"Done check ({checked['proven']}/{len(checked['points'])} proven):"]
+            for idx, point in enumerate(checked["points"], 1):
+                if point["ok"]:
+                    continue
+                state = "refused" if point.get("refused") else "unproven"
+                why = f" — {point['why']}" if point.get("why") else ""
+                dc_lines.append(f"- Point {idx} [{point['how']}, {state}]: {point['text']}{why}")
+            for remark in checked.get("wrong") or []:
+                dc_lines.append(f"- Checker remark: {remark}")
+            if checked.get("stuck"):
+                dc_lines.append("- Done check is stuck waiting for the user.")
+            lines.append("\n" + "\n".join(dc_lines))
+
+        t_summary = timing.summary(self.store.timing(chat["id"]))
+        if t_summary["steps"] > 0:
+            parts = t_summary["parts"]
+            lines.append(
+                f"\nTiming: {t_summary['steps']} model steps "
+                f"(read {parts['read']}s, think {parts['think']}s, write {parts['write']}s, "
+                f"tools {parts['tools']}s, check {parts['check']}s), "
+                f"{len(t_summary['rereads'])} full KV-cache rereads"
+            )
+
+        events = self.store.list_log(project["id"], chat["id"], limit=15)
+        interesting = [
+            ev for ev in reversed(events)
+            if not ev["ok"] or ev["kind"] in ("tool", "command", "check", "error", "stopped", "restart")
+        ]
+        if interesting:
+            ev_lines = ["Recent activity & errors:"]
+            for ev in interesting[-15:]:
+                data = ev["data"]
+                status = "ok" if ev["ok"] else "FAILED"
+                label = data.get("name") or ev["kind"]
+                secs = f" ({data['seconds']}s)" if data.get("seconds") is not None else ""
+                excerpt_raw = data.get("error") or data.get("output") or data.get("text") or data.get("reason") or ""
+                excerpt = " ".join(str(excerpt_raw).split())[:200]
+                detail = f": {excerpt}" if excerpt else ""
+                ev_lines.append(f"- [{ev['kind']}] {label} [{status}]{secs}{detail}")
+            lines.append("\n" + "\n".join(ev_lines))
+
+        return self.without_keys(chat, "\n".join(lines))
 
     def _look_in_git(self, project: dict, arguments: dict) -> git_view.GitView:
         """In the copy of a thread, or in a code folder of the project."""

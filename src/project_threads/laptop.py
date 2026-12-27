@@ -130,6 +130,15 @@ class LaptopNews:
                 self._add(title=problem["title"], why=problem["why"][:300], project="", project_id="", chat_id="", problem_id=problem["id"])
                 self._write()
 
+    def tell_alert(self, alert: dict) -> None:
+        """Proactive alert from a project chat or the dashboard, see src/project_threads/alerts.py."""
+        with self._lock:
+            if self.settings()["notify"]:
+                title = f"{alert['source']}: {alert['title']}"[:200]
+                why = (alert.get("body") or alert["level"])[:300]
+                self._add(title=title, why=why, project="", project_id="", chat_id="")
+                self._write()
+
     def look(self) -> None:
         with self._lock:
             store = self._store()
